@@ -10,7 +10,7 @@ import re
 import time
 from datetime import date, datetime, timedelta, timezone
 from html import unescape as _html_unescape
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from core_agent.skills.settlement_diagnostics import record_pending as _record_pending
 
@@ -613,6 +613,76 @@ def _exotic_requirement(pool_type: str) -> frozenset:
     if "PLACE" in p or p.strip() in ("PA",):
         return frozenset({"1st", "2nd", "3rd"})
     return frozenset({"1st"})
+
+
+def _placing_rank(value: Any) -> Optional[int]:
+    """Ordinal placing ("1st") or bare number ("3") -> 1-based rank.
+
+    None for anything that is not a finishing position (blank, "NR", "PU"),
+    so a partial feed can never be read as a placing.
+    """
+    m = re.match(r"^\s*(\d{1,2})\s*(?:st|nd|rd|th)?\s*$", str(value or ""),
+                 flags=re.IGNORECASE)
+    if not m:
+        return None
+    n = int(m.group(1))
+    return n if 1 <= n <= 40 else None
+
+
+def _requirement_ranks(requirement: frozenset) -> set:
+    """{"1st","2nd"} -> {1,2} for rank-based matching."""
+    return {r for r in (_placing_rank(p) for p in requirement) if r}
+
+
+def _dead_heat_ranks(runners: List[Dict]) -> Dict[str, set]:
+    """Runner name -> every rank it occupies, dead heats included.
+
+    When k runners share a placing they occupy ranks r..r+k-1 and EACH of
+    them holds all of them: the tote pays every permutation of the group.
+    Verified live 2026-11-29 Kenilworth R2 (two joint winners) — the page
+    published Exacta 1/8 R9.50 AND 8/1 R13.60, Trifecta 1/8/9 and 8/1/9.
+    Reading the raw strings ("1st","1st","3rd") instead made the missing
+    "2nd" look like unpublished data, so every single-race exotic on a
+    dead-heat race hung PENDING forever (2 tickets, ~370 cycles each).
+    """
+    groups: Dict[int, List[str]] = {}
+    for r in runners or []:
+        if not isinstance(r, dict):
+            continue
+        rank = _placing_rank(r.get("position"))
+        if rank is None:
+            continue
+        name = str(r.get("name", ""))
+        if name:
+            groups.setdefault(rank, []).append(name)
+    out: Dict[str, set] = {}
+    for rank, names in groups.items():
+        span = set(range(rank, rank + len(names)))
+        for name in names:
+            out.setdefault(name, set()).update(span)
+    return out
+
+
+def _covered_ranks(runners: List[Dict]) -> set:
+    """Every rank the result table accounts for, dead heats expanded."""
+    covered: set = set()
+    for held in _dead_heat_ranks(runners).values():
+        covered |= held
+    return covered
+
+
+def _placings_cover(runners: List[Dict], needed: set) -> bool:
+    """True when the feed carries every rank a verdict depends on.
+
+    Only the ranks the pool actually needs are required — a partial feed that
+    lists 1st/3rd/5th is still enough to kill a win-pool leg (1st present),
+    while a place-pool leg missing 2nd stays unknown. A dead heat expands a
+    joint win to cover the absorbed rank, so a dead-heat race no longer looks
+    like "2nd was never published" (2026-11-29 Kenilworth R2).
+    """
+    if not needed:
+        return True
+    return set(needed) <= _covered_ranks(runners)
 
 
 def _parse_exotic_ticket(bet) -> Optional[Dict]:
@@ -1356,18 +1426,69 @@ class ResultTracker:
         client = get_async_client(timeout=8)
         for url in urls:
             try:
-                r = await client.get(url, headers={"Accept": "text/html"})
-                if r.status_code == 200 and len(r.text) > 200:
-                    cleaned = self._clean_html(r.text)
-                    logger.info(
-                        f"[RESULT] Direct SA fetch OK: {url} ({len(cleaned)} chars)"
+                r = await client.get(url, headers={"Accept": "text/html"},
+                                     allow_redirects=True)
+                final = str(getattr(r, "url", "") or url)
+                if r.status_code != 200:
+                    logger.debug(
+                        "[RESULT] Direct SA fetch skipped: %s -> %s",
+                        url, r.status_code,
                     )
-                    if cleaned:
-                        return cleaned
+                    continue
+                if not self._results_page_usable(r.text):
+                    # Nov-2026: tab4racing.com/results/* began 301-ing to
+                    # tab.co.za and answers a ~68-char stub. The old
+                    # `len(text) > 200` check passed it, so the sweep logged
+                    # "Direct SA fetch OK" and returned a page with no
+                    # results — every later source went untried.
+                    logger.info(
+                        "[RESULT] Direct SA fetch unusable (stub/challenge): "
+                        "%s -> %s (%d raw chars)",
+                        url, final, len(r.text or ""),
+                    )
+                    continue
+                cleaned = self._clean_html(r.text)
+                logger.info(
+                    "[RESULT] Direct SA fetch OK: %s (%d chars)",
+                    final, len(cleaned),
+                )
+                if cleaned:
+                    return cleaned
             except Exception as e:
                 logger.debug(f"Direct fetch failed {url}: {e}")
 
         return None
+
+    @staticmethod
+    def _results_page_usable(raw: str) -> bool:
+        """False for redirect stubs, challenge pages and empty shells.
+
+        A real SA results page carries hundreds of words; a redirect stub,
+        a Cloudflare interstitial or a JS shell does not. Rejecting them
+        here lets the caller fall through to the next source instead of
+        treating a stub as a successful fetch.
+        """
+        body = re.sub(r"<script[^>]*>.*?</script>", " ", str(raw or ""),
+                      flags=re.DOTALL | re.IGNORECASE)
+        body = re.sub(r"<style[^>]*>.*?</style>", " ", body,
+                      flags=re.DOTALL | re.IGNORECASE)
+        body = re.sub(r"<[^>]+>", " ", body)
+        body = re.sub(r"\s+", " ", body).strip()
+        if len(body) < 400:
+            return False
+        low = body.lower()
+        for marker in (
+            "just a moment",
+            "attention required",
+            "checking your browser",
+            "object moved",
+            "this page has moved",
+            "access denied",
+            "403 forbidden",
+        ):
+            if marker in low:
+                return False
+        return True
 
     @staticmethod
     def _clean_html(html: str) -> str:
@@ -1614,51 +1735,69 @@ class ResultTracker:
             such tickets. Missing place data (e.g. no 4th listed) stays
             unknown, never guessed."""
             cands = entry["candidates"]
-            needed = {"2nd"}
+            needed_ranks = {2}
             if "TRIFECTA" in pool_name:
-                needed = {"2nd", "3rd"}
+                needed_ranks = {2, 3}
             elif "QUARTET" in pool_name:
-                needed = {"2nd", "3rd", "4th"}
+                needed_ranks = {2, 3, 4}
+            ranks = _dead_heat_ranks(runners)
 
-            def _pos(name: str) -> Optional[str]:
-                # (ii) A listed runner with no placing is "not published yet",
-                # not "proven unplaced" (Oct-2026): the docstring rule
-                # "missing place data stays unknown, never guessed" applies
-                # here too. Returning "" made a blank banker a hard FAIL.
-                # "NR" is different: the scorer flagged the horse a
-                # non-runner, which is proof it never took part.
+            def _lookup(name: str):
+                """(found, ranks held, raw placing, non-runner flag).
+
+                (ii) A listed runner with no placing is "not published yet",
+                not "proven unplaced" (Oct-2026): the docstring rule
+                "missing place data stays unknown, never guessed" applies
+                here too. Returning "" made a blank banker a hard FAIL.
+                "NR" is different: the scorer flagged the horse a
+                non-runner, which is proof it never took part.
+                """
                 for r in runners:
+                    if not isinstance(r, dict):
+                        continue
                     if self._fuzzy_match(str(r.get("name", "")), str(name)) >= 0.55:
-                        p = str(r.get("position", "")).strip()
-                        if p:
-                            return p
-                        if r.get("non_runner"):
-                            return "NR"
-                return None
+                        return (
+                            True,
+                            ranks.get(str(r.get("name", "")), set()),
+                            str(r.get("position", "")).strip(),
+                            bool(r.get("non_runner")),
+                        )
+                return (False, set(), "", False)
 
-            banker_pos = _pos(cands[0]) if cands else None
-            if banker_pos == "NR":
+            if not cands:
+                return "unknown"
+            found, banker_ranks, banker_pos, banker_nr = _lookup(cands[0])
+            if banker_pos == "NR" or (found and banker_nr and not banker_pos):
                 # Banker scratched: this combination was never struck on a
                 # live runner and single-race pools have no TAB substitution,
                 # so the book refunds it. VOID — never LOST, never PENDING.
                 # (Nov-2026: Turffontein R1 EXACTA banker Futurewolff was
                 # `non_runner: true`; the ticket hung until the 3-day cap.)
                 return "void"
-            if banker_pos is None:
+            if not found or not banker_pos:
                 return "unknown"  # banker absent from the card: single pools
                                   # refund via VOID path, never auto-verdict
-            if banker_pos != "1st":
-                return "fail"
-            for place in needed:
-                if not any(r.get("position", "") == place for r in runners
-                           if isinstance(r, dict)):
-                    return "unknown"  # feed lacks this placing: can't verify
-            saver_places = set()
+            if 1 not in banker_ranks:
+                return "fail"     # banker ran, and did not win its race
+            # Minor placings can only be judged when the feed carries every
+            # rank the pool needs: a blank cell is "not published", never
+            # "missed". Dead heats are handled by rank coverage (see
+            # _dead_heat_ranks), so a missing "2nd" label after a joint win
+            # no longer reads as missing data.
+            if not _placings_cover(runners, needed_ranks):
+                return "unknown"
+            saver_ranks: set = set()
             for s in cands[1:]:
-                p = _pos(s)
-                if p and p != "NR":
-                    saver_places.add(p)
-            if needed <= saver_places:
+                s_found, s_ranks, s_pos, s_nr = _lookup(s)
+                if not s_found or (not s_pos and not s_nr):
+                    # A saver absent from the result field is unpublished, not
+                    # proven unplaced (truncated feed): stay unknown, never
+                    # call a LOST on data we do not have.
+                    return "unknown"
+                if s_nr and not s_pos:
+                    continue      # scratched saver never held a placing
+                saver_ranks |= s_ranks
+            if needed_ranks <= saver_ranks:
                 return "pass"
             return "fail"
 
@@ -1740,12 +1879,14 @@ class ResultTracker:
                     )
             best: Optional[str] = None
             matched_any = False
+            req_ranks = _requirement_ranks(requirement) or {1}
+            ranks = _dead_heat_ranks(runners)
             for cand in effective_cands:
                 for r in runners:
                     if self._fuzzy_match(str(r.get("name", "")), cand) >= 0.55:
                         matched_any = True
                         pos = str(r.get("position", "")).strip()
-                        if pos in requirement:
+                        if ranks.get(str(r.get("name", "")), set()) & req_ranks:
                             return "pass"
                         best = pos or best
             if matched_any and not missing_cands:
@@ -1756,10 +1897,9 @@ class ResultTracker:
                 # 2nd/3rd still blank) matched our candidates by name with
                 # EMPTY positions, and the old code read blank as "missed".
                 # Missing placings => unknown, never a fabricated dead leg.
-                confirmed = {
-                    str(r.get("position", "")).strip() for r in runners
-                }
-                if not requirement <= confirmed:
+                # Dead heats absorb a rank (1,1,3 ...), so coverage is tested
+                # against ranks, not against the literal label.
+                if not _placings_cover(runners, req_ranks):
                     return "unknown"
                 return "fail"  # all listed candidates ran and missed
             if missing_cands and not matched_any:
