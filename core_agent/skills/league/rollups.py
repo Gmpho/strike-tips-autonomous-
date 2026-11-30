@@ -72,6 +72,19 @@ def _monday_of(dt: datetime) -> datetime:
     return d.replace(hour=0, minute=0, second=0, microsecond=0)
 
 
+def _rolling_week_start(dt: datetime) -> datetime:
+    """Start of a rolling 7-day window (today-6 days, 00:00).
+
+    A calendar-Monday window resets to nothing every Monday: on 2026-11-30
+    the "Top Strike Rate" card read 0/0 while the board still held a full
+    weekend of settled picks. Rolling 7 days always carries the last week
+    of real activity, so the card moves with results instead of the calendar.
+    """
+    return (dt - timedelta(days=6)).replace(
+        hour=0, minute=0, second=0, microsecond=0
+    )
+
+
 def build_board(picks: List[Dict[str, Any]], now_iso: str) -> List[Dict[str, Any]]:
     """Aggregate picks into ranked board rows.
 
@@ -91,7 +104,7 @@ def build_board(picks: List[Dict[str, Any]], now_iso: str) -> List[Dict[str, Any
     })
 
     now_dt = datetime.fromisoformat(now_iso.replace("Z", "+00:00"))
-    week_start = _monday_of(now_dt)
+    week_start = _rolling_week_start(now_dt)
 
     for p in picks:
         etype = p.get("entity_type", "player")
