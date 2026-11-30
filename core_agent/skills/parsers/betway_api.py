@@ -17,6 +17,7 @@ logger = logging.getLogger("betway-api")
 # fetch, so the ALLOWED whitelist can be confirmed from production data
 # rather than guessed (see the Gulf comment in fetch_racing_data).
 _REGION_LABELS_LOGGED = False
+_KV_UNCONFIGURED_LOGGED = False
 
 # Regions we actually publish. Shared by the direct-fetch path and the KV
 # augmentation path so both build the same card.
@@ -62,7 +63,7 @@ _EGRESS_STATE_PATH = os.environ.get("BETWAY_EGRESS_STATE") or str(
 BETWAY_PRICE_CACHE_PATH = os.environ.get("BETWAY_PRICE_CACHE") or str(
     Path(__file__).resolve().parents[3] / "data" / "betway_prices_last_good.json"
 )
-BETWAY_PRICE_CACHE_TTL_SECS = 3 * 3600
+BETWAY_PRICE_CACHE_TTL_SECS = 12 * 3600
 
 _PRICE_CACHE_FIELD_KEYS = (
     "name", "outcomeName", "jockeyName", "trainerName", "form", "timeForm",
@@ -930,8 +931,29 @@ class BetwayAPI:
         self.start_cycle()
 
         # Cloudflare-side fetch first: it is the only egress Betway accepts.
-        # Reuse KV prices for up to 3h (the slot TTL): GetDaily still supplies
-        # today's race list, so an older batch can only contribute prices.
+        # Two-tier freshness: prefer a batch under 3h here (GetDaily still
+        # supplies today's race list, so an older batch can only contribute
+        # prices), and fall back to the 12h slot TTL further down when the
+        # direct path is refused — see the last-resort read before the error.
+        try:
+            from core_agent.core import cf_kv as _cf_kv
+
+            if not _cf_kv.configured():
+                # Loud once per process. Nov-2026: the Modal secret carried
+                # CLOUDFLARE_API_KEY but not EDGE_KV_ACCOUNT_ID/EDGE_KV_API_TOKEN,
+                # so configured() was False and every cycle silently skipped the
+                # only working egress — then blamed Betway for the 403s.
+                global _KV_UNCONFIGURED_LOGGED
+                if not _KV_UNCONFIGURED_LOGGED:
+                    _KV_UNCONFIGURED_LOGGED = True
+                    logger.warning(
+                        "Edge KV bridge DISABLED: EDGE_KV_ACCOUNT_ID / "
+                        "EDGE_KV_API_TOKEN are not set in this container. Betway "
+                        "fetches will fall back to the colo's direct egress, "
+                        "which the WAF refuses in waves."
+                    )
+        except Exception:  # pragma: no cover - never block a fetch on logging
+            pass
         edge = await self.fetch_from_edge_kv(max_age_seconds=3 * 3600)
         if edge is not None:
             # The KV cache holds priced races only. Still fold in today's
@@ -1165,6 +1187,26 @@ class BetwayAPI:
                     attempts_used, self.MAX_ATTEMPTS, delay, e,
                 )
                 await asyncio.sleep(delay)
+        # Last resort: the edge KV slots again, without the 3h freshness gate.
+        # When Betway refuses this colo and no HUD traffic has refreshed KV for
+        # a few hours, the first read rejects the batch and the direct path
+        # then 403s — publishing nothing. Stale prices beat no prices: GetDaily
+        # still supplies today's race list, the card's daily gate drops
+        # finished races, and the HUD chip already shows the age.
+        try:
+            stale = await self.fetch_from_edge_kv(max_age_seconds=12 * 3600)
+            if stale is not None and stale.get("details"):
+                self._augment_edge_with_daily(stale)
+                stale["stale_edge_fallback"] = True
+                logger.warning(
+                    "Betway refused this colo — reusing the edge KV batch "
+                    "(%d race(s)) instead of publishing nothing",
+                    len(stale.get("details") or []),
+                )
+                return stale
+        except Exception as exc:  # pragma: no cover - best effort
+            logger.debug("Edge KV last-resort read failed: %s", exc)
+
         return {"status": "error", "error": f"Max retries reached: {last_error}"}
 
     async def _fetch_event_safe(self, client, eid, reg_name, league, sem=None) -> Optional[Dict]:

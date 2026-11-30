@@ -32,7 +32,12 @@ _TIMEOUT_SECS = 20.0
 # card instead of going blank.
 MODAL_RAW_PREFIX = "betway:raw:modal:"
 MODAL_SLOT_SIZE = 15
-MODAL_TTL_SECS = 3 * 3600
+# Nov-2026: 3h was shorter than a quiet-hours gap. The Worker only fetches
+# Betway on HUD traffic, so an overnight lull expired every slot before the
+# monitor woke at 05:00 — and Modal's own direct fetches then hit a WAF wave
+# with nothing to fall back on (7 blank cycles on 2026-11-30). 12h keeps a
+# readable batch across the gap; readers still prefer the freshest slot.
+MODAL_TTL_SECS = 12 * 3600
 
 
 def _account_id() -> str:

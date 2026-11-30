@@ -58,7 +58,10 @@ export const RAW_BATCH_SIZE = 30;
 /** Races closest to post are refetched every run — they are the ones that move. */
 const NEAR_OFF_COUNT = 14;
 const SLOT_SIZE = 15;
-const RAW_TTL_SECS = 3 * 3600;
+// Nov-2026: 3h expired every slot during a quiet overnight lull (the Worker
+// only fetches on HUD traffic), leaving Modal with no readable batch when its
+// own direct fetches hit a WAF wave. 12h keeps the bridge alive across the gap.
+const RAW_TTL_SECS = 12 * 3600;
 const DAILY_REFRESH_EVERY = 3;
 
 interface DailyEvent {

@@ -46,7 +46,7 @@ BROWSER_PROFILE_DIR = "/app/browser/profile"
 # so the ATR browser tier always writes its profile outside the data volume.
 VOLUMES = {"/app/data": data_volume, "/app/browser": browser_volume}
 
-secrets = [modal.Secret.from_name("strike-tips-secrets"), modal.Secret.from_name("strike-tips-api-key"), modal.Secret.from_name("strike-tips-search"), modal.Secret.from_name("supabase-strike-tips")]
+secrets = [modal.Secret.from_name("strike-tips-secrets"), modal.Secret.from_name("strike-tips-api-key"), modal.Secret.from_name("strike-tips-search"), modal.Secret.from_name("supabase-strike-tips"), modal.Secret.from_name("cloudflare-kv")]
 
 
 # ── ASGI: FastAPI + Telegram webhook ──────────────────────────────────
