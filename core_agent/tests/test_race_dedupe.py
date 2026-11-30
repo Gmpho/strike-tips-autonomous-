@@ -71,7 +71,9 @@ def test_identity_falls_back_to_the_display_name_track():
 def test_sanitize_snapshot_applies_dedupe():
     import datetime as _dt
 
-    off_t = (_dt.datetime.now(_dt.UTC) + _dt.timedelta(hours=2)).strftime("%H:%M")
+    off_t = (_dt.datetime.now(_dt.timezone.utc) + _dt.timedelta(hours=2)).strftime(
+        "%H:%M"
+    )
     state = {
         "events": {
             "111": {

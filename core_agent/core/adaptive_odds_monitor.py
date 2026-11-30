@@ -102,9 +102,16 @@ def _norm_time(t: str) -> str:
 def _parse_race_off_time(t_str: str, race_date: datetime = None) -> Optional[datetime]:
     """Parse HH:MM race time into a datetime for off-time comparison.
 
-    Rolls far-future times back to yesterday: a persisted "23:44" seen at
-    00:14 belongs to yesterday's card, not tonight's — without this, zombie
-    events linger ~24h (the persisted-zombie window after midnight).
+    ``t``/``st``/``bf_off_time`` carry a wall clock with no date, so the day
+    must be inferred from ``base``. The candidate day that lands *nearest*
+    ``base`` wins, which covers both directions of the midnight wrap:
+
+    * back a day — a persisted "23:44" seen at 00:14 belongs to yesterday's
+      card, not tonight's (without this, zombie events linger ~24h).
+    * forward a day — a card built at 23:35 for a race at "01:09" is 1.5h
+      away, not 22.5h overdue. Reading it backwards pruned live races on
+      sight (2026-12-01: every "recent race" snapshot test collapsed to an
+      empty card between 23:00 and 01:00 UTC).
     """
     if not t_str or ":" not in t_str:
         return None
@@ -113,9 +120,14 @@ def _parse_race_off_time(t_str: str, race_date: datetime = None) -> Optional[dat
         h, m = int(parts[0]), int(parts[1])
         base = race_date or datetime.now()
         parsed = base.replace(hour=h, minute=m, second=0, microsecond=0)
-        if (parsed - base).total_seconds() > 18 * 3600:
-            parsed -= timedelta(days=1)
-        return parsed
+        best = parsed
+        for shift in (timedelta(days=-1), timedelta(days=1)):
+            candidate = parsed + shift
+            if abs((candidate - base).total_seconds()) < abs(
+                (best - base).total_seconds()
+            ):
+                best = candidate
+        return best
     except (ValueError, IndexError):
         return None
 

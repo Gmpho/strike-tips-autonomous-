@@ -65,14 +65,22 @@ def test_build_card_events_makes_a_real_race():
     assert ev["bf_market_id"] == key.split(":", 1)[1]
     assert [r["name"] for r in ev["runners"]] == ["Alpha", "Bravo", "Charlie"]
     assert all(r["odds"] == "SP" for r in ev["runners"])
-    # Off-time is UTC and carries an expiry so readers can drop it.
-    parsed = datetime.strptime(ev["t"], "%H:%M").replace(
-        year=datetime.now(timezone.utc).year,
-        month=datetime.now(timezone.utc).month,
-        day=datetime.now(timezone.utc).day,
-        tzinfo=timezone.utc,
+    # Off-time is UTC and carries an expiry so readers can drop it. ``t`` is a
+    # wall clock with no date, so anchor it to the day nearest now — a market
+    # 45 minutes ahead of 23:40 UTC starts at 00:25 *tomorrow*, and splicing
+    # today's date onto it read as 23 hours overdue and failed for two hours a
+    # day (2026-12-01).
+    now_utc = datetime.now(timezone.utc)
+    hh, mm = (int(part) for part in ev["t"].split(":"))
+    parsed = min(
+        (
+            now_utc.replace(hour=hh, minute=mm, second=0, microsecond=0)
+            + timedelta(days=shift)
+            for shift in (0, -1, 1)
+        ),
+        key=lambda d: abs((d - now_utc).total_seconds()),
     )
-    assert abs((parsed - datetime.now(timezone.utc)).total_seconds()) < 3 * 3600
+    assert abs((parsed - now_utc).total_seconds()) < 3 * 3600
     assert ev["expires_at"] > time.time()
 
 

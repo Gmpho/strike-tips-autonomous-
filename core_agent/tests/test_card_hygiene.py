@@ -84,7 +84,14 @@ def test_carried_forward_betfair_row_from_tomorrow_is_dropped(monkeypatch):
     monkeypatch.setattr(bw, "daily_event_ids", lambda *a, **k: {101})
     from datetime import timedelta
 
-    tomorrow_off = datetime.now(timezone.utc) + timedelta(hours=12)
+    # "+12h" is not "tomorrow": at 01:40 SAST it lands on the *same* SAST date,
+    # where keeping the row is correct behaviour, so this test went red for a
+    # couple of hours a day. Anchor to the next SAST midnight instead, so the
+    # row is unambiguously on a different card day whatever the hour.
+    sast_midnight = (datetime.now(timezone.utc) + timedelta(hours=2)).replace(
+        hour=0, minute=0, second=0, microsecond=0
+    )
+    tomorrow_off = sast_midnight + timedelta(days=1, hours=6) - timedelta(hours=2)
     state = {
         "events": {
             "bf:1.265911185": {
