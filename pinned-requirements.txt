@@ -486,8 +486,13 @@ keyring==25.7.0
     # via py-key-value-aio
 kubernetes==36.0.2
     # via chromadb
-litellm==1.93.0.dev1
+litellm==1.93.0
     # via headroom-ai
+    # 1.93.0.dev1 (the pin from the original uv compile) was pruned from PyPI —
+    # dev releases are deleted, so a cache prune left this unresolvable and the
+    # odds-monitor build died at "no solution found". 1.93.0 is the final
+    # release of the same line: headroom-ai wants litellm<2.0,>=1.86.2, and
+    # every core dep it declares is already pinned here at a compatible version.
 logfire==4.37.0
     # via pydantic-ai-slim
 logfire-api==4.37.0
