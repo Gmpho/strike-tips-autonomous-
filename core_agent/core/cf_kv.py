@@ -32,6 +32,10 @@ _TIMEOUT_SECS = 20.0
 # card instead of going blank.
 MODAL_RAW_PREFIX = "betway:raw:modal:"
 MODAL_SLOT_SIZE = 15
+# Price-less GetDaily rows (GetEvent refused). Parked under a single dedicated
+# key so they don't dilute the priced slots and don't blow the 1,000-writes/day
+# free-tier cap (1 extra write only on cycles that actually have unpriced rows).
+MODAL_DAILY_KEY = "betway:raw:modal:daily"
 # Nov-2026: 3h was shorter than a quiet-hours gap. The Worker only fetches
 # Betway on HUD traffic, so an overnight lull expired every slot before the
 # monitor woke at 05:00 — and Modal's own direct fetches then hit a WAF wave
@@ -133,6 +137,33 @@ async def put_details(details: list, now_iso: str | None = None) -> int:
         if await kv_put_json(f"{MODAL_RAW_PREFIX}{slot}", payload, ttl_secs=MODAL_TTL_SECS):
             written += 1
     return written
+
+
+async def put_daily_details(details: list, now_iso: str | None = None) -> bool:
+    """Park price-less GetDaily rows in a dedicated KV key.
+
+    These are races whose GetEvent was refused; they carry field/jockey/form
+    but no odds (price_source="daily"). Keeping them in a separate key means
+    the 3 priced slots are never diluted, while a blocked-colo reader can still
+    show the race as NO PRICES YET instead of hiding it.
+    """
+    if not configured() or not details:
+        return False
+    from datetime import datetime, timezone
+
+    ts = now_iso or datetime.now(timezone.utc).isoformat()
+    payload = {
+        "ts": ts,
+        "events": {
+            str(d.get("eventId") or index): {
+                "payload": d,
+                "region": d.get("regionName") or "Unknown",
+                "league": d.get("leagueName") or "Unknown",
+            }
+            for index, d in enumerate(details)
+        },
+    }
+    return await kv_put_json(MODAL_DAILY_KEY, payload, ttl_secs=MODAL_TTL_SECS)
 
 
 async def kv_put_json(key: str, value: Any, ttl_secs: Optional[int] = None) -> bool:

@@ -744,8 +744,11 @@ class BetwayAPI:
 
         # Modal-written slots first: they are the newest successful fetch.
         # Cron slots are the fallback when Modal has not fetched in a while.
+        # The daily key carries price-less GetDaily rows (GetEvent refused) so
+        # a blocked-colo reader can still show the race as NO PRICES YET.
         sources = [f"{cf_kv.MODAL_RAW_PREFIX}{i}" for i in range(self.EDGE_KV_SLOTS)]
         sources += [f"betway:raw:slot:{i}" for i in range(self.EDGE_KV_SLOTS)]
+        sources.append(cf_kv.MODAL_DAILY_KEY)
         for key in sources:
             payload = await cf_kv.kv_get_json(key)
             if not isinstance(payload, dict):
@@ -913,6 +916,33 @@ class BetwayAPI:
             # Still pass the id list so today's gate can prune yesterday's rows.
             edge.setdefault("daily_ids", sorted(ids))
 
+    async def _refresh_daily_cache_if_stale(self, bw_headers: Dict[str, str]) -> bool:
+        """Refresh the disk GetDaily cache when it is missing or stale.
+
+        The edge-KV early return skips the main GetDaily fetch, so a stale disk
+        cache (or a previous-UTC-day cache refused by daily_event_ids()) made
+        _augment_edge_with_daily a silent no-op for days. One GetDaily call per
+        cycle here restores the authoritative race list; if Betway/the Worker
+        proxy both refuse, we log and carry on with whatever cache we have.
+        """
+        if daily_event_ids():
+            return True
+        daily_qs = (
+            "sportId=horse-racing&period=Today&isVirtual=false"
+            "&countryCode=ZA&timeZoneOffset=2"
+        )
+        try:
+            data = await self._http_get("GetDaily", daily_qs, bw_headers)
+        except Exception as exc:  # pragma: no cover - defensive
+            logger.debug("Edge-KV daily refresh failed: %s", exc)
+            return False
+        if isinstance(data, dict) and data.get("regions"):
+            _save_daily_cache(data)
+            logger.info("Edge-KV path refreshed stale GetDaily cache")
+            return True
+        logger.info("Edge-KV daily refresh returned no usable card; keeping stale cache")
+        return False
+
 
     async def fetch_racing_data(self) -> Dict[str, Any]:
         """Fetch raw racing data from Betway's TrackRacing (TAB) API.
@@ -959,7 +989,24 @@ class BetwayAPI:
             # The KV cache holds priced races only. Still fold in today's
             # GetDaily field so races whose GetEvent never landed are present
             # (price-less) rather than silently missing from the card.
+            # The edge-KV early return skips the main GetDaily fetch below, so
+            # refresh the disk cache here when it is stale; one call per cycle,
+            # and carry on unchanged if Betway/the proxy refuses.
+            await self._refresh_daily_cache_if_stale(bw_headers)
             self._augment_edge_with_daily(edge)
+            # Park unpriced daily additions so other colos/readers can show
+            # the race as NO PRICES YET without needing their own daily cache.
+            try:
+                daily_parkable = [
+                    d for d in (edge.get("details") or [])
+                    if isinstance(d, dict) and d.get("price_source") == "daily"
+                ]
+                if daily_parkable:
+                    from core_agent.core import cf_kv
+
+                    await cf_kv.put_daily_details(daily_parkable)
+            except Exception as exc:  # pragma: no cover - best effort
+                logger.debug("Edge KV daily park skipped: %s", exc)
             return edge
 
         started = time.monotonic()
@@ -1135,8 +1182,9 @@ class BetwayAPI:
                 # Keep a cross-colo last-good cache in KV. The next cycle may
                 # land in a colo Betway refuses; KV is reachable from every
                 # colo over the REST API, so the card survives that wave.
-                # Price-less GetDaily rows are never parked: the cache exists to
-                # carry *prices* across colos, not to dilute them with SP rows.
+                # Price-less GetDaily rows go to a dedicated key so they do not
+                # dilute the priced slots — a blocked-colo reader can still show
+                # them as NO PRICES YET instead of hiding the race.
                 try:
                     from core_agent.core import cf_kv
 
@@ -1146,9 +1194,19 @@ class BetwayAPI:
                     parked = await cf_kv.put_details(parkable) if parkable else 0
                     if parked:
                         logger.info(
-                            "Edge KV cache: parked %d race(s) in %d slot(s)",
-                            len(events_details), parked,
+                            "Edge KV cache: parked %d priced race(s) in %d slot(s)",
+                            len(parkable), parked,
                         )
+                    daily_parkable = [
+                        d for d in events_details if d.get("price_source") == "daily"
+                    ]
+                    if daily_parkable:
+                        daily_ok = await cf_kv.put_daily_details(daily_parkable)
+                        if daily_ok:
+                            logger.info(
+                                "Edge KV cache: parked %d unpriced GetDaily race(s)",
+                                len(daily_parkable),
+                            )
                 except Exception as exc:  # pragma: no cover - best effort
                     logger.debug("Edge KV cache write skipped: %s", exc)
 
@@ -1196,7 +1254,19 @@ class BetwayAPI:
         try:
             stale = await self.fetch_from_edge_kv(max_age_seconds=12 * 3600)
             if stale is not None and stale.get("details"):
+                await self._refresh_daily_cache_if_stale(bw_headers)
                 self._augment_edge_with_daily(stale)
+                try:
+                    daily_parkable = [
+                        d for d in (stale.get("details") or [])
+                        if isinstance(d, dict) and d.get("price_source") == "daily"
+                    ]
+                    if daily_parkable:
+                        from core_agent.core import cf_kv
+
+                        await cf_kv.put_daily_details(daily_parkable)
+                except Exception as exc:  # pragma: no cover - best effort
+                    logger.debug("Edge KV daily park skipped: %s", exc)
                 stale["stale_edge_fallback"] = True
                 logger.warning(
                     "Betway refused this colo — reusing the edge KV batch "
