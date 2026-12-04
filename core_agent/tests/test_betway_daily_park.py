@@ -168,3 +168,46 @@ async def test_edge_kv_early_return_refreshes_stale_daily_and_augments(tmp_path,
 
 
 
+
+
+@pytest.mark.asyncio
+async def test_edge_kv_refresh_falls_back_to_worker_kv_daily(tmp_path, monkeypatch):
+    """When direct/worker-proxy GetDaily fails, read betway:raw:daily from KV."""
+    stale = {"ts": time.time() - 8 * DAY, "payload": _daily_payload([(1, "Vaal", "09:40 Vaal", 3600)])}
+    (tmp_path / "daily.json").write_text(json.dumps(stale))
+
+    fresh_daily = _daily_payload([
+        (17563068, "Fairview", "10:10 Fairview", 3600),
+        (17563096, "Greyville", "17:00 Greyville", 6 * 3600),
+    ])
+    priced_edge = _slot(
+        {"17563068": {"payload": {"eventId": "17563068", "result": {}}, "region": "South Africa", "league": "Fairview"}},
+        60,
+    )
+
+    async def fake_get(key):
+        if key == "betway:raw:modal:0":
+            return priced_edge
+        if key == "betway:raw:daily":
+            return {"ts": "2026-12-04T07:00:00Z", "daily": fresh_daily}
+        return None
+
+    async def fake_put(key, value, ttl_secs=None):
+        return True
+
+    monkeypatch.setattr(cf_kv, "kv_get_json", fake_get)
+    monkeypatch.setattr(cf_kv, "kv_put_json", fake_put)
+
+    api = BetwayAPI()
+
+    async def fake_http_get(path, qs, headers):
+        return None  # direct + worker proxy both refused
+
+    monkeypatch.setattr(api, "_http_get", fake_http_get)
+
+    out = await api.fetch_racing_data()
+
+    ids = {str(d.get("eventId")) for d in out["details"]}
+    assert "17563096" in ids, "missing race added from Worker KV daily card"
+    added = [d for d in out["details"] if str(d.get("eventId")) == "17563096"][0]
+    assert added["price_source"] == "daily"

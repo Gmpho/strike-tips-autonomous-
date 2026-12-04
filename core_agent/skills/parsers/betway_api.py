@@ -923,7 +923,9 @@ class BetwayAPI:
         cache (or a previous-UTC-day cache refused by daily_event_ids()) made
         _augment_edge_with_daily a silent no-op for days. One GetDaily call per
         cycle here restores the authoritative race list; if Betway/the Worker
-        proxy both refuse, we log and carry on with whatever cache we have.
+        proxy both refuse, read the Worker cron's KV daily key (same data,
+        reachable over the Cloudflare REST API). If nothing is usable, carry on
+        with whatever cache we have.
         """
         if daily_event_ids():
             return True
@@ -931,11 +933,25 @@ class BetwayAPI:
             "sportId=horse-racing&period=Today&isVirtual=false"
             "&countryCode=ZA&timeZoneOffset=2"
         )
+        data = None
         try:
             data = await self._http_get("GetDaily", daily_qs, bw_headers)
         except Exception as exc:  # pragma: no cover - defensive
             logger.debug("Edge-KV daily refresh failed: %s", exc)
-            return False
+        if not (isinstance(data, dict) and data.get("regions")):
+            # Modal -> *.workers.dev is often refused, but the Worker cron
+            # already parks GetDaily in KV. Read it over api.cloudflare.com.
+            try:
+                from core_agent.core import cf_kv
+
+                blob = await cf_kv.kv_get_json("betway:raw:daily")
+                if isinstance(blob, dict):
+                    candidate = blob.get("daily") if isinstance(blob.get("daily"), dict) else blob
+                    if isinstance(candidate, dict) and candidate.get("regions"):
+                        data = candidate
+                        logger.info("Edge-KV daily refresh: using Worker KV daily card")
+            except Exception as exc:  # pragma: no cover - best effort
+                logger.debug("Edge-KV daily KV fallback failed: %s", exc)
         if isinstance(data, dict) and data.get("regions"):
             _save_daily_cache(data)
             logger.info("Edge-KV path refreshed stale GetDaily cache")
