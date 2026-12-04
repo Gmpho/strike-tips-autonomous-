@@ -306,9 +306,12 @@ export const ExoticsView: React.FC = () => {
                           </div>
                           <div className="text-right">
                             <div className="text-[9px] text-theme-secondary font-black">EST. DIVIDEND</div>
-                            <div className="text-xl font-black text-emerald-400 tabular leading-none mt-1">
+                            <div
+                              className="text-xl font-black text-emerald-400 tabular leading-none mt-1"
+                              title="Estimate from field size and market openness — not a pool quote"
+                            >
                               {typeof play.estimated_dividend === 'number' && play.estimated_dividend > 0
-                                ? `R${play.estimated_dividend.toLocaleString()}`
+                                ? `~R${play.estimated_dividend.toLocaleString()}`
                                 : '—'}
                             </div>
                           </div>

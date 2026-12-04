@@ -3,6 +3,7 @@ import { BETTING_ENDPOINTS } from '../lib/api-prefixes';
 import { playAlertTone, playSettleTone, playValueBetTone } from './audio';
 import { apiFetch } from '../lib/api-fetch';
 import { MODAL_ORIGIN } from '../lib/backend-origin';
+import { resolveSnapshotHash } from '../lib/snapshot-hash';
 
 const FAST_INTERVAL = 10000;
 const SLOW_INTERVAL = 60000;
@@ -85,16 +86,37 @@ export class DataBridge {
       const hashRes = await apiFetch('/api/monitoring/snapshot-hash');
       if (!hashRes.ok) return;
       const { snapshot_hash } = await hashRes.json();
-      if (!snapshot_hash || snapshot_hash === this.lastSnapshotHash) return;
-      const fullRes = await apiFetch('/api/monitoring/snapshot');
+      // The Worker answers "none" whenever no published card exists (both KV
+      // keys expire after 5 minutes, and the home monitor can be off for
+      // hours). "none" is a *state*, not a version — see lib/snapshot-hash.ts.
+      // When the Worker has no card, ask Modal for its own tiny hash so the
+      // ~900 KB card is downloaded only when it actually moves (Dec-2026:
+      // treating "none" as a version re-downloaded it every 10s tick).
+      let modalHash: unknown;
+      if (typeof snapshot_hash !== 'string' || !snapshot_hash || snapshot_hash === 'none') {
+        try {
+          const modalHashRes = await fetch(`${MODAL_ORIGIN}/api/monitoring/snapshot-hash`);
+          if (modalHashRes.ok) {
+            modalHash = (await modalHashRes.json())?.snapshot_hash;
+          }
+        } catch {
+          // Backend unreachable — keep the current card and retry next tick.
+        }
+      }
+      const { hash: effectiveHash, fromModal } = resolveSnapshotHash(
+        snapshot_hash,
+        modalHash
+      );
+      if (!effectiveHash || effectiveHash === this.lastSnapshotHash) return;
+      const fullRes = fromModal
+        ? await fetch(`${MODAL_ORIGIN}/api/monitoring/snapshot`)
+        : await apiFetch('/api/monitoring/snapshot');
       if (!fullRes.ok) return;
       let data = await fullRes.json();
-      // The Worker KV keys have a 5-minute TTL. During a long deploy or a
-      // home-monitor outage both keys can expire at once, and the Worker
-      // answers with an empty card even though Modal's volume still holds
-      // the last published snapshot. Fall back to Modal rather than blanking
-      // the whole dashboard.
-      if (!data?.events || Object.keys(data.events).length === 0) {
+      // A Worker card can be present but empty (first publish, or a monitor
+      // cycle that produced no races). Modal's volume still holds the last
+      // good card — fall back rather than blanking the whole dashboard.
+      if (!fromModal && (!data?.events || Object.keys(data.events).length === 0)) {
         try {
           const fallback = await fetch(`${MODAL_ORIGIN}/api/monitoring/snapshot`);
           if (fallback.ok) {
@@ -105,7 +127,7 @@ export class DataBridge {
           // Keep the empty Worker card — there is genuinely nothing to show.
         }
       }
-      this.lastSnapshotHash = data.snapshot_hash || snapshot_hash;
+      this.lastSnapshotHash = effectiveHash;
       const current = hudStore.getState();
       // Drop finished AND expired races at ingestion: `expires_at` (epoch
       // secs = off-time + grace) is stamped server-side, so a snapshot that

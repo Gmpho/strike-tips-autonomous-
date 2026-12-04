@@ -64,9 +64,10 @@ def test_finalise_stamps_jurisdiction_and_fills_dividend():
     assert len(out) == 2
     assert {p["jurisdiction"] for p in out} == {"SA", "UK"}
     by_track = {p["_track"]: p for p in out}
-    # 450.0 per leg is the documented deterministic estimate.
-    assert by_track["Durbanville"]["estimated_dividend"] == 450.0 * 6
-    assert by_track["Catterick"]["estimated_dividend"] == 450.0 * 4
+    # No field/odds context here, so each play gets its family base band —
+    # Bipot R500, Jackpot R3,000 — instead of the old flat R450/leg.
+    assert by_track["Durbanville"]["estimated_dividend"] == 500.0
+    assert by_track["Catterick"]["estimated_dividend"] == 3000.0
 
 
 def test_finalise_keeps_supplied_dividend():

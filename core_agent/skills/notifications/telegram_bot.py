@@ -27,6 +27,43 @@ QUARANTINE_FILENAME = "telegram_blocked.json"
 QUARANTINE_TTL_SECS = 7 * 24 * 3600
 
 
+def _analysis_unavailable_reason(races: List[Dict]) -> str:
+    """Short, honest reason for a meeting with no insight and no value bets.
+
+    "analysis unavailable" alone was indistinguishable from a broken feed, a
+    card with no prices, and a model that simply returned nothing (Dec-2026:
+    a whole morning of UK races reported the same opaque line). Name the
+    actual gap so the report tells the operator what to fix.
+    """
+    if not races:
+        return "no races returned"
+    runners = 0
+    dict_runners = 0
+    priced = 0
+    for race in races:
+        if not isinstance(race, dict):
+            continue
+        # Scan results store runners as plain names, so a live price is only
+        # observable when the caller passes richer runner dicts. Never claim
+        # "no live prices" from a shape that cannot carry one.
+        for runner in race.get("runners") or []:
+            if isinstance(runner, dict):
+                dict_runners += 1
+                try:
+                    odds = float(runner.get("odds") or 0)
+                except (TypeError, ValueError):
+                    odds = 0.0
+                if odds > 1.0:
+                    priced += 1
+            elif str(runner).strip():
+                runners += 1
+    if runners == 0 and dict_runners == 0:
+        return "no runners"
+    if dict_runners and priced == 0:
+        return "no live prices"
+    return "model returned nothing"
+
+
 def _quarantine_path() -> Optional[str]:
     try:
         from core_agent.config.paths import DATA_DIR
@@ -406,7 +443,10 @@ class TelegramNotifier:
             elif any(str(r.get("ai_insight") or "").strip() for r in races):
                 lines.append(f"\n📍 <b>{track.title()}</b> — no value found")
             else:
-                lines.append(f"\n📍 <b>{track.title()}</b> — ⚠️ analysis unavailable")
+                lines.append(
+                    f"\n📍 <b>{track.title()}</b> — ⚠️ analysis unavailable "
+                    f"({_analysis_unavailable_reason(races)})"
+                )
             for race in races:
                 insight = race.get("ai_insight", "")
                 # LLM sometimes returns a JSON blob instead of prose —
@@ -470,7 +510,10 @@ class TelegramNotifier:
             if legs:
                 lines.append(f"    Legs: R{', R'.join(str(r) for r in legs)}")
             if est_div:
-                lines.append(f"    Est. Dividend: R{est_div}")
+                lines.append(
+                    f"    Est. Dividend: ~R{est_div} "
+                    f"<i>(estimate only — not a pool quote)</i>"
+                )
         await self.broadcast("\n".join(lines))
         return True
 

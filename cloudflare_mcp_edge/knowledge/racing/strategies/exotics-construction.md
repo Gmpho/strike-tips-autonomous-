@@ -57,3 +57,14 @@ straight and go wide on the chaos half.
 Re-check every ticket after scratchings: a scratched banker promotes the top
 saver, and a 16-horse field cut to 11 changes Quartet/Trifecta value completely.
 Never run a ticket built on morning fields without a scratching pass.
+
+## Dividend estimates are planning numbers
+
+Any dividend shown next to a ticket is an estimate derived from field size,
+market openness and leg count — never a pool quote and never a promised
+return. See `exotics-pools.md` for the typical bands and the four drivers.
+Two consequences for construction: a short-priced banker makes the ticket
+MORE likely to win and the dividend SMALLER, and the biggest field on the
+ticket sets the payout far more than the average field does. Size stakes off
+the estimate, never off the best case.
+

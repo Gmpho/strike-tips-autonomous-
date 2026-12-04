@@ -275,10 +275,22 @@ def test_pool_estimate_dividend_never_sentinel():
     """A missing estimate must scale with the pool family/leg count and never
     fall back to the 2.0 sentinel that produced a bogus potential_return."""
     from core_agent.core.strike_tips import _pool_estimate_dividend
-    assert _pool_estimate_dividend("EXACTA", [4]) == 150.0
-    assert _pool_estimate_dividend("TRIFECTA", [7]) == 350.0
-    assert _pool_estimate_dividend("QUARTET", [6]) == 600.0
-    assert _pool_estimate_dividend("BIPOT 1", [2, 3, 4, 5, 6, 7]) == 2700.0
-    assert _pool_estimate_dividend("JACKPOT 1", [4, 5, 6, 7]) == 1800.0
-    assert _pool_estimate_dividend("PICK 6", [3, 4, 5, 6, 7, 8]) == 2700.0
+
+    # Neutral race (no field/odds context): one base band per pool family, not
+    # one flat number for every pool.
+    assert _pool_estimate_dividend("EXACTA", [4]) == 120.0
+    assert _pool_estimate_dividend("TRIFECTA", [7]) == 420.0
+    assert _pool_estimate_dividend("QUARTET", [6]) == 1600.0
+    assert _pool_estimate_dividend("BIPOT 1", [2, 3, 4, 5, 6, 7]) == 500.0
+    assert _pool_estimate_dividend("JACKPOT 1", [4, 5, 6, 7]) == 3000.0
+    assert _pool_estimate_dividend("PICK 6", [3, 4, 5, 6, 7, 8]) == 9000.0
     assert _pool_estimate_dividend(None, None) == 450.0
+    # Short AI/fallback codes resolve to their family band.
+    assert _pool_estimate_dividend("JP1", [4, 5, 6, 7]) == 3000.0
+    assert _pool_estimate_dividend("PA", [1, 2, 3, 4, 5, 6, 7]) == 700.0
+    # A big, wide-open field pays more than a small formful one — the flat
+    # constant (R600 on every Quartet) was the Dec-2026 complaint.
+    assert _pool_estimate_dividend("QUARTET", [5], 16, 8.0) > 1600.0
+    assert _pool_estimate_dividend("QUARTET", [5], 6, 1.8) < 1600.0
+    # Never the 2.0 sentinel, never below the R50 floor.
+    assert _pool_estimate_dividend("EXACTA", [1], 2, 1.1) >= 50.0

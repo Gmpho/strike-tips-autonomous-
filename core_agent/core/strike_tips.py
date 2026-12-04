@@ -401,6 +401,111 @@ def _snapshot_live_odds(data_dir: str, today_iso: str) -> Dict[tuple, Dict[str, 
     return out
 
 
+def _races_from_market_snapshot(
+    data_dir: str, track: str, today_iso: str
+) -> "List[ScrapedRace]":
+    """Race shells for ``track`` from the monitor's own published card.
+
+    ``scrape_and_analyze_track`` used to source races exclusively from
+    Betway's live API, then TAB. When both answer empty (Betway 403 waves;
+    TAB dark on an international meeting) a perfectly analysable card sat in
+    ``market_snapshot_latest.json`` — the same card the HUD renders — and the
+    scan reported nothing. This reads it, but only for the day the snapshot
+    itself proves it belongs to (``bf_event_date`` or the write stamp), so a
+    stale card can never be analysed as today's racing.
+
+    The return annotation is a string on purpose: ``ScrapedRace`` is imported
+    further down this module, and the prod image runs Python 3.10, which
+    evaluates annotations eagerly (3.14 defers them, which is why a host run
+    hides the NameError).
+    """
+    import json as _json
+    import os as _os
+
+    from core_agent.skills.parsers.tab4racing import _parse_distance_m
+
+    try:
+        with open(_os.path.join(str(data_dir), "market_snapshot_latest.json")) as f:
+            snap = _json.load(f)
+    except Exception:
+        return []
+
+    snap_day = _snapshot_sast_day(snap)
+    want = _norm_text(track)
+    out: List[ScrapedRace] = []
+    for ev in (snap.get("events") or {}).values():
+        if not isinstance(ev, dict) or ev.get("isFinished"):
+            continue
+        bf_day = str(ev.get("bf_event_date", "") or "")[:10]
+        if bf_day:
+            if bf_day != today_iso:
+                continue
+        elif snap_day != today_iso:
+            # No proof this event belongs to today — never analyse it.
+            continue
+        course_raw = str(ev.get("course") or ev.get("en") or "")
+        course = course_raw.split(":")[-1].strip()
+        if not course or _norm_text(course) != want:
+            continue
+        try:
+            rn = int(ev.get("raceNumber", ev.get("race_number", 0)) or 0)
+        except (TypeError, ValueError):
+            continue
+        if rn <= 0:
+            continue
+        runners: List[ScrapedRunner] = []
+        for r in ev.get("runners") or []:
+            if not isinstance(r, dict) or r.get("non_runner"):
+                continue
+            name = r.get("outcomeName") or r.get("name") or ""
+            if not name:
+                continue
+            try:
+                odds = float(r.get("odds"))
+            except (TypeError, ValueError):
+                odds = 0.0
+            if odds <= 1.0:
+                # Unpriced runner: keep the field intact for analysis; the
+                # value validator drops it when no live price exists.
+                odds = 5.0
+            try:
+                draw = int(r.get("draw") or 0)
+            except (TypeError, ValueError):
+                draw = 0
+            runners.append(
+                ScrapedRunner(
+                    horse_name=str(name),
+                    odds_decimal=odds,
+                    jockey=r.get("jockeyName") or r.get("jockey") or None,
+                    trainer=r.get("trainerName") or r.get("trainer") or None,
+                    barrier=draw,
+                    form=r.get("form") or None,
+                )
+            )
+        if len(runners) < 2:
+            continue
+        off = ev.get("bf_off_time") or ev.get("t") or ev.get("st") or "00:00"
+        out.append(
+            ScrapedRace(
+                track=course,
+                race_number=rn,
+                race_time=str(off).strip()[:5],
+                distance=_parse_distance_m(ev.get("distance_m"), ev.get("name")),
+                track_condition=str(ev.get("track_condition") or "Good"),
+                runners=runners,
+                jurisdiction=str(
+                    ev.get("region")
+                    or ev.get("jurisdiction")
+                    or _jurisdiction_for_track(course)
+                    or "SA"
+                ),
+                meeting_date=today_iso,
+            )
+        )
+    out.sort(key=lambda r: (r.race_time or "", r.race_number))
+    return out
+
+
 def _live_odds_for(prices: Dict[str, float], horse: Any) -> Optional[float]:
     """Resolve one runner's live price from a normalised price map."""
     import difflib as _difflib
@@ -1072,7 +1177,19 @@ def _deterministic_single_race_plays(quals: List[tuple], track_name: str,
     """No-LLM single-race tickets (Oct-2026: Groq 429s left the board with
     zero EXA/TRI/QUA). Banker = live favourite, savers = next shortest —
     honest anchors the balance guard accepts."""
-    _DIVS = {"QUARTET": 600.0, "TRIFECTA": 350.0, "EXACTA": 150.0}
+    _track_key = _norm_text(track_name or "")
+    _odds_pool: Dict[str, float] = {}
+    for _k, _v in (snap_odds or {}).items():
+        if isinstance(_v, dict) and _track_key and (_track_key in _k or _k in _track_key):
+            _odds_pool.update(_v)
+
+    def _anchor_odds(ordered_names: List[str]) -> Optional[float]:
+        for _n in ordered_names:
+            _o = _odds_pool.get(_norm_text(_n))
+            if isinstance(_o, (int, float)) and _o > 1.0:
+                return float(_o)
+        return None
+
     plays: List[Dict] = []
     for rn, names, pools in quals:
         ordered = _order_names_by_live_odds(names, track_name, snap_odds)
@@ -1093,7 +1210,9 @@ def _deterministic_single_race_plays(quals: List[tuple], track_name: str,
             "legs": [rn],
             "combinations": [{"race": rn, "banker": ordered[0], "savers": savers}],
             "estimated_combinations": 1 + len(savers),
-            "estimated_dividend": _DIVS[pool],
+            "estimated_dividend": _pool_estimate_dividend(
+                pool, [rn], len(ordered), _anchor_odds(ordered)
+            ),
             "reasoning": "Deterministic favourite-anchored ticket (LLM top-up unavailable).",
             "_track": track_name,
             "source": "deterministic",
@@ -1111,15 +1230,26 @@ def _deterministic_single_race_plays(quals: List[tuple], track_name: str,
     if best:
         _, triple = best
         combos = []
+        _fields: List[int] = []
+        _anchors: List[float] = []
         for r in triple:
             ordered = _order_names_by_live_odds(_by_num[r][1], track_name, snap_odds)
             combos.append({"race": r, "banker": ordered[0], "savers": ordered[1:3]})
+            _fields.append(len(ordered))
+            _a = _anchor_odds(ordered)
+            if _a:
+                _anchors.append(_a)
         plays.append({
             "pool": "PICK 3",
             "legs": list(triple),
             "combinations": combos,
             "estimated_combinations": 3 * 3 * 3,
-            "estimated_dividend": 800.0,
+            "estimated_dividend": _pool_estimate_dividend(
+                "PICK 3",
+                list(triple),
+                max(_fields) if _fields else None,
+                (sum(_anchors) / len(_anchors)) if _anchors else None,
+            ),
             "reasoning": "Deterministic readable-triple ticket (LLM top-up unavailable).",
             "_track": track_name,
             "source": "deterministic",
@@ -1140,25 +1270,132 @@ _POOL_LEG_COUNTS = (
 )
 
 
-# Canonical pooled dividend estimates for single-race pool families. Mirrors
-# the deterministic blueprint's _DIVS so AI and fallback tickets quote the
-# same ballpark. Multi-leg pools scale with leg count (450 x legs).
-_POOL_SINGLE_DIVS = {"QUARTET": 600.0, "TRIFECTA": 350.0, "EXACTA": 150.0}
+# Typical SA tote dividends (per R1) for a neutral race — the STARTING POINT
+# for the estimate below, never a promised payout. A flat family constant
+# made every card quote the same number (Dec-2026: QUARTET "R600" on every
+# meeting, TRIFECTA "R350" every day), so the figure now moves with field
+# size, how open the race is, and the number of legs.
+_POOL_BASE_DIVS = (
+    ("EXACTA", 120.0),
+    ("TRIFECTA", 420.0),
+    ("QUARTET", 1600.0),
+    ("PICK 3", 800.0),
+    ("BIPOT", 500.0),
+    ("JACKPOT", 3000.0),
+    ("PICK 6", 9000.0),
+    ("PLACE ACCUMULATOR", 700.0),
+)
+_POOL_CANONICAL_LEGS = {
+    "BIPOT": 6, "JACKPOT": 4, "PICK 6": 6, "PLACE ACCUMULATOR": 7, "PICK 3": 3,
+}
+# AI/fallback short codes (BI1, JP2, P6, PA) never contain the family name.
+_POOL_CODE_LABELS = {
+    "BI": "BIPOT", "JP": "JACKPOT", "P6": "PICK 6", "PA": "PLACE ACCUMULATOR",
+}
 
 
-def _pool_estimate_dividend(pool, legs=None) -> float:
-    """Canonical dividend estimate for a play when the model omits one.
+def _pool_estimate_dividend(
+    pool, legs=None, field_size=None, favourite_odds=None
+) -> float:
+    """Bounded dividend *estimate* for a play when the model omits one.
 
     A missing estimated_dividend must never become the 2.0 sentinel
     (Oct-2026: two live tickets carried odds=2.0 and a bogus
-    potential_return). Single-race pools use their family constant;
-    multi-leg pools scale with leg count, matching the blueprint.
+    potential_return). It must not become a fixed number either: a 6-runner
+    exacta and a 20-runner quartet do not pay alike, and a race anchored by a
+    odds-on favourite pays far less than a wide-open one. Start from a typical
+    tote dividend for the family, scale by field size, openness and legs, then
+    round to a human ballpark. Callers must label the figure as an estimate.
     """
     name = str(pool or "").upper()
-    for code, div in _POOL_SINGLE_DIVS.items():
+    base = None
+    canonical_legs = None
+    for code, value in _POOL_BASE_DIVS:
         if code in name:
-            return float(div)
-    return 450.0 * max(1, len(legs or []))
+            base = value
+            canonical_legs = _POOL_CANONICAL_LEGS.get(code)
+            break
+    if base is None:
+        _prefix = next((c for c in ("P6", "PA", "BI", "JP") if name.startswith(c)), None)
+        _label = _POOL_CODE_LABELS.get(_prefix or "")
+        if _label:
+            base = dict(_POOL_BASE_DIVS)[_label]
+            canonical_legs = _POOL_CANONICAL_LEGS.get(_label)
+    if base is None:
+        # Unknown family: keep the old legs-only ballpark rather than guessing
+        # a pool structure we do not recognise.
+        base = 450.0 * max(1, len(legs or []))
+        canonical_legs = None
+
+    # Field size: the finishing-order space grows fast with runners. 8 is
+    # neutral; a 4-horse field cannot pay a big quartet, a 20-horse field
+    # almost certainly does.
+    try:
+        runners = int(field_size or 0)
+    except (TypeError, ValueError):
+        runners = 0
+    if runners >= 2:
+        base *= max(0.4, min(3.0, (runners / 8.0) ** 0.9))
+
+    # Openness: a short-priced anchor makes a formful result likely (small
+    # dividend); a 6.0+ anchor means the race is wide open (big dividend).
+    try:
+        fav = float(favourite_odds or 0)
+    except (TypeError, ValueError):
+        fav = 0.0
+    if fav > 1.0:
+        base *= max(0.55, min(2.5, (fav / 2.5) ** 0.7))
+
+    # Leg count: a 4-leg jackpot pays less than a 6-leg pick 6 for the same
+    # family. Canonical leg counts are neutral.
+    try:
+        n_legs = max(1, len(legs or []))
+    except TypeError:
+        n_legs = 1
+    if canonical_legs and n_legs != canonical_legs:
+        base *= max(0.5, min(2.0, (n_legs / float(canonical_legs)) ** 0.7))
+
+    return float(max(50.0, round(base / 10.0) * 10.0))
+
+
+def _play_market_context(
+    play: Dict, races: List[Dict], snapshot_odds: Optional[Dict] = None
+) -> tuple:
+    """(field_size, anchor_odds) for one play, for the dividend estimate.
+
+    Field size is the biggest field any leg runs in (the leg that decides the
+    payout). Anchor odds is the longest banker price on the ticket — a
+    short-priced anchor means a formful result and a smaller dividend.
+    """
+    field = 0
+    for combo in play.get("combinations") or []:
+        if not isinstance(combo, dict):
+            continue
+        try:
+            rn = int(combo.get("race"))
+        except (TypeError, ValueError):
+            continue
+        info = next(
+            (r for r in races
+             if isinstance(r, dict) and int(r.get("race_number") or 0) == rn),
+            None,
+        )
+        field = max(field, len((info or {}).get("runners") or []))
+    pool: Dict[str, float] = {}
+    track = _norm_text(play.get("_track", ""))
+    for key, names in (snapshot_odds or {}).items():
+        if isinstance(names, dict) and track and (track in key or key in track):
+            pool.update(names)
+    anchor = 0.0
+    for combo in play.get("combinations") or []:
+        if not isinstance(combo, dict):
+            continue
+        banker = combo.get("banker")
+        bname = banker.get("name") if isinstance(banker, dict) else banker
+        price = pool.get(_norm_text(bname))
+        if isinstance(price, (int, float)) and price > 1.0:
+            anchor = max(anchor, float(price))
+    return (field or None), (anchor or None)
 
 
 def _finalise_exotic_plays(
@@ -1209,12 +1446,13 @@ def _finalise_exotic_plays(
             continue
         if not _play_has_no_nrs(play, nr_names):
             continue
+        races = all_results.get(play.get("_track"), []) or []
         dividend = play.get("estimated_dividend")
         if not isinstance(dividend, (int, float)) or dividend <= 0:
+            field, anchor = _play_market_context(play, races, snapshot_odds)
             play["estimated_dividend"] = _pool_estimate_dividend(
-                play.get("pool"), play.get("legs")
+                play.get("pool"), play.get("legs"), field, anchor
             )
-        races = all_results.get(play.get("_track"), []) or []
         for combo in play.get("combinations") or []:
             if not isinstance(combo, dict) or combo.get("distance_m"):
                 continue
@@ -1654,12 +1892,26 @@ class StrikeTips:
                         races = await self.scraper.scrape_racecard(
                             track, today_iso
                         )
-                        if not races:
+                    if not races:
+                        # Last resort: the monitor's published card. It carries
+                        # Betfair-spine and merged-source races that Betway's
+                        # live API never listed, so a blocked or empty live
+                        # feed no longer means "nothing to analyse".
+                        races = _races_from_market_snapshot(
+                            self.data_dir, track, today_iso
+                        )
+                        if races:
                             print(
-                                f"[WARN] TAB also returned no data for {track}. Skipping."
+                                f"[SNAPSHOT] Recovered {len(races)} race(s) for "
+                                f"{track} from the market snapshot"
                             )
-                            self._track_data_cache[track_key] = []
-                            return []
+                    if not races:
+                        print(
+                            f"[WARN] TAB and the market snapshot both returned no "
+                            f"data for {track}. Skipping."
+                        )
+                        self._track_data_cache[track_key] = []
+                        return []
 
                     self._track_data_cache[track_key] = races
                 else:
@@ -2394,7 +2646,9 @@ class StrikeTips:
                     "legs": legs_list,
                     "combinations": combinations,
                     "estimated_combinations": true_combos,
-                    "estimated_dividend": 450.0 * num_legs,
+                    "estimated_dividend": _pool_estimate_dividend(
+                        matched_pool, legs_list
+                    ),
                     "reasoning": f"Algorithmic coverage blueprint covering {num_legs} legs starting at Race {start_race}.",
                     "_track": track_name,
                     "source": "pdf" if from_pdf else "convention",
@@ -3433,6 +3687,17 @@ class StrikeTips:
             savers = (anchors[1:3] if len(anchors) > 1 else runners[1:3])
             if not savers:
                 savers = runners[1:3]
+            anchor_odds = None
+            for vb in vbs:
+                if not isinstance(vb, dict) or str(vb.get("horse") or "") != str(banker):
+                    continue
+                try:
+                    anchor_odds = float(
+                        vb.get("odds_decimal") or vb.get("odds") or 0
+                    ) or None
+                except (TypeError, ValueError):
+                    anchor_odds = None
+                break
 
             # Tricast (trifecta): banker 1st + 2 savers for 2nd/3rd.
             plays.append({
@@ -3440,7 +3705,9 @@ class StrikeTips:
                 "legs": [rn_int],
                 "combinations": [{"race": rn_int, "banker": banker, "savers": list(savers)}],
                 "estimated_combinations": 1 + len(savers),
-                "estimated_dividend": 350.0,
+                "estimated_dividend": _pool_estimate_dividend(
+                    "TRIFECTA", [rn_int], len(runners), anchor_odds
+                ),
                 "reasoning": "UK single-race tricast (Forecast/Tricast) — analysis only.",
                 "_track": track,
                 "source": "uk-single-race",
@@ -3452,7 +3719,9 @@ class StrikeTips:
                 "legs": [rn_int],
                 "combinations": [{"race": rn_int, "banker": banker, "savers": [savers[0]]}],
                 "estimated_combinations": 2,
-                "estimated_dividend": 150.0,
+                "estimated_dividend": _pool_estimate_dividend(
+                    "EXACTA", [rn_int], len(runners), anchor_odds
+                ),
                 "reasoning": "UK single-race forecast (exacta) — analysis only.",
                 "_track": track,
                 "source": "uk-single-race",
@@ -3470,17 +3739,21 @@ class StrikeTips:
                 break
         if len(triple) == 3 and triple[1] == triple[0] + 1 and triple[2] == triple[1] + 1:
             combos = []
+            _fields: List[int] = []
             for rn_int in triple:
                 race = next((r for r in races if int(r.get("race_number", 0) or 0) == rn_int), None)
                 runners = [str(r) for r in ((race or {}).get("runners") or []) if r]
                 banker = runners[0] if runners else "—"
                 combos.append({"race": rn_int, "banker": banker, "savers": runners[1:3]})
+                _fields.append(len(runners))
             plays.append({
                 "pool": "PICK 3",
                 "legs": triple,
                 "combinations": combos,
                 "estimated_combinations": 3 * 3 * 3,
-                "estimated_dividend": 800.0,
+                "estimated_dividend": _pool_estimate_dividend(
+                    "PICK 3", triple, max(_fields) if _fields else None
+                ),
                 "reasoning": "UK single-race Pick 3 — analysis only.",
                 "_track": track,
                 "source": "uk-single-race",
@@ -3660,6 +3933,54 @@ class StrikeTips:
             self._record_paper_bets_for_region(all_results)
         except Exception as e:
             print(f"[WARN] UK paper bet recording failed: {e}")
+        # Persist the regional card's off-times for the settlement tracker.
+        # result_tracker cannot see a UK/IRE race in the SA market snapshot or
+        # the SA daily scan, so its off-time gate failed closed and every
+        # paper bet waited until the next morning to settle (Dec-2026). The
+        # sidecar is merged, not overwritten: two regional scans on one day
+        # must both survive.
+        try:
+            _times_path = os.path.join(
+                self.data_dir, f"region_scan_{date.today().isoformat()}.json"
+            )
+            _times: Dict[str, Dict[str, str]] = {}
+            if os.path.exists(_times_path):
+                try:
+                    with open(_times_path) as _f:
+                        _existing = json.load(_f)
+                    if isinstance(_existing, dict):
+                        _times = {
+                            str(k): dict(v)
+                            for k, v in _existing.items()
+                            if isinstance(v, dict)
+                        }
+                except Exception:
+                    _times = {}
+            for _tname, _races in (all_results or {}).items():
+                for _r in _races or []:
+                    if not isinstance(_r, dict):
+                        continue
+                    _rt = str(_r.get("race_time") or _r.get("time") or "").strip()
+                    if ":" not in _rt:
+                        continue
+                    try:
+                        _rn = int(_r.get("race_number"))
+                    except (TypeError, ValueError):
+                        continue
+                    _times.setdefault(str(_tname), {})[str(_rn)] = _rt[:5]
+            if _times:
+                _tmp = _times_path + ".tmp"
+                with open(_tmp, "w") as _f:
+                    json.dump(_times, _f, indent=2)
+                    _f.flush()
+                    os.fsync(_f.fileno())
+                os.replace(_tmp, _times_path)
+                print(
+                    f"[REGION] Wrote off-times for {len(_times)} meeting(s) to "
+                    f"{os.path.basename(_times_path)}"
+                )
+        except Exception as e:
+            print(f"[WARN] Region off-time sidecar failed: {e}")
         # UK single-race exotics (Forecast/Tricast) — restore visibility on
         # the exotics tab. Jurisdiction set per play; finalised through the
         # same choke point so SA guards apply correctly (non-SA passes).

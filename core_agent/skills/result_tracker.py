@@ -852,8 +852,9 @@ def _find_race_time(
 
     Priority: (1) snapshot `bf_off_time` — the exact Betfair market startTime
     stamped by the merge, immune to TAB "12:00" placeholders; (2) the day's
-    daily_scan race_time; (3) live snapshot display time. Returns None when
-    unknown (no gate applied).
+    daily_scan race_time; (3) the region scan's own off-time sidecar (UK/IRE
+    meetings never appear in the SA snapshot or scan); (4) live snapshot
+    display time. Returns None when unknown (no gate applied).
     """
     import json
     import os
@@ -909,6 +910,25 @@ def _find_race_time(
                     rt = r.get("race_time")
                     if rt:
                         return str(rt).strip()[:5]
+    except Exception:
+        pass
+    # 3. Regional (UK/IRE) off-times. A region scan's meetings are not in the
+    # SA market snapshot or the SA daily scan, so without this the gate above
+    # failed closed and every UK/IE paper bet waited until the next morning to
+    # settle (Dec-2026). The sidecar is written by run_region_scan for the day
+    # it scanned; a missing or unreadable file simply leaves the time unknown.
+    try:
+        with open(os.path.join(base, f"region_scan_{day}.json")) as f:
+            regional = json.load(f)
+        if isinstance(regional, dict):
+            for tname, races in regional.items():
+                if str(tname).lower() != str(track or "").lower():
+                    continue
+                if not isinstance(races, dict):
+                    continue
+                rt = races.get(str(int(race_number)))
+                if rt and ":" in str(rt):
+                    return str(rt).strip()[:5]
     except Exception:
         pass
     # Fallback: live snapshot display time (only meaningful for today's races).

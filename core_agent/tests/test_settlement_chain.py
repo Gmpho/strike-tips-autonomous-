@@ -448,6 +448,39 @@ def test_race_off_datetime_from_scan_file(tmp_path):
         assert ResultTracker._race_off_datetime("vaal", 4, day, data_dir="/nonexistent") is None
 
 
+def test_race_off_datetime_from_region_sidecar(tmp_path):
+    """UK/IE meetings only ever appear in the region scan's off-time sidecar.
+
+    Regression (Dec-2026): without it `_race_off_datetime` returned None, the
+    off-time gate failed closed, and every UK/IE paper bet waited until the
+    next morning to settle even though the result was already published.
+    """
+    import json
+
+    day = date.today().isoformat()
+    (tmp_path / f"region_scan_{day}.json").write_text(json.dumps({
+        "Catterick": {"3": "14:20", "4": "14:55"},
+    }))
+    with patch.object(ResultTracker, "_race_off_datetime", staticmethod(_REAL_RACE_OFF_DATETIME)):
+        off = ResultTracker._race_off_datetime(
+            "catterick", 3, day, data_dir=str(tmp_path)
+        )
+        assert off is not None and (off.hour, off.minute) == (14, 20)
+        # Unknown race in a known meeting, and an unknown meeting: both stay
+        # unknown, so the gate keeps failing closed rather than guessing.
+        assert ResultTracker._race_off_datetime(
+            "catterick", 9, day, data_dir=str(tmp_path)
+        ) is None
+        assert ResultTracker._race_off_datetime(
+            "kempton", 3, day, data_dir=str(tmp_path)
+        ) is None
+        # A malformed sidecar must not raise.
+        (tmp_path / f"region_scan_{day}.json").write_text("{not json")
+        assert ResultTracker._race_off_datetime(
+            "catterick", 3, day, data_dir=str(tmp_path)
+        ) is None
+
+
 def test_void_settlement_reverses_money(tmp_path):
     from core_agent.skills.bankroll_manager.governor import BankrollGovernor
 
