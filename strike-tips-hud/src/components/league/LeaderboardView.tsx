@@ -87,6 +87,7 @@ export const LeaderboardView: React.FC = () => {
   // the punter. They get their own board and never share a rank.
   const [board, setBoard] = useState<'punters' | 'system'>('punters');
   const [sort, setSort] = useState<'form' | 'value' | 'strike' | 'weekly' | 'total'>('form');
+  const [playerSort, setPlayerSort] = useState<'settled' | 'form' | 'points' | 'strike'>('settled');
   const [tab, setTab] = useState<'record' | 'players' | 'meetings' | 'formula'>('record');
   const [expandedPlayer, setExpandedPlayer] = useState<string | null>(null);
   const [playerPicks, setPlayerPicks] = useState<Record<string, any[]>>({});
@@ -170,14 +171,17 @@ export const LeaderboardView: React.FC = () => {
   // Every player row, including unranked ones (<5 settled tips). The ranked
   // board filters those out, but community tips should still be visible.
   const playerRows: Row[] = (puntersData?.all_rows || []).filter((r: Row) => r.entity_type === 'player');
-  // Ranked punters first, then whoever has settled the most, then points.
+  // Ranked punters first, then sorted by the chosen column.
   // Unranked-but-active punters must never be buried under an empty board.
   const sortedPlayers = useMemo(() => [...playerRows].sort((a, b) => {
     if (a.qualified !== b.qualified) return a.qualified ? -1 : 1;
+    if (playerSort === 'form' && b.form_rating !== a.form_rating) return b.form_rating - a.form_rating;
+    if (playerSort === 'points' && b.total_points !== a.total_points) return b.total_points - a.total_points;
+    if (playerSort === 'strike' && b.strike_rate !== a.strike_rate) return b.strike_rate - a.strike_rate;
     if (b.settled !== a.settled) return b.settled - a.settled;
     if (b.total_points !== a.total_points) return b.total_points - a.total_points;
     return a.handle.localeCompare(b.handle);
-  }), [data]);
+  }), [data, playerSort]);
 
   // One card per meeting, ordered by first race off time.
   const meetings = useMemo(() => {
@@ -596,9 +600,27 @@ export const LeaderboardView: React.FC = () => {
                 <Users className="w-4 h-4 text-slate-400" /> Players
                 <span className="text-xs text-slate-500 font-normal">({sortedPlayers.length})</span>
               </h3>
-              <p className="text-[11px] text-slate-500">
-                {data?.min_tips ?? 5} settled tips to rank · tap a row for picks
-              </p>
+              <div className="flex items-center gap-2 flex-wrap">
+                <div className="flex items-center gap-1 text-[11px]">
+                  <span className="text-slate-500 mr-1">Sort:</span>
+                  {(['settled', 'form', 'points', 'strike'] as const).map(k => (
+                    <button
+                      key={k}
+                      onClick={() => setPlayerSort(k)}
+                      className={`px-2 py-0.5 rounded-md capitalize transition-colors ${
+                        playerSort === k
+                          ? 'bg-yellow-500/20 text-yellow-300 font-semibold'
+                          : 'bg-slate-800 text-slate-400 hover:text-white'
+                      }`}
+                    >
+                      {k}
+                    </button>
+                  ))}
+                </div>
+                <p className="text-[11px] text-slate-500">
+                  {data?.min_tips ?? 5} settled tips to rank · tap a row for picks
+                </p>
+              </div>
             </div>
 
             {sortedPlayers.length === 0 ? (

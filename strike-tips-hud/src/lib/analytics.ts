@@ -350,3 +350,25 @@ export function fmtRand(v: number): string {
   if (a >= 1000) return `R${(v / 1000).toFixed(1)}k`;
   return `R${Math.round(v)}`;
 }
+
+/**
+ * Capped ROI% per track from settled bets (matches backend `bet_analytics._track_stats`).
+ * Caps each ticket's return at `cap * stake` so one pool jackpot cannot crown a track.
+ */
+export function cappedTrackRoi(bets: SettledBet[], cap = 10): Record<string, number> {
+  const agg = new Map<string, { staked: number; capped: number }>();
+  for (const b of bets) {
+    const track = b.track.trim().toLowerCase();
+    if (track.length < 2 || b.stake <= 0) continue;
+    const cur = agg.get(track) || { staked: 0, capped: 0 };
+    cur.staked += b.stake;
+    cur.capped += Math.min(b.payout, cap * b.stake);
+    agg.set(track, cur);
+  }
+  const out: Record<string, number> = {};
+  for (const [track, row] of agg.entries()) {
+    if (row.staked <= 0) continue;
+    out[track] = Math.round(((row.capped - row.staked) / row.staked) * 1000) / 10;
+  }
+  return out;
+}

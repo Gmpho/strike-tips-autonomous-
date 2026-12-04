@@ -3,7 +3,7 @@ import { TrendingUp, Activity, Target, BarChart2, Layers, AlertTriangle, ShieldC
 import { motion } from 'framer-motion';
 import { useHUD } from '../../hooks/useHUD';
 import type { BookStats, BookTracks, RankedTrack } from '../../types';
-import { settledBets as toSettled, isPoolTicket } from '../../lib/analytics';
+import { settledBets as toSettled, isPoolTicket, cappedTrackRoi } from '../../lib/analytics';
 import type { BetLike } from '../../lib/analytics';
 
 // ApexCharts suite ships in its own on-demand chunk (treeshaken core +
@@ -411,6 +411,7 @@ export const AnalyticsView: React.FC = () => {
             bets={scopedBets}
             stats={paper}
             tracks={paperTracks}
+            chartWindow={chartWindow}
             windowNote={windowNote}
           />
         </Suspense>
@@ -510,29 +511,53 @@ const Paper = ({
   bets,
   stats,
   tracks,
+  chartWindow,
   windowNote,
 }: {
   bets: BetLike[];
   stats: BookStats | undefined;
   tracks: BookTracks | undefined;
+  chartWindow: '7d' | 'all';
   windowNote: string;
 }) => {
   const Charts = useChartsModule();
+  const settled = React.useMemo(() => toSettled(bets), [bets]);
+  const cap = tracks?.cap ?? 10;
+  const capped = React.useMemo(() => {
+    if (chartWindow === 'all' && tracks?.roiCappedByTrack && Object.keys(tracks.roiCappedByTrack).length > 0) {
+      return tracks.roiCappedByTrack;
+    }
+    return cappedTrackRoi(settled, cap);
+  }, [chartWindow, tracks, settled, cap]);
+  const winLoss = React.useMemo(() => {
+    if (chartWindow === 'all' && stats) {
+      return {
+        wins: stats.wins ?? 0,
+        losses: stats.losses ?? 0,
+        settled: stats.settledBets ?? 0,
+      };
+    }
+    const wins = settled.filter((b) => b.won).length;
+    return {
+      wins,
+      losses: settled.length - wins,
+      settled: settled.length,
+    };
+  }, [chartWindow, stats, settled]);
   if (!Charts) return <><ChartSkeleton /><ChartSkeleton /></>;
-  const capped = tracks?.roiCappedByTrack ?? {};
   return (
     <div className="space-y-5 sm:space-y-8">
       <div className="grid grid-cols-1 xl:grid-cols-2 gap-5 sm:gap-8">
         <Charts.TrackRoiChart
           roiByTrack={capped}
-          title="ROI by Track · capped"
-          note={`each ticket ≤ ${tracks?.cap ?? 10}× stake`}
+          title={`ROI by Track · capped (${windowNote})`}
+          note={`all tickets · ≤ ${cap}× stake`}
         />
         <Charts.WinLossDonut
-          wins={stats?.wins ?? 0}
-          losses={stats?.losses ?? 0}
-          title="Win / Loss · paper"
-          note={`${stats?.settledBets ?? 0} settled`}
+          wins={winLoss.wins}
+          losses={winLoss.losses}
+          title={`Win / Loss · paper (${windowNote})`}
+          note={`${winLoss.settled} settled`}
         />
       </div>
       <Charts.ExoticsTable bets={bets} />

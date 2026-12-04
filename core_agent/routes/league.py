@@ -978,7 +978,9 @@ async def me(response: Response, authorization: Optional[str] = Header(None)):
     _sync_volume()
     picks = [p for p in _load_user_picks() if p.get("user_id") == uid]
     picks.sort(key=lambda p: str(p.get("created_at") or ""), reverse=True)
-    settled = [p for p in picks if p.get("settled")]
+    settled = [p for p in picks if p.get("settled") and not p.get("void")]
+    void_count = sum(1 for p in picks if p.get("settled") and p.get("void"))
+    pending_count = sum(1 for p in picks if not p.get("settled"))
     wins = sum(1 for p in settled if _is_win(p))
     places = sum(1 for p in settled if _is_place(p))
     points = sum(int(p.get("points") or 0) for p in settled)
@@ -995,7 +997,8 @@ async def me(response: Response, authorization: Optional[str] = Header(None)):
         "summary": {
             "tips": len(picks),
             "settled": len(settled),
-            "pending": len(picks) - len(settled),
+            "pending": pending_count,
+            "void": void_count,
             "wins": wins,
             "places": places,
             "strike_rate": (wins / len(settled)) if settled else 0.0,
