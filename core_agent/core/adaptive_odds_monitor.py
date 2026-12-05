@@ -1297,19 +1297,60 @@ def _drop_stale_card_entries(state: dict) -> dict:
     Saturday Scottsville races on a Monday with no SA meeting, and a card that
     swung 349↔31↔272). GetDaily is authoritative for what exists today; Betfair
     spine rows (``bf:`` ids) are validated by their own market list instead.
+
+    The id list alone is not authoritative either: an overnight GetDaily can be
+    the previous day's card while the cache is stamped "today" (5 Dec 2026 — the
+    abandoned 4 Dec Fairview/Greyville meeting stayed on the card all morning and
+    every race re-anchored to today's clock). Each id's own SAST race day decides,
+    and a fresh card with *no* race today closes every Betway row instead of
+    being read as "no card, leave the gate open".
     """
     try:
-        ids = state.get("daily_ids")
-        today_ids = {int(i) for i in ids} if ids else set()
-        if not today_ids:
-            from core_agent.skills.parsers.betway_api import daily_event_ids
+        from core_agent.skills.parsers.betway_api import (
+            daily_event_days,
+            daily_event_ids,
+        )
 
-            today_ids = daily_event_ids()
+        days = daily_event_days()
     except Exception as exc:  # pragma: no cover - defensive
         logger.debug("Daily card check skipped: %s", exc)
         return state
+
+    today_sast = (datetime.now(timezone.utc) + timedelta(hours=2)).date()
+    today_ids: set = set()
+    state_ids = state.get("daily_ids")
+    if state_ids:
+        for raw_id in state_ids:
+            try:
+                eid = int(raw_id)
+            except (TypeError, ValueError):
+                continue
+            day = days.get(eid)
+            # Unknown day is not proof of a ghost; a known earlier day is.
+            if day is None or day == today_sast:
+                today_ids.add(eid)
+    if days:
+        today_ids |= {
+            eid for eid, day in days.items() if day is None or day == today_sast
+        }
+    prune_all_numeric = False
     if not today_ids:
-        return state
+        if not days:
+            try:
+                today_ids = daily_event_ids()
+            except Exception:  # pragma: no cover - defensive
+                return state
+            if not today_ids:
+                # No trustworthy card at all — leave the gate open.
+                return state
+        else:
+            # A fresh card exists but every row starts on an earlier day:
+            # that is yesterday's card. Close it out rather than keep ghosts.
+            prune_all_numeric = True
+            logger.info(
+                "GetDaily card has no race on %s — pruning every Betway row",
+                today_sast,
+            )
 
     events = state.get("events") or {}
     kept: dict = {}
@@ -1326,7 +1367,6 @@ def _drop_stale_card_entries(state: dict) -> dict:
                     datetime.fromtimestamp(exp - 120, timezone.utc)
                     + timedelta(hours=2)
                 ).date()
-                today_sast = (datetime.now(timezone.utc) + timedelta(hours=2)).date()
                 if off_day != today_sast:
                     dropped += 1
                     continue
@@ -1336,6 +1376,9 @@ def _drop_stale_card_entries(state: dict) -> dict:
             numeric = int(key)
         except (TypeError, ValueError):
             kept[eid] = ev
+            continue
+        if prune_all_numeric:
+            dropped += 1
             continue
         if numeric in today_ids:
             kept[eid] = ev

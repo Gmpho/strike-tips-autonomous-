@@ -29,8 +29,19 @@ def _slot(events, age_secs):
     return {"ts": _iso(age_secs), "events": events}
 
 
+def _sast_noon_epoch(days: int = 0) -> float:
+    """Epoch for SAST noon ``days`` from today — stable regardless of run hour."""
+    today_sast = (datetime.now(timezone.utc) + timedelta(hours=2)).date()
+    day = today_sast + timedelta(days=days)
+    return datetime(
+        day.year, day.month, day.day, 12, 0, tzinfo=timezone(timedelta(hours=2))
+    ).timestamp()
+
+
 def _daily_payload(events):
-    now = time.time()
+    # Anchor offsets to today's SAST noon: a raw "now + 6h" crosses midnight for
+    # an evening test run and the new day filter would (correctly) skip it.
+    now = _sast_noon_epoch()
     return {
         "regions": [
             {
@@ -82,6 +93,44 @@ async def test_edge_kv_reader_includes_modal_daily_key(monkeypatch):
     assert result is not None
     assert [d["eventId"] for d in result["details"]] == ["99"]
     assert result["details"][0]["price_source"] == "daily"
+
+
+@pytest.mark.asyncio
+async def test_parked_daily_row_from_an_earlier_day_is_not_read(monkeypatch):
+    """A 12h-lived parked row must not resurrect yesterday's abandoned meeting."""
+    yesterday_ms = int((time.time() - DAY) * 1000)
+    today_ms = int(time.time() * 1000)
+    daily = _slot(
+        {
+            "17563065": {
+                "payload": {
+                    "eventId": "17563065",
+                    "price_source": "daily",
+                    "result": {"events": [{"expectedStartEpoch": yesterday_ms}]},
+                },
+                "region": "South Africa",
+                "league": "Fairview",
+            },
+            "17567191": {
+                "payload": {
+                    "eventId": "17567191",
+                    "price_source": "daily",
+                    "result": {"events": [{"expectedStartEpoch": today_ms}]},
+                },
+                "region": "South Africa",
+                "league": "Kenilworth",
+            },
+        },
+        30,
+    )
+
+    async def fake_get(key):
+        return daily if key == cf_kv.MODAL_DAILY_KEY else None
+
+    monkeypatch.setattr(cf_kv, "kv_get_json", fake_get)
+    result = await BetwayAPI().fetch_from_edge_kv()
+    assert result is not None
+    assert [d["eventId"] for d in result["details"]] == ["17567191"]
 
 
 @pytest.mark.asyncio

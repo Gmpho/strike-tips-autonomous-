@@ -7,7 +7,7 @@ import random
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from .tab4racing import ScrapedRace, ScrapedRunner, _parse_distance_m
 from core_agent.core.http_client import get_async_client
 
@@ -380,6 +380,32 @@ def _save_refresh_state(state: Dict[str, float], now: float) -> None:
 
 
 
+def _sast_day(value: Any) -> Optional[date]:
+    """SAST calendar day for a Betway ``expectedStartEpoch`` (ms or secs).
+
+    The API mixes millisecond and second stamps, so infer from magnitude.
+    Returns ``None`` for missing/unparseable values — callers then keep the
+    row rather than guessing a date and pruning a live race.
+    """
+    try:
+        epoch = float(value or 0)
+    except (TypeError, ValueError):
+        return None
+    if epoch <= 0:
+        return None
+    if epoch > 1e11:  # milliseconds (current stamps are ~1.8e12)
+        epoch /= 1000.0
+    # A stamp more than a year from now is a placeholder, not a race date
+    # (9999999999 → year 2286). Unknown day means "keep", never "prune".
+    if abs(epoch - time.time()) > 366 * 86400:
+        return None
+    return (datetime.fromtimestamp(epoch, timezone.utc) + timedelta(hours=2)).date()
+
+
+def _today_sast() -> date:
+    return (datetime.now(timezone.utc) + timedelta(hours=2)).date()
+
+
 def _details_from_daily(
     data: Dict[str, Any],
     have_ids: set,
@@ -399,12 +425,20 @@ def _details_from_daily(
     """
     out: List[Dict[str, Any]] = []
     have = {str(x) for x in have_ids}
+    today_sast = _today_sast()
     for reg in data.get("regions", []) or []:
         reg_name = str(reg.get("name") or "")
         if not any(a in reg_name for a in allowed_regions):
             continue
         for event in reg.get("sportEvents", []) or []:
             if not isinstance(event, dict) or event.get("isFinished"):
+                continue
+            # GetDaily's "Today" can still hand back the previous day's card
+            # (5 Dec 2026: the whole 4 Dec Fairview/Greyville meeting came
+            # back unfinished after abandonment). The event's own start epoch
+            # is the only reliable date — a wall clock is not.
+            day = _sast_day(event.get("expectedStartEpoch"))
+            if day is not None and day != today_sast:
                 continue
             eid = event.get("eventId")
             if eid is None or str(eid) in have:
@@ -429,49 +463,95 @@ def _details_from_daily(
     return out
 
 
+def _fresh_daily_payload(
+    max_age_seconds: float = _DAILY_CACHE_MAX_AGE_SECS,
+) -> Optional[Dict[str, Any]]:
+    """Payload of the fresh GetDaily cache, or ``None`` when untrusted.
+
+    Same trust window as the parser's own cache, and refuses a cache stamped on
+    a previous UTC day — yesterday's list must never prune today's card.
+    """
+    try:
+        blob = json.loads(Path(_DAILY_CACHE_PATH).read_text())
+    except Exception:
+        return None
+    if not isinstance(blob, dict):
+        return None
+    try:
+        ts = float(blob.get("ts") or 0)
+    except (TypeError, ValueError):
+        return None
+    if not ts or time.time() - ts > max_age_seconds:
+        return None
+    if (
+        datetime.fromtimestamp(ts, timezone.utc).date()
+        != datetime.now(timezone.utc).date()
+    ):
+        return None
+    data = blob.get("payload")
+    return data if isinstance(data, dict) else None
+
+
+def _daily_events(
+    max_age_seconds: float = _DAILY_CACHE_MAX_AGE_SECS,
+) -> List[Tuple[int, Optional[date]]]:
+    """``(eventId, SAST race day)`` pairs from the fresh GetDaily cache."""
+    data = _fresh_daily_payload(max_age_seconds)
+    if not isinstance(data, dict):
+        return []
+    pairs: List[Tuple[int, Optional[date]]] = []
+    for reg in data.get("regions", []) or []:
+        if not isinstance(reg, dict):
+            continue
+        for event in reg.get("sportEvents", []) or []:
+            if not isinstance(event, dict) or event.get("eventId") is None:
+                continue
+            try:
+                eid = int(event["eventId"])
+            except (TypeError, ValueError):
+                continue
+            pairs.append((eid, _sast_day(event.get("expectedStartEpoch"))))
+    return pairs
+
+
 def daily_event_ids(max_age_seconds: float = _DAILY_CACHE_MAX_AGE_SECS) -> set:
-    """Event ids on today's authoritative GetDaily card ({} when unavailable).
+    """Event ids racing *today* on the fresh GetDaily card ({} when unavailable).
 
     GetDaily is the only source that says what races exist *today*. Carry-forward
     and the registry restore by id, and ``t`` has no date, so a Saturday race can
     re-anchor to Monday's clock and look upcoming forever. Anything absent from a
     fresh GetDaily is yesterday's card and must go.
 
-    Uses the same trust window as the parser's own daily cache, and refuses a
-    cache stamped on a previous UTC day — yesterday's list must never prune
-    today's card. Returns an empty set when unavailable, which disables the gate.
+    The cache's timestamp alone is not enough: on 5 Dec 2026 a card fetched
+    overnight still carried the whole 4 Dec Fairview/Greyville meeting (the
+    abandoned one) and was stamped "today" on save, so every row passed the gate
+    and re-anchored to today's clock. Each event's own ``expectedStartEpoch``
+    decides its day; rows from an earlier SAST day are excluded. Rows with no
+    usable epoch are kept (unknown day is not proof of a ghost).
+
+    Returns an empty set when unavailable, which lets the caller decide between
+    "no card" (gate disabled) and "a card with no race today" (prune ghosts) —
+    see :func:`daily_event_days`.
     """
-    try:
-        blob = json.loads(Path(_DAILY_CACHE_PATH).read_text())
-    except Exception:
-        return set()
-    if not isinstance(blob, dict):
-        return set()
-    try:
-        ts = float(blob.get("ts") or 0)
-    except (TypeError, ValueError):
-        return set()
-    if not ts or time.time() - ts > max_age_seconds:
-        return set()
-    if (
-        datetime.fromtimestamp(ts, timezone.utc).date()
-        != datetime.now(timezone.utc).date()
-    ):
-        return set()
-    data = blob.get("payload")
-    if not isinstance(data, dict):
-        return set()
-    ids: set = set()
-    for reg in data.get("regions", []) or []:
-        for event in reg.get("sportEvents", []) or []:
-            eid = event.get("eventId") if isinstance(event, dict) else None
-            if eid is None:
-                continue
-            try:
-                ids.add(int(eid))
-            except (TypeError, ValueError):
-                continue
-    return ids
+    today = _today_sast()
+    return {
+        eid
+        for eid, day in _daily_events(max_age_seconds)
+        if day is None or day == today
+    }
+
+
+def daily_event_days(
+    max_age_seconds: float = _DAILY_CACHE_MAX_AGE_SECS,
+) -> Dict[int, Optional[date]]:
+    """Map of fresh-card event id → SAST race day ({} when no fresh card).
+
+    An empty id list is ambiguous: no card at all (gate must stay open) versus a
+    card whose every race is from an earlier day (gate must close on all of
+    them). This map disambiguates — a non-empty map with no ``today`` entry
+    means "we have yesterday's card", so the caller prunes every Betway row.
+    """
+    return dict(_daily_events(max_age_seconds))
 
 
 class BetwayAPI:
@@ -766,6 +846,20 @@ class BetwayAPI:
                 det = entry.get("payload")
                 if not isinstance(det, dict):
                     continue
+                if key == cf_kv.MODAL_DAILY_KEY:
+                    # The parked daily rows live for 12h, so an abandoned
+                    # meeting parked this morning would otherwise come back
+                    # from KV all day (Fairview/Greyville, 5 Dec 2026). Their
+                    # own start epoch is the only date that can be trusted.
+                    rows = (det.get("result") or {}).get("events") or []
+                    start = (
+                        rows[0].get("expectedStartEpoch")
+                        if rows and isinstance(rows[0], dict)
+                        else None
+                    )
+                    day = _sast_day(start)
+                    if day is not None and day != _today_sast():
+                        continue
                 det = dict(det)
                 det["eventId"] = eid
                 det["regionName"] = entry.get("region") or "Unknown"

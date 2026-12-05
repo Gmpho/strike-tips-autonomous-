@@ -114,6 +114,106 @@ def test_unavailable_daily_list_never_empties_the_card(monkeypatch):
     assert set(out["events"]) == {"101"}
 
 
+def _sast_noon_ms(days=0):
+    today_sast = (datetime.now(timezone.utc) + timedelta(hours=2)).date()
+    day = today_sast + timedelta(days=days)
+    noon = datetime(
+        day.year, day.month, day.day, 12, 0, tzinfo=timezone(timedelta(hours=2))
+    )
+    return int(noon.timestamp() * 1000)
+
+
+def test_daily_ids_exclude_previous_day_events_in_a_fresh_cache(tmp_path, monkeypatch):
+    """A card stamped "today" can still be yesterday's races.
+
+    5 Dec 2026: the cache was refreshed at 05:02 SAST with the whole 4 Dec
+    Fairview/Greyville card (all isFinished), so ``daily_event_ids`` admitted
+    every ghost. Each event's own start epoch must decide.
+    """
+    path = tmp_path / "daily.json"
+    monkeypatch.setattr(bw, "_DAILY_CACHE_PATH", str(path))
+    bw._save_daily_cache({
+        "regions": [{
+            "name": "South Africa",
+            "sportEvents": [
+                {"eventId": 11, "expectedStartEpoch": _sast_noon_ms(-1)},
+                {"eventId": 12, "expectedStartEpoch": _sast_noon_ms(0)},
+            ],
+        }]
+    })
+    assert bw.daily_event_ids() == {12}
+    days = bw.daily_event_days()
+    assert set(days) == {11, 12}
+    assert days[12] == (datetime.now(timezone.utc) + timedelta(hours=2)).date()
+    assert days[11] != days[12]
+
+
+def test_yesterdays_ids_in_state_are_not_trusted(monkeypatch):
+    """The id list handed in by the fetch is not proof of today's card."""
+    today_sast = (datetime.now(timezone.utc) + timedelta(hours=2)).date()
+    yesterday = today_sast - timedelta(days=1)
+    monkeypatch.setattr(bw, "daily_event_days", lambda *a, **k: {501: yesterday})
+    monkeypatch.setattr(bw, "daily_event_ids", lambda *a, **k: {501})
+    state = {
+        "daily_ids": [501],
+        "events": {
+            "501": {
+                "en": "South Africa: Fairview",
+                "raceNumber": 1,
+                "t": _future_t(),
+            }
+        },
+    }
+    out = mon._drop_stale_card_entries(state)
+    assert out["events"] == {}, (
+        "an id carried on yesterday's card must not admit a race"
+    )
+
+
+def test_card_with_no_race_today_prunes_every_betway_row(monkeypatch):
+    """A fresh card holding only earlier-day races closes the card, not opens it."""
+    today_sast = (datetime.now(timezone.utc) + timedelta(hours=2)).date()
+    yesterday = today_sast - timedelta(days=1)
+    monkeypatch.setattr(
+        bw, "daily_event_days", lambda *a, **k: {501: yesterday, 502: yesterday}
+    )
+    monkeypatch.setattr(bw, "daily_event_ids", lambda *a, **k: set())
+    state = {
+        "events": {
+            "501": {"en": "South Africa: Fairview", "raceNumber": 1, "t": _future_t()},
+            "502": {"en": "South Africa: Greyville", "raceNumber": 1, "t": _future_t()},
+        }
+    }
+    out = mon._drop_stale_card_entries(state)
+    assert out["events"] == {}
+    assert out["count"] == 0
+
+
+def test_details_from_daily_skip_previous_day_races():
+    """Unfinished rows (an abandoned meeting) must not be re-added from GetDaily."""
+    payload = {
+        "regions": [{
+            "name": "South Africa",
+            "sportEvents": [
+                {
+                    "eventId": 7,
+                    "isFinished": False,
+                    "expectedStartEpoch": _sast_noon_ms(-1),
+                    "raceEventDetails": {"racers": [{"name": "Ghost"}]},
+                },
+                {
+                    "eventId": 8,
+                    "isFinished": False,
+                    "expectedStartEpoch": _sast_noon_ms(0),
+                    "raceEventDetails": {"racers": [{"name": "Live"}]},
+                },
+            ],
+        }]
+    }
+    out = bw._details_from_daily(payload, set(), ["South Africa"])
+    assert [d["eventId"] for d in out] == [8]
+
+
 def test_lifetime_stamp_expires_a_race_whose_clock_looks_upcoming():
     now = datetime.now(timezone.utc).replace(tzinfo=None)
     ancient = (now - timedelta(hours=48)).replace(tzinfo=timezone.utc).timestamp()
