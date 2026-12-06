@@ -29,8 +29,9 @@ MAX_SAVED_EPISODES = 30
 MAX_SYNTH_CHARS = 1000
 
 GEMINI_SCRIPT_MODEL = "gemini-3.8-flash"
+GEMINI_SAFE_MODEL = "gemini-2.5-flash"
 GEMMA4_SCRIPT_MODEL = "gemma-4-31b-it"
-GROQ_SCRIPT_MODEL = "llama-3.3-70b-versatile"
+GROQ_SCRIPT_MODEL = "openai/gpt-oss-120b"
 
 SWARM_ROSTER: Dict[str, Dict[str, str]] = {
     "host": {"name": "Sipho Ndlovu", "title": "Lead Paddock Presenter", "voice": "Kore", "avatar": "🎙️"},
@@ -158,7 +159,7 @@ async def _call_gemini_script(prompt: str, model: str, api_key: str) -> Dict[str
             "responseMimeType": "application/json",
         },
     }
-    async with httpx.AsyncClient(timeout=45.0) as client:
+    async with httpx.AsyncClient(timeout=30.0) as client:
         resp = await client.post(url, json=payload)
         if resp.status_code != 200:
             raise RuntimeError(f"Gemini ({model}) HTTP {resp.status_code}: {resp.text[:250]}")
@@ -420,14 +421,16 @@ async def generate_podcast_script(
     parsed: Optional[Dict[str, Any]] = None
     last_err: Optional[Exception] = None
 
-    # Honor requested engine, falling back to Gemini 3.8 Flash if primary fails
+    # Honor the requested engine, then fall back through the live provider chain.
+    # gemini-3.8-flash can return 503 UNAVAILABLE under load, so 2.5 Flash is the
+    # always-available safety net before Groq.
     attempts: List[str] = []
     if eng == "groq":
-        attempts = ["groq", "gemini"]
+        attempts = ["groq", "gemini", "gemini_safe"]
     elif eng == "gemma4":
-        attempts = ["gemma4", "gemini"]
+        attempts = ["gemma4", "gemini", "gemini_safe"]
     else:
-        attempts = ["gemini", "groq"]
+        attempts = ["gemini", "gemini_safe", "gemma4", "groq"]
 
     for attempt in attempts:
         try:
@@ -436,6 +439,9 @@ async def generate_podcast_script(
                 break
             if attempt == "gemma4" and gemini_key:
                 parsed = await _call_gemini_script(prompt, GEMMA4_SCRIPT_MODEL, gemini_key)
+                break
+            if attempt == "gemini_safe" and gemini_key:
+                parsed = await _call_gemini_script(prompt, GEMINI_SAFE_MODEL, gemini_key)
                 break
             if attempt == "gemini" and gemini_key:
                 parsed = await _call_gemini_script(prompt, GEMINI_SCRIPT_MODEL, gemini_key)

@@ -21,9 +21,13 @@ interface SwarmAgentDialogue {
 
 const MODAL_ORIGIN = 'https://gmpho--strike-tips-racing-serve-api.modal.run';
 const GEMINI_SCRIPT_MODEL = 'gemini-3.8-flash';
+// gemini-3.8-flash returns 503 UNAVAILABLE under load — 2.5 Flash is the
+// always-available safety net before we drop to Groq.
+const GEMINI_SAFE_MODEL = 'gemini-2.5-flash';
 const GEMMA4_SCRIPT_MODEL = 'gemma-4-31b-it';
 const GEMINI_TTS_MODEL = 'gemini-3.1-flash-tts-preview';
-const GROQ_SCRIPT_MODEL = 'llama-3.3-70b-versatile';
+// llama-3.3-70b-versatile is retired on this key (404 model_not_found).
+const GROQ_SCRIPT_MODEL = 'openai/gpt-oss-120b';
 
 const RATE_WINDOW_MS = 60_000;
 const GENERATE_RATE_MAX = 8;
@@ -163,6 +167,8 @@ async function callGeminiScript(apiKey: string, model: string, prompt: string): 
     {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
+      // Bound each attempt so a stalled model cannot eat the whole 65s HUD budget.
+      signal: AbortSignal.timeout(20_000),
       body: JSON.stringify({
         contents: [{ parts: [{ text: prompt }] }],
         generationConfig: { temperature: 0.7, maxOutputTokens: 2400, responseMimeType: 'application/json' },
@@ -318,10 +324,10 @@ Format your output as valid JSON matching this exact structure:
 Output raw JSON only.`;
 
       const attempts = engine === 'groq'
-        ? ['groq', 'gemini']
+        ? ['groq', 'gemini', 'gemini_safe']
         : engine === 'gemma4'
-          ? ['gemma4', 'gemini']
-          : ['gemini', 'groq'];
+          ? ['gemma4', 'gemini', 'gemini_safe']
+          : ['gemini', 'gemini_safe', 'gemma4', 'groq'];
 
       let parsed: any = null;
       let lastErr: any = null;
@@ -334,6 +340,10 @@ Output raw JSON only.`;
           }
           if (att === 'gemma4' && env.GEMINI_API_KEY) {
             parsed = await callGeminiScript(env.GEMINI_API_KEY, GEMMA4_SCRIPT_MODEL, prompt);
+            break;
+          }
+          if (att === 'gemini_safe' && env.GEMINI_API_KEY) {
+            parsed = await callGeminiScript(env.GEMINI_API_KEY, GEMINI_SAFE_MODEL, prompt);
             break;
           }
           if (att === 'gemini' && env.GEMINI_API_KEY) {
