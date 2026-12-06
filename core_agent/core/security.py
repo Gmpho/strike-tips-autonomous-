@@ -48,6 +48,8 @@ SAFE_PATHS = {
     "/api/league/races",
     "/api/league/picks",
     "/api/league/me",
+    "/api/podcast/episodes",
+    "/api/podcast/context",
 }
 
 

@@ -32,6 +32,10 @@ export interface SwarmAgentDialogue {
 
 export interface PodcastEpisode {
   id: string;
+  kind?: 'autonomous' | 'manual';
+  regions?: string[];
+  autonomousDate?: string;
+  createdAt?: string;
   title: string;
   track: string;
   raceFocus: string;
@@ -40,6 +44,48 @@ export interface PodcastEpisode {
   timestamp: string;
   dialogue: SwarmAgentDialogue[];
   summary: string[];
+}
+
+const EPISODE_STORAGE_KEY = 'strike-podcast-episodes-v1';
+const AUDIO_CACHE_NAME = 'strike-podcast-audio-v1';
+
+function hashText(s: string): string {
+  let h = 2166136261;
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0).toString(36);
+}
+
+function loadLocalEpisodes(): PodcastEpisode[] {
+  try {
+    const raw = localStorage.getItem(EPISODE_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((e) => e && e.id && Array.isArray(e.dialogue)) : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveLocalEpisodes(eps: PodcastEpisode[]): void {
+  try {
+    localStorage.setItem(EPISODE_STORAGE_KEY, JSON.stringify(eps.slice(0, 20)));
+  } catch {
+    // Ignore quota errors
+  }
+}
+
+function mergeEpisodes(primary: PodcastEpisode[], secondary: PodcastEpisode[]): PodcastEpisode[] {
+  const seen = new Set<string>();
+  const out: PodcastEpisode[] = [];
+  for (const ep of [...primary, ...secondary]) {
+    if (!ep?.id || seen.has(ep.id)) continue;
+    seen.add(ep.id);
+    out.push(ep);
+  }
+  return out.slice(0, 30);
 }
 
 const DEFAULT_EPISODE: PodcastEpisode = {
@@ -164,19 +210,48 @@ const FALLBACK_PRESETS: Array<{
 
 export const SwarmPodcastView: React.FC = () => {
   const state = useHUD();
-  const [episode, setEpisode] = useState<PodcastEpisode>(DEFAULT_EPISODE);
+  const [savedEpisodes, setSavedEpisodes] = useState<PodcastEpisode[]>(() => loadLocalEpisodes());
+  const [episode, setEpisode] = useState<PodcastEpisode>(() => loadLocalEpisodes()[0] || DEFAULT_EPISODE);
   const [currentLineIndex, setCurrentLineIndex] = useState<number>(0);
   const [isPlaying, setIsPlaying] = useState<boolean>(false);
   const [isSynthesizing, setIsSynthesizing] = useState<boolean>(false);
   const [isGenerating, setIsGenerating] = useState<boolean>(false);
   const [muted, setMuted] = useState<boolean>(false);
-  const [selectedEngine, setSelectedEngine] = useState<'gemini' | 'groq' | 'gemma4'>('gemma4');
+  const [selectedEngine, setSelectedEngine] = useState<'gemini' | 'groq' | 'gemma4'>('gemini');
   const [errorNote, setErrorNote] = useState<string | null>(null);
 
   const audioRef = useRef<HTMLAudioElement | null>(null);
-  const audioCacheRef = useRef<Map<number, string>>(new Map());
-  const inFlightFetches = useRef<Map<number, Promise<string | null>>>(new Map());
-  const limitedUntilRef = useRef<Map<number, number>>(new Map());
+  const audioCacheRef = useRef<Map<string, string>>(new Map());
+  const inFlightFetches = useRef<Map<string, Promise<string | null>>>(new Map());
+  const limitedUntilRef = useRef<Map<string, number>>(new Map());
+  const fallbackTimerRef = useRef<number | null>(null);
+  const activeEpisodeIdRef = useRef<string>(episode.id);
+
+  const clearFallbackTimer = () => {
+    if (fallbackTimerRef.current !== null) {
+      window.clearTimeout(fallbackTimerRef.current);
+      fallbackTimerRef.current = null;
+    }
+  };
+
+  // Load persisted autonomous + user-generated episodes on mount
+  useEffect(() => {
+    let alive = true;
+    apiFetch('/api/podcast/episodes')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (!alive || !data?.episodes?.length) return;
+        const merged = mergeEpisodes(data.episodes, loadLocalEpisodes());
+        setSavedEpisodes(merged);
+        saveLocalEpisodes(merged);
+        // Replace default Kenilworth demo if user hasn't started playing/generating
+        setEpisode((curr) => (curr.id === DEFAULT_EPISODE.id ? merged[0] : curr));
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, []);
 
   // Collect live races from HUD state or fall back to verified presets
   const rawRaces = Object.values(state.events || {});
@@ -194,9 +269,10 @@ export const SwarmPodcastView: React.FC = () => {
 
   const currentDialogue = episode.dialogue[currentLineIndex];
 
-  // Stop audio on unmount
+  // Stop audio & timers on unmount
   useEffect(() => {
     return () => {
+      clearFallbackTimer();
       if (audioRef.current) {
         audioRef.current.pause();
         audioRef.current = null;
@@ -204,24 +280,42 @@ export const SwarmPodcastView: React.FC = () => {
     };
   }, []);
 
-  // Proactive lookahead audio fetcher with in-flight deduplication
-  const fetchLineAudio = (lineIdx: number): Promise<string | null> => {
-    if (lineIdx < 0 || lineIdx >= episode.dialogue.length) return Promise.resolve(null);
-    if (audioCacheRef.current.has(lineIdx)) {
-      return Promise.resolve(audioCacheRef.current.get(lineIdx)!);
+  const lineCacheKey = (ep: PodcastEpisode, lineIdx: number): string => {
+    const line = ep.dialogue[lineIdx];
+    return `${ep.id}:${lineIdx}:${line?.voice || 'Kore'}:${hashText(line?.text || '')}`;
+  };
+
+  // Proactive audio fetcher with Cache API + in-flight deduplication
+  const fetchLineAudio = (lineIdx: number, targetEp: PodcastEpisode = episode): Promise<string | null> => {
+    if (lineIdx < 0 || lineIdx >= targetEp.dialogue.length) return Promise.resolve(null);
+    const key = lineCacheKey(targetEp, lineIdx);
+    if (audioCacheRef.current.has(key)) {
+      return Promise.resolve(audioCacheRef.current.get(key)!);
     }
-    // 429 cool-down: a rate-limited line isn't retried for 60s (Sep-2026:
-    // fallback timers re-fired prefetches into a 429 spiral that muted
-    // every later speaker).
-    const limitedUntil = limitedUntilRef.current.get(lineIdx) || 0;
+    const limitedUntil = limitedUntilRef.current.get(key) || 0;
     if (Date.now() < limitedUntil) return Promise.resolve(null);
-    if (inFlightFetches.current.has(lineIdx)) {
-      return inFlightFetches.current.get(lineIdx)!;
+    if (inFlightFetches.current.has(key)) {
+      return inFlightFetches.current.get(key)!;
     }
 
-    const line = episode.dialogue[lineIdx];
+    const line = targetEp.dialogue[lineIdx];
+    const cacheReqUrl = `https://strike.local/tts/${encodeURIComponent(line.voice)}/${hashText(line.text)}`;
     const promise = (async () => {
       try {
+        // Check persistent browser Cache API first for 0ms replay
+        if (typeof caches !== 'undefined') {
+          try {
+            const cache = await caches.open(AUDIO_CACHE_NAME);
+            const cached = await cache.match(cacheReqUrl);
+            if (cached) {
+              const blob = await cached.blob();
+              const audioUrl = URL.createObjectURL(blob);
+              audioCacheRef.current.set(key, audioUrl);
+              return audioUrl;
+            }
+          } catch {}
+        }
+
         const res = await apiFetch('/api/podcast/synthesize-line', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -232,82 +326,109 @@ export const SwarmPodcastView: React.FC = () => {
         });
 
         if (!res.ok) {
-          if (res.status === 429) limitedUntilRef.current.set(lineIdx, Date.now() + 60000);
-          throw new Error('TTS service returned non-200');
+          if (res.status === 429) limitedUntilRef.current.set(key, Date.now() + 60000);
+          throw new Error(`TTS service returned ${res.status}`);
         }
 
         const blob = await res.blob();
+        if (typeof caches !== 'undefined') {
+          try {
+            const cache = await caches.open(AUDIO_CACHE_NAME);
+            await cache.put(cacheReqUrl, new Response(blob, { headers: { 'Content-Type': 'audio/wav' } }));
+          } catch {}
+        }
         const audioUrl = URL.createObjectURL(blob);
-        audioCacheRef.current.set(lineIdx, audioUrl);
+        audioCacheRef.current.set(key, audioUrl);
         return audioUrl;
       } catch (err) {
         console.warn(`[Podcast Audio Pre-fetch failed line ${lineIdx}]`, err);
         return null;
       } finally {
-        inFlightFetches.current.delete(lineIdx);
+        inFlightFetches.current.delete(key);
       }
     })();
 
-    inFlightFetches.current.set(lineIdx, promise);
+    inFlightFetches.current.set(key, promise);
     return promise;
   };
 
-  // Background lookahead: pre-synthesize the next 2 lines while current is speaking
-  const prefetchUpcomingLines = (currentIdx: number) => {
-    if (currentIdx + 1 < episode.dialogue.length) {
-      void fetchLineAudio(currentIdx + 1);
-    }
-    if (currentIdx + 2 < episode.dialogue.length) {
-      void fetchLineAudio(currentIdx + 2);
-    }
-  };
-
-  // Pre-fetch opening lines eagerly on new episode
+  // Pre-fetch all dialogue turns in a 2-wide worker queue so later turns never stall
   useEffect(() => {
-    if (episode.dialogue.length > 0) {
-      void fetchLineAudio(0);
-      if (episode.dialogue.length > 1) {
-        void fetchLineAudio(1);
+    activeEpisodeIdRef.current = episode.id;
+    let cancelled = false;
+    const total = episode.dialogue.length;
+    if (total === 0) return;
+
+    let nextIdx = 0;
+    const worker = async () => {
+      while (!cancelled && nextIdx < total) {
+        const idx = nextIdx++;
+        await fetchLineAudio(idx, episode);
       }
-    }
+    };
+    void Promise.all([worker(), worker()]);
+    return () => {
+      cancelled = true;
+    };
   }, [episode]);
 
-  // Play dialogue line audio with 0ms buffering gap
+  // Play dialogue line audio with pre-buffered readiness
   const playLineAudio = async (lineIdx: number) => {
+    clearFallbackTimer();
     if (lineIdx < 0 || lineIdx >= episode.dialogue.length) {
       setIsPlaying(false);
       return;
     }
 
     const line = episode.dialogue[lineIdx];
+    const key = lineCacheKey(episode, lineIdx);
+    const epId = episode.id;
     setCurrentLineIndex(lineIdx);
 
-    // Immediately kick off background lookahead for upcoming lines
-    prefetchUpcomingLines(lineIdx);
+    // Ensure next 2 lines are prioritized if not yet cached
+    if (lineIdx + 1 < episode.dialogue.length) void fetchLineAudio(lineIdx + 1, episode);
+    if (lineIdx + 2 < episode.dialogue.length) void fetchLineAudio(lineIdx + 2, episode);
 
     try {
-      let audioUrl = audioCacheRef.current.get(lineIdx);
+      let audioUrl = audioCacheRef.current.get(key);
 
       if (!audioUrl) {
         setIsSynthesizing(true);
-        audioUrl = (await fetchLineAudio(lineIdx)) || undefined;
+        audioUrl = (await fetchLineAudio(lineIdx, episode)) || undefined;
         setIsSynthesizing(false);
       }
 
+      if (activeEpisodeIdRef.current !== epId) return;
       if (!audioUrl) {
         throw new Error('No audio URL available for line ' + lineIdx);
       }
 
       if (!audioRef.current) {
         audioRef.current = new Audio();
+        audioRef.current.preload = 'auto';
       }
 
-      audioRef.current.src = audioUrl;
-      audioRef.current.muted = muted;
+      const audio = audioRef.current;
+      audio.pause();
+      audio.src = audioUrl;
+      audio.muted = muted;
 
-      audioRef.current.onended = () => {
+      if (audio.readyState < 3) {
+        await new Promise<void>((resolve) => {
+          const done = () => {
+            audio.removeEventListener('canplay', done);
+            audio.removeEventListener('error', done);
+            resolve();
+          };
+          audio.addEventListener('canplay', done, { once: true });
+          audio.addEventListener('error', done, { once: true });
+          window.setTimeout(done, 1500);
+        });
+      }
+
+      audio.onended = () => {
+        if (activeEpisodeIdRef.current !== epId) return;
         if (lineIdx + 1 < episode.dialogue.length) {
-          // Plays next line immediately from lookahead cache!
           void playLineAudio(lineIdx + 1);
         } else {
           setIsPlaying(false);
@@ -315,15 +436,14 @@ export const SwarmPodcastView: React.FC = () => {
         }
       };
 
-      await audioRef.current.play();
+      await audio.play();
       setIsPlaying(true);
     } catch (err: any) {
       console.warn('[Podcast Audio Fallback]', err);
       setIsSynthesizing(false);
-      // If voice audio generation fails (e.g. no GEMINI_API_KEY in dev sandbox),
-      // simulate natural pacing so dialogue advances automatically.
       const simulatedDurationMs = Math.max(3000, line.text.length * 55);
-      const timer = window.setTimeout(() => {
+      fallbackTimerRef.current = window.setTimeout(() => {
+        if (activeEpisodeIdRef.current !== epId) return;
         if (lineIdx + 1 < episode.dialogue.length) {
           void playLineAudio(lineIdx + 1);
         } else {
@@ -331,42 +451,51 @@ export const SwarmPodcastView: React.FC = () => {
           setCurrentLineIndex(0);
         }
       }, simulatedDurationMs);
-
-      return () => clearTimeout(timer);
     }
   };
 
   const togglePlayback = () => {
+    clearFallbackTimer();
     if (isPlaying) {
       if (audioRef.current) audioRef.current.pause();
       setIsPlaying(false);
     } else {
-      playLineAudio(currentLineIndex);
+      void playLineAudio(currentLineIndex);
     }
   };
 
   const handleSkipNext = () => {
+    clearFallbackTimer();
     if (audioRef.current) audioRef.current.pause();
     const nextIdx = Math.min(episode.dialogue.length - 1, currentLineIndex + 1);
-    playLineAudio(nextIdx);
+    void playLineAudio(nextIdx);
   };
 
   const handleRestart = () => {
+    clearFallbackTimer();
     if (audioRef.current) audioRef.current.pause();
-    audioCacheRef.current.clear();
     setCurrentLineIndex(0);
-    playLineAudio(0);
+    void playLineAudio(0);
+  };
+
+  const selectSavedEpisode = (ep: PodcastEpisode) => {
+    clearFallbackTimer();
+    if (audioRef.current) audioRef.current.pause();
+    setIsPlaying(false);
+    setIsSynthesizing(false);
+    setCurrentLineIndex(0);
+    setEpisode(ep);
   };
 
   // Generate new episode on chosen live race with live runners & full form context
   const handleGenerateEpisode = async () => {
+    clearFallbackTimer();
     setIsGenerating(true);
     setErrorNote(null);
     if (audioRef.current) {
       audioRef.current.pause();
       setIsPlaying(false);
     }
-    audioCacheRef.current.clear();
 
     const runnersPayload = (activeRace?.runners || []).map(r => ({
       name: r.name,
@@ -407,6 +536,11 @@ export const SwarmPodcastView: React.FC = () => {
 
       const freshEpisode: PodcastEpisode = await res.json();
       setEpisode(freshEpisode);
+      setSavedEpisodes((prev) => {
+        const next = mergeEpisodes([freshEpisode], prev);
+        saveLocalEpisodes(next);
+        return next;
+      });
       setCurrentLineIndex(0);
       setIsPlaying(false);
     } catch (err: any) {
@@ -471,9 +605,9 @@ export const SwarmPodcastView: React.FC = () => {
               className="bg-black/60 border border-purple-500/30 rounded-2xl px-3 py-3 text-sm text-purple-200 font-bold focus:outline-none focus:ring-2 focus:ring-purple-500/50 min-h-[48px]"
               aria-label="Select podcast scriptwriter engine"
             >
+              <option value="gemini" className="bg-[#0c0817]">✨ Gemini 3.8 Flash (Search Grounded · Fast)</option>
               <option value="gemma4" className="bg-[#0c0817]">🧠 Gemma 4 (Google AI Studio · 1.5k Free)</option>
               <option value="groq" className="bg-[#0c0817]">⚡ Groq LPU (Ultra-Fast ~800ms)</option>
-              <option value="gemini" className="bg-[#0c0817]">✨ Gemini 3.5 Flash (Search Grounded)</option>
             </select>
 
             <button
@@ -543,6 +677,38 @@ export const SwarmPodcastView: React.FC = () => {
           </div>
         )}
       </div>
+
+      {/* Saved Episodes Strip (Autonomous Daily + User-Generated) */}
+      {savedEpisodes.length > 0 && (
+        <div className="flex items-center gap-2 overflow-x-auto pb-1 custom-scrollbar">
+          <span className="text-[10px] font-black uppercase tracking-widest text-theme-secondary shrink-0 pr-1">
+            Saved ({savedEpisodes.length})
+          </span>
+          {savedEpisodes.map((ep) => {
+            const active = ep.id === episode.id;
+            const isAuto = ep.kind === 'autonomous';
+            return (
+              <button
+                key={ep.id}
+                onClick={() => selectSavedEpisode(ep)}
+                className={`shrink-0 px-3 py-2 rounded-xl border text-left transition-all flex items-center gap-2 ${
+                  active
+                    ? 'bg-purple-600/25 border-purple-400 text-white shadow-md shadow-purple-500/15'
+                    : 'bg-theme-panel/70 border-theme text-theme-secondary hover:text-white hover:border-purple-500/30'
+                }`}
+              >
+                <span className={`text-[9px] font-black uppercase px-1.5 py-0.5 rounded ${
+                  isAuto ? 'bg-emerald-500/20 text-emerald-300' : 'bg-purple-500/20 text-purple-300'
+                }`}>
+                  {isAuto ? 'Daily Auto' : 'Custom'}
+                </span>
+                <span className="text-xs font-bold max-w-[200px] truncate">{ep.track}</span>
+                <span className="text-[10px] opacity-60 font-mono">{ep.timestamp}</span>
+              </button>
+            );
+          })}
+        </div>
+      )}
 
       {/* Main Player & Live Dialogue Layout */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">

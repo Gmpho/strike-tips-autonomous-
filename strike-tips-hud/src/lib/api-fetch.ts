@@ -7,6 +7,14 @@ const RETRY_DELAYS = [1000, 2000]
 // cold backend hangs for minutes — cap every call so the UI fails fast
 // instead of pending for 2.5 min (Sep-2026 outage pattern).
 const DIRECT_TIMEOUT_MS = 25_000
+const PODCAST_GEN_TIMEOUT_MS = 65_000
+const PODCAST_TTS_TIMEOUT_MS = 45_000
+
+function timeoutForUrl(url: string): number {
+  if (url.includes('/api/podcast/generate')) return PODCAST_GEN_TIMEOUT_MS
+  if (url.includes('/api/podcast/synthesize-line')) return PODCAST_TTS_TIMEOUT_MS
+  return DIRECT_TIMEOUT_MS
+}
 
 export async function apiFetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
   // Keyless reads go direct to the backend origin (bypasses the Function
@@ -27,7 +35,11 @@ export async function apiFetch(input: RequestInfo | URL, init?: RequestInit): Pr
 
   const execute = async (attempt: number): Promise<Response> => {
     const controller = new AbortController()
-    const timer = setTimeout(() => controller.abort(), DIRECT_TIMEOUT_MS)
+    const timeoutMs = timeoutForUrl(url)
+    const timer = setTimeout(
+      () => controller.abort(new DOMException(`Request timed out after ${Math.round(timeoutMs / 1000)}s`, 'TimeoutError')),
+      timeoutMs,
+    )
     const signals = [controller.signal, init?.signal].filter((s): s is AbortSignal => !!s)
     const signal = signals.length > 1 && typeof AbortSignal.any === 'function'
       ? AbortSignal.any(signals)

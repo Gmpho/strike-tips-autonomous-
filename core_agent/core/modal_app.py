@@ -515,6 +515,16 @@ def daily_scan():
     print(result.stdout)
     if result.stderr:
         print(f"Errors: {result.stderr}")
+    # Autonomous daily Swarm Podcast (SA + UK + USA, or UK + USA on SA dark days)
+    try:
+        import asyncio
+        from core_agent.services.podcast_service import generate_daily_autonomous_podcast
+
+        ep = asyncio.run(generate_daily_autonomous_podcast())
+        if ep:
+            logger.info("Daily autonomous podcast ready: %s", ep.get("id"))
+    except Exception as _pod_err:
+        logger.warning("Daily autonomous podcast skipped: %s", _pod_err)
     return {"status": "complete"}
 
 
@@ -540,6 +550,16 @@ def value_scan():
     print(result.stdout)
     if result.stderr:
         print(f"Errors: {result.stderr}")
+    # Autonomous daily Swarm Podcast (SA + UK + USA, or UK + USA on SA dark days)
+    try:
+        import asyncio
+        from core_agent.services.podcast_service import generate_daily_autonomous_podcast
+
+        ep = asyncio.run(generate_daily_autonomous_podcast())
+        if ep:
+            logger.info("Daily autonomous podcast ready: %s", ep.get("id"))
+    except Exception as _pod_err:
+        logger.warning("Daily autonomous podcast skipped: %s", _pod_err)
     return {"status": "complete"}
 
 
@@ -599,6 +619,16 @@ def europe_scan():
     print(result.stdout)
     if result.stderr:
         print(f"Errors: {result.stderr}")
+    # Autonomous daily Swarm Podcast (SA + UK + USA, or UK + USA on SA dark days)
+    try:
+        import asyncio
+        from core_agent.services.podcast_service import generate_daily_autonomous_podcast
+
+        ep = asyncio.run(generate_daily_autonomous_podcast())
+        if ep:
+            logger.info("Daily autonomous podcast ready: %s", ep.get("id"))
+    except Exception as _pod_err:
+        logger.warning("Daily autonomous podcast skipped: %s", _pod_err)
     return {"status": "complete"}
 
 
