@@ -29,16 +29,16 @@ interface SpeakerProfile {
   pitch: number;
 }
 
-const SPEAKER_PROFILES: Record<string, SpeakerProfile> = {
-  // Sipho — SA host. en-ZA voices are rare, so en-GB is the natural fallback.
-  Kore: { locale: 'en-ZA', gender: 'male', rate: 1.06, pitch: 1.0 },
-  // Gareth — British form analyst.
-  Charon: { locale: 'en-GB', gender: 'male', rate: 1.05, pitch: 0.94 },
-  // Dr. Elena — American Bayesian modeller.
-  Zephyr: { locale: 'en-US', gender: 'female', rate: 1.06, pitch: 1.08 },
-  // Tebogo — American-accented trackside scout (kept from the studio cast).
-  Puck: { locale: 'en-US', gender: 'male', rate: 1.08, pitch: 1.02 },
-  Fenrir: { locale: 'en-GB', gender: 'male', rate: 1.04, pitch: 0.86 },
+export const SPEAKER_PROFILES: Record<string, SpeakerProfile> = {
+  // Sipho — SA host: brisk, energetic broadcast anchor.
+  Kore: { locale: 'en-ZA', gender: 'male', rate: 1.18, pitch: 1.02 },
+  // Gareth — British form analyst: deeper, measured baritone contrast.
+  Charon: { locale: 'en-GB', gender: 'male', rate: 1.14, pitch: 0.85 },
+  // Dr. Elena — American Bayesian modeller: crisp, higher-register tone.
+  Zephyr: { locale: 'en-US', gender: 'female', rate: 1.20, pitch: 1.16 },
+  // Tebogo — Trackside scout: upbeat, punchy delivery.
+  Puck: { locale: 'en-US', gender: 'male', rate: 1.22, pitch: 1.08 },
+  Fenrir: { locale: 'en-GB', gender: 'male', rate: 1.15, pitch: 0.80 },
 };
 
 const VOICE_ORDER = ['Kore', 'Charon', 'Zephyr', 'Puck', 'Fenrir'];

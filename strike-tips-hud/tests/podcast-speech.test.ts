@@ -7,7 +7,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 
-import { assignVoices } from "../src/lib/podcast-speech.ts";
+import { assignVoices, SPEAKER_PROFILES } from "../src/lib/podcast-speech.ts";
 
 function voice(name: string, lang: string, local = true): any {
   return { voiceURI: `${name}|${lang}`, name, lang, localService: local, default: false };
@@ -76,5 +76,16 @@ describe("assignVoices", () => {
     const second = assignVoices([...CAST]);
     assert.equal(first.Charon.voiceURI, second.Charon.voiceURI);
     assert.equal(first.Zephyr.voiceURI, second.Zephyr.voiceURI);
+  });
+
+  it("keeps brisk conversational pacing and distinct pitch separation across the 4 specialists", () => {
+    const cast = ["Kore", "Charon", "Zephyr", "Puck"].map((k) => SPEAKER_PROFILES[k]);
+    for (const p of cast) {
+      assert.ok(p.rate >= 1.14, `expected brisk rate >= 1.14, got ${p.rate}`);
+    }
+    const pitches = new Set(cast.map((p) => p.pitch));
+    assert.equal(pitches.size, 4, "each specialist must have a distinct pitch");
+    const spread = Math.max(...pitches) - Math.min(...pitches);
+    assert.ok(spread >= 0.25, `expected noticeable pitch spread >= 0.25, got ${spread}`);
   });
 });

@@ -1,8 +1,6 @@
-// v2.16.5 — podcast cast: device voices now target a locale + gender per
-// speaker (British analyst, American modeller/scout, SA host) at a normal pace,
-// instead of rotating blindly onto one slow narrator. Bumping the version is
-// what retires the previous caches so the new bundle is picked up.
-const CACHE_VERSION = 'v2.16.5';
+// v2.16.6 — podcast cast: brisk conversational pacing (1.14–1.22x) and
+// distinct pitch separation (0.85–1.16) so specialists never sound slow or monotone.
+const CACHE_VERSION = 'v2.16.6';
 const STATIC_CACHE = `strike-static-${CACHE_VERSION}`;
 const DYNAMIC_CACHE = `strike-dynamic-${CACHE_VERSION}`;
 
