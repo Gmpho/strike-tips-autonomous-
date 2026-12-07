@@ -109,9 +109,74 @@ def test_carried_forward_betfair_row_from_tomorrow_is_dropped(monkeypatch):
 
 def test_unavailable_daily_list_never_empties_the_card(monkeypatch):
     monkeypatch.setattr(bw, "daily_event_ids", lambda *a, **k: set())
+    # No card at all — not even a stale one — is no evidence against any race.
+    monkeypatch.setattr(bw, "daily_event_days_any_age", lambda *a, **k: {})
     state = {"events": {"101": {"en": "USA: Zia Park", "t": _future_t()}}}
     out = mon._drop_stale_card_entries(state)
     assert set(out["events"]) == {"101"}
+
+
+def test_stale_card_evidence_prunes_yesterdays_ghosts(monkeypatch):
+    """7 Dec 2026, Monday dark day: the only card on the volume was Sunday's.
+
+    ``daily_event_days`` rejects it (age > trust window, previous UTC day), so
+    the gate opened and two Turffontein rows whose UTC clock face had not passed
+    yet stayed on the board. The stale card still proves those ids are Sunday's.
+    """
+    today_sast = (datetime.now(timezone.utc) + timedelta(hours=2)).date()
+    yesterday = today_sast - timedelta(days=1)
+    monkeypatch.setattr(bw, "daily_event_days", lambda *a, **k: {})
+    monkeypatch.setattr(bw, "daily_event_ids", lambda *a, **k: set())
+    monkeypatch.setattr(
+        bw, "daily_event_days_any_age", lambda *a, **k: {17572305: yesterday}
+    )
+    state = {
+        "events": {
+            "17572305": {
+                "en": "South Africa: Turffontein",
+                "raceNumber": 3,
+                "t": _future_t(),
+            },
+            # Not on the stale card: may be SportyBet/spine/daily-scan, keep it.
+            "777": {"en": "USA: Zia Park", "raceNumber": 2, "t": _future_t()},
+        }
+    }
+    out = mon._drop_stale_card_entries(state)
+    assert set(out["events"]) == {"777"}
+    assert out["count"] == 1
+
+
+def test_stale_card_evidence_never_touches_betfair_rows(monkeypatch):
+    today_sast = (datetime.now(timezone.utc) + timedelta(hours=2)).date()
+    yesterday = today_sast - timedelta(days=1)
+    monkeypatch.setattr(bw, "daily_event_days", lambda *a, **k: {})
+    monkeypatch.setattr(bw, "daily_event_ids", lambda *a, **k: set())
+    monkeypatch.setattr(
+        bw, "daily_event_days_any_age", lambda *a, **k: {501: yesterday}
+    )
+    state = {
+        "events": {
+            "bf:1.234": {
+                "course": "Lingfield",
+                "t": _future_t(),
+                "expires_at": time.time() + 3600,
+            }
+        }
+    }
+    out = mon._drop_stale_card_entries(state)
+    assert set(out["events"]) == {"bf:1.234"}
+
+
+def test_race_day_is_stamped_from_the_card_day_not_the_wall_clock(monkeypatch):
+    today_sast = (datetime.now(timezone.utc) + timedelta(hours=2)).date()
+    monkeypatch.setattr(bw, "daily_event_days", lambda *a, **k: {101: today_sast})
+    monkeypatch.setattr(bw, "daily_event_ids", lambda *a, **k: {101})
+    state = {"events": {"101": {"en": "UK: Lingfield", "raceNumber": 1, "t": _future_t()}}}
+    out = mon._drop_stale_card_entries(state)
+    assert out["events"]["101"]["race_day"] == today_sast.isoformat()
+    # Idempotent: a later cycle must not rewrite the day from a re-anchored clock.
+    out = mon._drop_stale_card_entries(out)
+    assert out["events"]["101"]["race_day"] == today_sast.isoformat()
 
 
 def _sast_noon_ms(days=0):

@@ -492,13 +492,8 @@ def _fresh_daily_payload(
     return data if isinstance(data, dict) else None
 
 
-def _daily_events(
-    max_age_seconds: float = _DAILY_CACHE_MAX_AGE_SECS,
-) -> List[Tuple[int, Optional[date]]]:
-    """``(eventId, SAST race day)`` pairs from the fresh GetDaily cache."""
-    data = _fresh_daily_payload(max_age_seconds)
-    if not isinstance(data, dict):
-        return []
+def _event_day_pairs(data: Dict[str, Any]) -> List[Tuple[int, Optional[date]]]:
+    """``(eventId, SAST race day)`` pairs from a raw GetDaily payload."""
     pairs: List[Tuple[int, Optional[date]]] = []
     for reg in data.get("regions", []) or []:
         if not isinstance(reg, dict):
@@ -512,6 +507,16 @@ def _daily_events(
                 continue
             pairs.append((eid, _sast_day(event.get("expectedStartEpoch"))))
     return pairs
+
+
+def _daily_events(
+    max_age_seconds: float = _DAILY_CACHE_MAX_AGE_SECS,
+) -> List[Tuple[int, Optional[date]]]:
+    """``(eventId, SAST race day)`` pairs from the fresh GetDaily cache."""
+    data = _fresh_daily_payload(max_age_seconds)
+    if not isinstance(data, dict):
+        return []
+    return _event_day_pairs(data)
 
 
 def daily_event_ids(max_age_seconds: float = _DAILY_CACHE_MAX_AGE_SECS) -> set:
@@ -552,6 +557,44 @@ def daily_event_days(
     means "we have yesterday's card", so the caller prunes every Betway row.
     """
     return dict(_daily_events(max_age_seconds))
+
+
+_DAILY_EVIDENCE_MAX_AGE_SECS = 72 * 3600
+
+
+def daily_event_days_any_age(
+    max_age_seconds: float = _DAILY_EVIDENCE_MAX_AGE_SECS,
+) -> Dict[int, Optional[date]]:
+    """Event id → SAST race day from the cached card, freshness aside.
+
+    :func:`daily_event_days` deliberately refuses a cache older than the trust
+    window (and any cache stamped on a previous UTC day) so it can never prune
+    a live card. That refusal is what let the 7 Dec 2026 dark-day ghosts back:
+    the only card on the volume was Sunday's, fetched 01:58 SAST, so the gate
+    opened and the carry-forward kept two Turffontein rows whose UTC clock face
+    had not passed yet.
+
+    This reader answers the narrower question — "did the last card we ever saw
+    list this event, and on which day?" — as *evidence only*. Callers must prune
+    just the ids it proves are from an earlier SAST day and leave every unknown
+    id alone, because an old card is not authority over races it never listed.
+    """
+    try:
+        blob = json.loads(Path(_DAILY_CACHE_PATH).read_text())
+    except Exception:
+        return {}
+    if not isinstance(blob, dict):
+        return {}
+    try:
+        ts = float(blob.get("ts") or 0)
+    except (TypeError, ValueError):
+        return {}
+    if not ts or time.time() - ts > max_age_seconds:
+        return {}
+    data = blob.get("payload")
+    if not isinstance(data, dict):
+        return {}
+    return dict(_event_day_pairs(data))
 
 
 class BetwayAPI:

@@ -1341,8 +1341,13 @@ def _drop_stale_card_entries(state: dict) -> dict:
             except Exception:  # pragma: no cover - defensive
                 return state
             if not today_ids:
-                # No trustworthy card at all — leave the gate open.
-                return state
+                # No trustworthy card at all. The gate stays open for races we
+                # cannot judge, but the last card we ever saw is still evidence
+                # that the ids it listed on an earlier day are ghosts — that is
+                # the Monday dark-day shape: Sunday's card was the only card on
+                # the volume, so nothing was pruned and two Turffontein rows
+                # whose UTC clock face had not passed yet stayed on the board.
+                return _prune_proven_stale(state, today_sast)
         else:
             # A fresh card exists but every row starts on an earlier day:
             # that is yesterday's card. Close it out rather than keep ghosts.
@@ -1391,6 +1396,88 @@ def _drop_stale_card_entries(state: dict) -> dict:
         )
         state["events"] = kept
         state["count"] = len(kept)
+    return _stamp_race_days(state, days)
+
+
+def _prune_proven_stale(state: dict, today_sast) -> dict:
+    """Drop only the rows the last known GetDaily card proves are from another day.
+
+    Used when no *fresh* card exists, which used to mean "gate open, prune
+    nothing". An old card is weak authority: it may only condemn the ids it
+    listed, never the ids it did not (those can come from SportyBet, Betfair or
+    the daily scan). This is the difference between "yesterday's meeting is
+    still on the board" and "a Betway outage deleted the card".
+    """
+    try:
+        from core_agent.skills.parsers.betway_api import daily_event_days_any_age
+
+        evidence = daily_event_days_any_age()
+    except Exception as exc:  # pragma: no cover - defensive
+        logger.debug("Stale card evidence unavailable: %s", exc)
+        return state
+    stale_ids = {
+        eid for eid, day in evidence.items() if day is not None and day != today_sast
+    }
+    if not stale_ids:
+        return state
+    events = state.get("events") or {}
+    kept: dict = {}
+    dropped = 0
+    for eid, ev in events.items():
+        key = str(eid)
+        if key.startswith("bf:"):
+            kept[eid] = ev
+            continue
+        try:
+            numeric = int(key)
+        except (TypeError, ValueError):
+            kept[eid] = ev
+            continue
+        if numeric in stale_ids:
+            logger.info(
+                "Dropped carried-forward race proven stale by the last card: %s R%s",
+                ev.get("en", "?") if isinstance(ev, dict) else "?",
+                ev.get("raceNumber", "?") if isinstance(ev, dict) else "?",
+            )
+            dropped += 1
+            continue
+        kept[eid] = ev
+    if dropped:
+        state["events"] = kept
+        state["count"] = len(kept)
+    return _stamp_race_days(state, evidence)
+
+
+def _stamp_race_days(state: dict, days: dict) -> dict:
+    """Tag every race with its absolute SAST race day for display and sorting.
+
+    The board shows an off-time clock face with no date, so a carried-forward
+    row reads as "later today" forever and a punter cannot tell yesterday's
+    meeting from this afternoon's. ``race_day`` is written only from absolute
+    stamps — GetDaily's ``expectedStartEpoch`` for numeric rows and Betfair's
+    expiry for ``bf:`` rows — never from the wall clock, and never overwritten
+    once set.
+    """
+    events = state.get("events") or {}
+    for eid, ev in events.items():
+        if not isinstance(ev, dict) or ev.get("race_day"):
+            continue
+        key = str(eid)
+        if key.startswith("bf:"):
+            exp = ev.get("expires_at")
+            if isinstance(exp, (int, float)) and exp > 0:
+                ev["race_day"] = (
+                    datetime.fromtimestamp(exp - 300, timezone.utc)
+                    + timedelta(hours=2)
+                ).date().isoformat()
+            continue
+        try:
+            numeric = int(key)
+        except (TypeError, ValueError):
+            continue
+        day = days.get(numeric)
+        if day is not None:
+            ev["race_day"] = day.isoformat()
     return state
 
 

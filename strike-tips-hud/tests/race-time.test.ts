@@ -3,7 +3,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 
-import { offTimeLocal } from "../src/lib/race-time.ts";
+import { offTimeLocal, raceDayLabel, todaySast } from "../src/lib/race-time.ts";
 
 describe("offTimeLocal", () => {
   it("shifts the UTC wall to SA time", () => {
@@ -36,5 +36,24 @@ describe("offTimeLocal", () => {
     assert.equal(offTimeLocal("25:00"), "25:00");
     assert.equal(offTimeLocal("12:75"), "12:75");
     assert.equal(offTimeLocal("12:10 SAST"), "12:10 SAST");
+  });
+});
+
+describe("raceDayLabel", () => {
+  it("labels today as TODAY and anything else with its date", () => {
+    // 7 Dec 2026 was a Monday — the dark day two Sunday races survived on.
+    assert.equal(raceDayLabel(todaySast()), "TODAY");
+    assert.equal(raceDayLabel("2026-12-06"), "SUN 6 DEC");
+    assert.equal(raceDayLabel("2027-01-02"), "SAT 2 JAN");
+  });
+
+  it("never invents a date", () => {
+    // No absolute day means the card shows the off-time alone.
+    assert.equal(raceDayLabel(null), "");
+    assert.equal(raceDayLabel(undefined), "");
+    assert.equal(raceDayLabel(""), "");
+    assert.equal(raceDayLabel("06/12/2026"), "");
+    assert.equal(raceDayLabel("2026-02-31"), "");
+    assert.equal(raceDayLabel("not-a-date"), "");
   });
 });

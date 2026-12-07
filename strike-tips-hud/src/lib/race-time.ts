@@ -41,3 +41,40 @@ export function offTimeLocal(t: string | null | undefined): string {
   const mm = String(total % 60).padStart(2, '0');
   return `${hh}:${mm}`;
 }
+
+const DAY_NAMES = ['SUN', 'MON', 'TUE', 'WED', 'THU', 'FRI', 'SAT'];
+const MONTH_NAMES = [
+  'JAN', 'FEB', 'MAR', 'APR', 'MAY', 'JUN',
+  'JUL', 'AUG', 'SEP', 'OCT', 'NOV', 'DEC',
+];
+
+/** Today's SAST calendar day as YYYY-MM-DD (SA is UTC+2 year-round). */
+export function todaySast(): string {
+  return new Date(Date.now() + SAST_OFFSET_MINUTES * 60_000).toISOString().slice(0, 10);
+}
+
+/**
+ * Label an absolute SAST race day for the card face.
+ *
+ * ``race_day`` is the only date the board can trust: the off-time is a bare
+ * clock face, so a carried-forward race reads as "later today" forever. Today
+ * is labelled TODAY, anything else its weekday and date ("SUN 6 DEC"), so a
+ * stale meeting is visible at a glance instead of looking upcoming.
+ *
+ * Unknown or malformed input returns '' — the card then shows the off-time
+ * alone, which is honest.
+ */
+export function raceDayLabel(raceDay?: string | null): string {
+  if (!raceDay) return '';
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(raceDay).trim());
+  if (!m) return '';
+  const y = Number(m[1]);
+  const mo = Number(m[2]) - 1;
+  const d = Number(m[3]);
+  if (!Number.isFinite(y) || mo < 0 || mo > 11 || d < 1 || d > 31) return '';
+  const stamp = Date.UTC(y, mo, d);
+  const date = new Date(stamp);
+  if (Number.isNaN(date.getTime()) || date.getUTCDate() !== d) return '';
+  if (String(raceDay).trim() === todaySast()) return 'TODAY';
+  return `${DAY_NAMES[date.getUTCDay()]} ${d} ${MONTH_NAMES[mo]}`;
+}
