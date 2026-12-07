@@ -48,7 +48,7 @@ const FEMALE_HINTS =
   /female|samantha|karen|moira|tessa|victoria|serena|allison|ava|susan|zira|aria|jenny|hazel|fiona|catherine|sonia|libby|natasha|emma|kathy|nicky|martha|shelley|flo|grandma|amelie|joanna|salli|kendra|kimberly|ivy|ruth|danielle/i;
 const MALE_HINTS =
   /male|daniel|alex|fred|aaron|arthur|guy|david|mark|james|george|ryan|oliver|tom|rishi|gordon|eddy|reed|rocko|grandpa|matthew|brian|joey|justin|kevin|stephen|arthur/i;
-const QUALITY_HINTS = /natural|neural|premium|enhanced|siri|google|microsoft/i;
+const QUALITY_HINTS = /natural|neural|premium|enhanced|siri|microsoft/i;
 
 export function speechAvailable(): boolean {
   return (
@@ -72,7 +72,10 @@ function voiceScore(voice: SpeechSynthesisVoice, profile: SpeakerProfile): numbe
   if (FEMALE_HINTS.test(name)) score += profile.gender === 'female' ? 30 : -25;
   else if (MALE_HINTS.test(name)) score += profile.gender === 'male' ? 30 : -25;
   if (QUALITY_HINTS.test(name)) score += 10;
-  if (voice.localService) score += 5; // works offline, no network stall
+  // Remote Google voices in Chrome (localService === false) ignore
+  // utterance.pitch and cap rate, making every speaker sound slow and flat.
+  // Strongly prefer local OS voices so pitch & brisk rate actually take effect.
+  if (voice.localService) score += 45;
   return score;
 }
 

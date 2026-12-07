@@ -88,4 +88,18 @@ describe("assignVoices", () => {
     const spread = Math.max(...pitches) - Math.min(...pitches);
     assert.ok(spread >= 0.25, `expected noticeable pitch spread >= 0.25, got ${spread}`);
   });
+
+  it("prefers local OS voices over remote Google voices that ignore pitch and rate", () => {
+    const mixed = [
+      voice("Google US English", "en-US", false),
+      voice("Microsoft David - English (United States)", "en-US", true),
+      voice("Microsoft Zira - English (United States)", "en-US", true),
+      voice("Google UK English Male", "en-GB", false),
+      voice("Microsoft George - English (United Kingdom)", "en-GB", true),
+    ];
+    const assigned = assignVoices(mixed);
+    assert.equal(assigned.Charon.localService, true);
+    assert.equal(assigned.Zephyr.localService, true);
+    assert.equal(assigned.Puck.localService, true);
+  });
 });
