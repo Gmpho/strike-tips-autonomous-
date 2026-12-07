@@ -32,6 +32,7 @@ import {
 } from '../lib/podcast-time';
 import {
   cancelSpeech,
+  deviceVoiceLabel,
   speakLine,
   speechAvailable,
 } from '../lib/podcast-speech';
@@ -1027,15 +1028,19 @@ export const SwarmPodcastView: React.FC = () => {
             </div>
             <div className="grid grid-cols-1 min-[380px]:grid-cols-2 gap-2.5">
               {[
-                { name: 'Sipho Ndlovu', role: 'Presenter', voice: 'Gemini Kore', color: 'border-purple-500/30' },
-                { name: 'Gareth Vance', role: 'Form Analyst', voice: 'Gemini Charon', color: 'border-amber-500/30' },
-                { name: 'Dr. Elena Becker', role: 'Bayesian Edge', voice: 'Gemini Zephyr', color: 'border-emerald-500/30' },
-                { name: 'Tebogo Molefe', role: 'Track Scout', voice: 'Gemini Puck', color: 'border-cyan-500/30' },
+                { name: 'Sipho Ndlovu', role: 'Presenter', geminiVoice: 'Kore', color: 'border-purple-500/30' },
+                { name: 'Gareth Vance', role: 'Form Analyst', geminiVoice: 'Charon', color: 'border-amber-500/30' },
+                { name: 'Dr. Elena Becker', role: 'Bayesian Edge', geminiVoice: 'Zephyr', color: 'border-emerald-500/30' },
+                { name: 'Tebogo Molefe', role: 'Track Scout', geminiVoice: 'Puck', color: 'border-cyan-500/30' },
               ].map((c, idx) => (
                 <div key={idx} className={`p-2.5 rounded-xl bg-black/40 border ${c.color} flex flex-col gap-0.5`}>
                   <span className="text-xs font-bold text-white truncate">{c.name}</span>
                   <span className="text-[10px] text-theme-secondary truncate">{c.role}</span>
-                  <span className="text-[9px] font-mono text-purple-400/80">{c.voice}</span>
+                  <span className="text-[9px] font-mono text-purple-400/80 truncate">
+                    {voiceMode === 'device'
+                      ? deviceVoiceLabel(c.geminiVoice)
+                      : `Gemini ${c.geminiVoice}`}
+                  </span>
                 </div>
               ))}
             </div>

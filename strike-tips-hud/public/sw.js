@@ -1,8 +1,8 @@
-// v2.16.4 — podcast player rework (device-voice fallback, per-turn timestamps,
-// collapsible mobile script panel). Bumping the version is what retires the
-// previous `strike-static-*` / `strike-dynamic-*` caches, so the new HUD bundle
-// is picked up instead of the stale one.
-const CACHE_VERSION = 'v2.16.4';
+// v2.16.5 — podcast cast: device voices now target a locale + gender per
+// speaker (British analyst, American modeller/scout, SA host) at a normal pace,
+// instead of rotating blindly onto one slow narrator. Bumping the version is
+// what retires the previous caches so the new bundle is picked up.
+const CACHE_VERSION = 'v2.16.5';
 const STATIC_CACHE = `strike-static-${CACHE_VERSION}`;
 const DYNAMIC_CACHE = `strike-dynamic-${CACHE_VERSION}`;
 
