@@ -15,10 +15,26 @@ import {
   Layers,
   Flame,
   Award,
+  Clock,
+  ChevronDown,
+  ChevronUp,
+  Mic,
+  Smartphone,
 } from 'lucide-react';
 import { motion } from 'framer-motion';
 import { useHUD } from '../hooks/useHUD';
 import { apiFetch } from '../lib/api-fetch';
+import {
+  episodeStamp,
+  formatClock,
+  totalRuntime,
+  turnStamps,
+} from '../lib/podcast-time';
+import {
+  cancelSpeech,
+  speakLine,
+  speechAvailable,
+} from '../lib/podcast-speech';
 
 export interface SwarmAgentDialogue {
   speaker: 'host' | 'analyst' | 'stats' | 'scout';
@@ -219,6 +235,12 @@ export const SwarmPodcastView: React.FC = () => {
   const [muted, setMuted] = useState<boolean>(false);
   const [selectedEngine, setSelectedEngine] = useState<'gemini' | 'groq' | 'gemma4'>('gemini');
   const [errorNote, setErrorNote] = useState<string | null>(null);
+  // Measured audio length per `${episodeId}:${turnIndex}`, used for real
+  // timestamps once a turn has played.
+  const [durations, setDurations] = useState<Record<string, number>>({});
+  // Which engine is actually speaking: server TTS or the device voice.
+  const [voiceMode, setVoiceMode] = useState<'server' | 'device' | null>(null);
+  const [expandedTurns, setExpandedTurns] = useState<Record<number, boolean>>({});
 
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const audioCacheRef = useRef<Map<string, string>>(new Map());
@@ -226,6 +248,17 @@ export const SwarmPodcastView: React.FC = () => {
   const limitedUntilRef = useRef<Map<string, number>>(new Map());
   const fallbackTimerRef = useRef<number | null>(null);
   const activeEpisodeIdRef = useRef<string>(episode.id);
+  // Server TTS is quota-bound (Gemini free tier: 10 lines/day, Groq needs an
+  // org terms acceptance). Two failed lines trip a circuit so the remaining
+  // turns go straight to the device voice instead of six doomed round-trips.
+  const ttsFailuresRef = useRef<number>(0);
+  const ttsBlockedUntilRef = useRef<number>(0);
+  // Playback closures outlive a render, so mute must be readable at call time.
+  const mutedRef = useRef<boolean>(muted);
+  mutedRef.current = muted;
+  // Increments on every stop/seek. A device utterance that resolves after the
+  // user paused must not advance the broadcast.
+  const playTokenRef = useRef<number>(0);
 
   const clearFallbackTimer = () => {
     if (fallbackTimerRef.current !== null) {
@@ -234,20 +267,41 @@ export const SwarmPodcastView: React.FC = () => {
     }
   };
 
-  // Load persisted autonomous + user-generated episodes on mount
+  // Load persisted autonomous + user-generated episodes on mount.
+  // A Modal cold start can answer 200 with an empty list, which used to leave
+  // the Saved strip blank for a whole page load — retry once before believing it.
   useEffect(() => {
     let alive = true;
-    apiFetch('/api/podcast/episodes')
-      .then((r) => (r.ok ? r.json() : null))
-      .then((data) => {
-        if (!alive || !data?.episodes?.length) return;
-        const merged = mergeEpisodes(data.episodes, loadLocalEpisodes());
-        setSavedEpisodes(merged);
-        saveLocalEpisodes(merged);
-        // Replace default Kenilworth demo if user hasn't started playing/generating
-        setEpisode((curr) => (curr.id === DEFAULT_EPISODE.id ? merged[0] : curr));
-      })
-      .catch(() => {});
+
+    const apply = (data: any): boolean => {
+      if (!alive || !data?.episodes?.length) return false;
+      const merged = mergeEpisodes(data.episodes, loadLocalEpisodes());
+      setSavedEpisodes(merged);
+      saveLocalEpisodes(merged);
+      // Replace default Kenilworth demo if user hasn't started playing/generating
+      setEpisode((curr) => (curr.id === DEFAULT_EPISODE.id ? merged[0] : curr));
+      return true;
+    };
+
+    const load = async () => {
+      try {
+        const res = await apiFetch('/api/podcast/episodes');
+        const data = res.ok ? await res.json() : null;
+        if (apply(data)) return;
+      } catch {
+        // fall through to the retry
+      }
+      await new Promise((r) => window.setTimeout(r, 1200));
+      if (!alive) return;
+      try {
+        const res = await apiFetch('/api/podcast/episodes');
+        if (res.ok) apply(await res.json());
+      } catch {
+        // keep the locally cached episodes
+      }
+    };
+
+    void load();
     return () => {
       alive = false;
     };
@@ -269,16 +323,25 @@ export const SwarmPodcastView: React.FC = () => {
 
   const currentDialogue = episode.dialogue[currentLineIndex];
 
-  // Stop audio & timers on unmount
+  // Stop audio, device speech & timers on unmount
   useEffect(() => {
     return () => {
       clearFallbackTimer();
+      cancelSpeech();
       if (audioRef.current) {
         audioRef.current.pause();
         audioRef.current = null;
       }
     };
   }, []);
+
+  // A new episode starts with fresh timing and a collapsed script.
+  useEffect(() => {
+    setDurations({});
+    setExpandedTurns({});
+    setVoiceMode(null);
+    ttsFailuresRef.current = 0;
+  }, [episode.id]);
 
   const lineCacheKey = (ep: PodcastEpisode, lineIdx: number): string => {
     const line = ep.dialogue[lineIdx];
@@ -294,6 +357,9 @@ export const SwarmPodcastView: React.FC = () => {
     }
     const limitedUntil = limitedUntilRef.current.get(key) || 0;
     if (Date.now() < limitedUntil) return Promise.resolve(null);
+    // Circuit open: the TTS key is out of quota, so every further line would
+    // burn a round-trip and come back empty. Speak with the device instead.
+    if (Date.now() < ttsBlockedUntilRef.current) return Promise.resolve(null);
     if (inFlightFetches.current.has(key)) {
       return inFlightFetches.current.get(key)!;
     }
@@ -327,9 +393,14 @@ export const SwarmPodcastView: React.FC = () => {
 
         if (!res.ok) {
           if (res.status === 429) limitedUntilRef.current.set(key, Date.now() + 60000);
+          ttsFailuresRef.current += 1;
+          if (ttsFailuresRef.current >= 2) {
+            ttsBlockedUntilRef.current = Date.now() + 15 * 60_000;
+          }
           throw new Error(`TTS service returned ${res.status}`);
         }
 
+        ttsFailuresRef.current = 0;
         const blob = await res.blob();
         if (typeof caches !== 'undefined') {
           try {
@@ -372,15 +443,58 @@ export const SwarmPodcastView: React.FC = () => {
     };
   }, [episode]);
 
+  const recordDuration = (epId: string, lineIdx: number, seconds: number) => {
+    if (!(seconds > 0.2)) return;
+    setDurations((prev) => {
+      const key = `${epId}:${lineIdx}`;
+      if (Math.abs((prev[key] || 0) - seconds) < 0.4) return prev;
+      return { ...prev, [key]: seconds };
+    });
+  };
+
+  // Advance the broadcast after a turn finishes (server audio or device voice).
+  const finishTurn = (lineIdx: number, epId: string) => {
+    if (activeEpisodeIdRef.current !== epId) return;
+    if (lineIdx + 1 < episode.dialogue.length) {
+      void playLineAudio(lineIdx + 1);
+    } else {
+      setIsPlaying(false);
+      setCurrentLineIndex(0);
+    }
+  };
+
+  // Device-voice path: used whenever server synthesis is unavailable, so a
+  // quota wall never turns the roundtable silent.
+  const playDeviceVoice = async (lineIdx: number, epId: string, token: number) => {
+    const line = episode.dialogue[lineIdx];
+    if (!speechAvailable() || mutedRef.current) {
+      // Nothing to play: pace the turn so the script still advances in order.
+      const ms = Math.max(2200, line.text.length * 55);
+      fallbackTimerRef.current = window.setTimeout(() => {
+        fallbackTimerRef.current = null;
+        if (playTokenRef.current !== token) return;
+        finishTurn(lineIdx, epId);
+      }, ms);
+      return;
+    }
+    setIsPlaying(true);
+    setVoiceMode('device');
+    const seconds = await speakLine(line.text, line.voice, { muted: mutedRef.current });
+    if (activeEpisodeIdRef.current !== epId || playTokenRef.current !== token) return;
+    recordDuration(epId, lineIdx, seconds);
+    finishTurn(lineIdx, epId);
+  };
+
   // Play dialogue line audio with pre-buffered readiness
   const playLineAudio = async (lineIdx: number) => {
     clearFallbackTimer();
+    cancelSpeech();
+    const token = ++playTokenRef.current;
     if (lineIdx < 0 || lineIdx >= episode.dialogue.length) {
       setIsPlaying(false);
       return;
     }
 
-    const line = episode.dialogue[lineIdx];
     const key = lineCacheKey(episode, lineIdx);
     const epId = episode.id;
     setCurrentLineIndex(lineIdx);
@@ -400,7 +514,7 @@ export const SwarmPodcastView: React.FC = () => {
 
       if (activeEpisodeIdRef.current !== epId) return;
       if (!audioUrl) {
-        throw new Error('No audio URL available for line ' + lineIdx);
+        throw new Error('Server voice unavailable for line ' + lineIdx);
       }
 
       if (!audioRef.current) {
@@ -411,7 +525,7 @@ export const SwarmPodcastView: React.FC = () => {
       const audio = audioRef.current;
       audio.pause();
       audio.src = audioUrl;
-      audio.muted = muted;
+      audio.muted = mutedRef.current;
 
       if (audio.readyState < 3) {
         await new Promise<void>((resolve) => {
@@ -427,36 +541,28 @@ export const SwarmPodcastView: React.FC = () => {
       }
 
       audio.onended = () => {
-        if (activeEpisodeIdRef.current !== epId) return;
-        if (lineIdx + 1 < episode.dialogue.length) {
-          void playLineAudio(lineIdx + 1);
-        } else {
-          setIsPlaying(false);
-          setCurrentLineIndex(0);
-        }
+        if (playTokenRef.current !== token) return;
+        recordDuration(epId, lineIdx, audio.duration);
+        finishTurn(lineIdx, epId);
       };
 
       await audio.play();
+      setVoiceMode('server');
       setIsPlaying(true);
     } catch (err: any) {
       console.warn('[Podcast Audio Fallback]', err);
       setIsSynthesizing(false);
-      const simulatedDurationMs = Math.max(3000, line.text.length * 55);
-      fallbackTimerRef.current = window.setTimeout(() => {
-        if (activeEpisodeIdRef.current !== epId) return;
-        if (lineIdx + 1 < episode.dialogue.length) {
-          void playLineAudio(lineIdx + 1);
-        } else {
-          setIsPlaying(false);
-          setCurrentLineIndex(0);
-        }
-      }, simulatedDurationMs);
+      await playDeviceVoice(lineIdx, epId, token);
     }
   };
 
   const togglePlayback = () => {
     clearFallbackTimer();
     if (isPlaying) {
+      // Invalidate the in-flight turn so a cancelled device utterance cannot
+      // auto-advance after the user pressed pause.
+      playTokenRef.current += 1;
+      cancelSpeech();
       if (audioRef.current) audioRef.current.pause();
       setIsPlaying(false);
     } else {
@@ -466,6 +572,7 @@ export const SwarmPodcastView: React.FC = () => {
 
   const handleSkipNext = () => {
     clearFallbackTimer();
+    cancelSpeech();
     if (audioRef.current) audioRef.current.pause();
     const nextIdx = Math.min(episode.dialogue.length - 1, currentLineIndex + 1);
     void playLineAudio(nextIdx);
@@ -473,6 +580,7 @@ export const SwarmPodcastView: React.FC = () => {
 
   const handleRestart = () => {
     clearFallbackTimer();
+    cancelSpeech();
     if (audioRef.current) audioRef.current.pause();
     setCurrentLineIndex(0);
     void playLineAudio(0);
@@ -480,6 +588,8 @@ export const SwarmPodcastView: React.FC = () => {
 
   const selectSavedEpisode = (ep: PodcastEpisode) => {
     clearFallbackTimer();
+    playTokenRef.current += 1;
+    cancelSpeech();
     if (audioRef.current) audioRef.current.pause();
     setIsPlaying(false);
     setIsSynthesizing(false);
@@ -490,6 +600,8 @@ export const SwarmPodcastView: React.FC = () => {
   // Generate new episode on chosen live race with live runners & full form context
   const handleGenerateEpisode = async () => {
     clearFallbackTimer();
+    playTokenRef.current += 1;
+    cancelSpeech();
     setIsGenerating(true);
     setErrorNote(null);
     if (audioRef.current) {
@@ -551,14 +663,40 @@ export const SwarmPodcastView: React.FC = () => {
     }
   };
 
+  const measuredDurations: Record<number, number> = {};
+  episode.dialogue.forEach((_, idx) => {
+    const seconds = durations[`${episode.id}:${idx}`];
+    if (seconds) measuredDurations[idx] = seconds;
+  });
+  const stamps = turnStamps(
+    episode.dialogue.map((turn) => turn.text),
+    measuredDurations,
+  );
+  const runtimeSeconds = totalRuntime(stamps);
+  const airStamp = episodeStamp(episode.createdAt, episode.autonomousDate);
+  const allTurnsExpanded =
+    episode.dialogue.length > 0 && episode.dialogue.every((_, idx) => expandedTurns[idx]);
+
+  const toggleAllTurns = () => {
+    if (allTurnsExpanded) {
+      setExpandedTurns({});
+      return;
+    }
+    const next: Record<number, boolean> = {};
+    episode.dialogue.forEach((_, idx) => {
+      next[idx] = true;
+    });
+    setExpandedTurns(next);
+  };
+
   return (
-    <div className="flex flex-col gap-6 w-full max-w-6xl mx-auto pb-12">
+    <div className="flex flex-col gap-5 sm:gap-6 w-full max-w-6xl mx-auto pb-12 min-w-0">
       {/* Header Banner */}
-      <div className="relative overflow-hidden rounded-3xl bg-linear-to-br from-[#120826] via-[#0d071a] to-black border border-purple-500/20 p-6 sm:p-8 shadow-2xl">
+      <div className="relative overflow-hidden rounded-3xl bg-linear-to-br from-[#120826] via-[#0d071a] to-black border border-purple-500/20 p-4 sm:p-6 lg:p-8 shadow-2xl">
         <div className="absolute top-0 right-0 w-96 h-96 bg-purple-600/10 rounded-full blur-3xl pointer-events-none" />
         <div className="absolute bottom-0 left-0 w-80 h-80 bg-emerald-600/10 rounded-full blur-3xl pointer-events-none" />
 
-        <div className="relative z-10 flex flex-col md:flex-row md:items-center justify-between gap-6">
+        <div className="relative z-10 flex flex-col lg:flex-row lg:items-center justify-between gap-4 sm:gap-6">
           <div className="flex flex-col gap-2 max-w-2xl">
             <div className="flex items-center gap-2">
               <span className="px-2.5 py-1 rounded-full bg-purple-500/20 border border-purple-500/30 text-purple-300 text-xs font-black uppercase tracking-wider flex items-center gap-1.5">
@@ -579,11 +717,11 @@ export const SwarmPodcastView: React.FC = () => {
           </div>
 
           {/* Episode Control Actions */}
-          <div className="flex flex-wrap sm:flex-nowrap items-center gap-3 shrink-0">
+          <div className="flex flex-col sm:flex-row sm:flex-wrap items-stretch sm:items-center gap-2.5 sm:gap-3 w-full lg:w-auto lg:shrink-0">
             <select
               value={selectedRaceId}
               onChange={(e) => setSelectedRaceId(e.target.value)}
-              className="bg-black/60 border border-purple-500/30 rounded-2xl px-3 py-3 text-sm text-white font-bold focus:outline-none focus:ring-2 focus:ring-purple-500/50 min-h-[48px] max-w-[280px] sm:max-w-xs truncate"
+              className="bg-black/60 border border-purple-500/30 rounded-2xl px-3 py-3 text-sm text-white font-bold focus:outline-none focus:ring-2 focus:ring-purple-500/50 min-h-[48px] w-full sm:w-auto sm:max-w-xs truncate"
               aria-label="Select live race for podcast preview"
             >
               {displayRaces.map((r) => {
@@ -602,7 +740,7 @@ export const SwarmPodcastView: React.FC = () => {
             <select
               value={selectedEngine}
               onChange={(e) => setSelectedEngine(e.target.value as any)}
-              className="bg-black/60 border border-purple-500/30 rounded-2xl px-3 py-3 text-sm text-purple-200 font-bold focus:outline-none focus:ring-2 focus:ring-purple-500/50 min-h-[48px]"
+              className="bg-black/60 border border-purple-500/30 rounded-2xl px-3 py-3 text-sm text-purple-200 font-bold focus:outline-none focus:ring-2 focus:ring-purple-500/50 min-h-[48px] w-full sm:w-auto"
               aria-label="Select podcast scriptwriter engine"
             >
               <option value="gemini" className="bg-[#0c0817]">✨ Gemini 3.8 Flash (Search Grounded · Fast)</option>
@@ -613,7 +751,7 @@ export const SwarmPodcastView: React.FC = () => {
             <button
               onClick={handleGenerateEpisode}
               disabled={isGenerating}
-              className="px-5 py-3 rounded-2xl bg-purple-600 hover:bg-purple-500 text-white font-black text-sm tracking-wide transition-all shadow-lg shadow-purple-600/30 flex items-center gap-2 disabled:opacity-50 min-h-[48px]"
+              className="px-5 py-3 rounded-2xl bg-purple-600 hover:bg-purple-500 text-white font-black text-sm tracking-wide transition-all shadow-lg shadow-purple-600/30 flex items-center justify-center gap-2 disabled:opacity-50 min-h-[48px] w-full sm:w-auto"
             >
               {isGenerating ? (
                 <>
@@ -687,23 +825,30 @@ export const SwarmPodcastView: React.FC = () => {
           {savedEpisodes.map((ep) => {
             const active = ep.id === episode.id;
             const isAuto = ep.kind === 'autonomous';
+            const stamp = episodeStamp(ep.createdAt, ep.autonomousDate);
             return (
               <button
                 key={ep.id}
                 onClick={() => selectSavedEpisode(ep)}
-                className={`shrink-0 px-3 py-2 rounded-xl border text-left transition-all flex items-center gap-2 ${
+                aria-pressed={active}
+                title={`${ep.title} — ${stamp || ep.timestamp}`}
+                className={`shrink-0 px-2.5 py-2 rounded-xl border text-left transition-all flex items-center gap-2 ${
                   active
                     ? 'bg-purple-600/25 border-purple-400 text-white shadow-md shadow-purple-500/15'
                     : 'bg-theme-panel/70 border-theme text-theme-secondary hover:text-white hover:border-purple-500/30'
                 }`}
               >
-                <span className={`text-[9px] font-black uppercase px-1.5 py-0.5 rounded ${
+                <span className={`text-[9px] font-black uppercase px-1.5 py-0.5 rounded shrink-0 ${
                   isAuto ? 'bg-emerald-500/20 text-emerald-300' : 'bg-purple-500/20 text-purple-300'
                 }`}>
                   {isAuto ? 'Daily Auto' : 'Custom'}
                 </span>
-                <span className="text-xs font-bold max-w-[200px] truncate">{ep.track}</span>
-                <span className="text-[10px] opacity-60 font-mono">{ep.timestamp}</span>
+                <span className="flex flex-col items-start leading-tight min-w-0">
+                  <span className="text-xs font-bold max-w-[150px] sm:max-w-[200px] truncate">{ep.track}</span>
+                  <span className="text-[9px] opacity-70 font-mono whitespace-nowrap">
+                    {stamp || ep.timestamp}
+                  </span>
+                </span>
               </button>
             );
           })}
@@ -715,30 +860,54 @@ export const SwarmPodcastView: React.FC = () => {
         {/* Left Column: Player Console & Swarm Roster */}
         <div className="lg:col-span-5 flex flex-col gap-6">
           {/* Master Episode Player Card */}
-          <div className="rounded-3xl bg-theme-panel/90 border border-theme p-6 flex flex-col gap-5 shadow-xl">
-            <div className="flex items-center justify-between border-b border-white/10 pb-4">
-              <div className="flex items-center gap-2 text-xs font-bold text-theme-secondary">
-                <Calendar className="w-3.5 h-3.5 text-purple-400" />
-                <span>{episode.track} · {episode.raceFocus}</span>
+          <div className="rounded-3xl bg-theme-panel/90 border border-theme p-4 sm:p-6 flex flex-col gap-4 sm:gap-5 shadow-xl min-w-0">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 pb-3 sm:pb-4">
+              <div className="flex items-center gap-2 text-[11px] sm:text-xs font-bold text-theme-secondary min-w-0">
+                <Calendar className="w-3.5 h-3.5 text-purple-400 shrink-0" />
+                <span className="truncate">{episode.track} · {episode.raceFocus}</span>
               </div>
-              <span className="text-xs font-mono font-bold text-emerald-400 flex items-center gap-1">
+              <span className="text-[11px] sm:text-xs font-mono font-bold text-emerald-400 flex items-center gap-1 shrink-0">
                 <Flame className="w-3.5 h-3.5 fill-emerald-400" />
                 Est. {episode.durationEst}
               </span>
             </div>
 
-            <div className="flex flex-col gap-1.5">
-              <h2 className="text-lg font-black text-white leading-snug">
+            <div className="flex flex-col gap-1.5 min-w-0">
+              <h2 className="text-base sm:text-lg font-black text-white leading-snug">
                 {episode.title}
               </h2>
               <p className="text-xs text-theme-secondary line-clamp-2">
                 {episode.headline}
               </p>
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 mt-1 text-[10px] font-mono text-theme-secondary">
+                {airStamp && (
+                  <span className="inline-flex items-center gap-1">
+                    <Clock className="w-3 h-3 text-purple-400" />
+                    {airStamp}
+                  </span>
+                )}
+                <span className="inline-flex items-center gap-1">
+                  <Headphones className="w-3 h-3 text-purple-400" />
+                  {episode.dialogue.length} turns · ≈ {formatClock(runtimeSeconds)}
+                </span>
+                {voiceMode === 'device' && (
+                  <span className="inline-flex items-center gap-1 text-amber-300">
+                    <Smartphone className="w-3 h-3" />
+                    Device voice
+                  </span>
+                )}
+                {voiceMode === 'server' && (
+                  <span className="inline-flex items-center gap-1 text-emerald-300">
+                    <Mic className="w-3 h-3" />
+                    Studio voice
+                  </span>
+                )}
+              </div>
             </div>
 
             {/* Visual Waveform / Speaker Status */}
-            <div className="p-4 rounded-2xl bg-black/50 border border-white/5 flex flex-col gap-3">
-              <div className="flex items-center justify-between">
+            <div className="p-3 sm:p-4 rounded-2xl bg-black/50 border border-white/5 flex flex-col gap-3">
+              <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2.5">
                   <span className="text-2xl">{currentDialogue?.avatar || '🎙️'}</span>
                   <div>
@@ -775,14 +944,17 @@ export const SwarmPodcastView: React.FC = () => {
                   transition={{ duration: 0.3 }}
                 />
               </div>
-              <div className="flex justify-between text-[10px] font-mono text-theme-secondary">
-                <span>Turn {currentLineIndex + 1} of {episode.dialogue.length}</span>
+              <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 text-[10px] font-mono text-theme-secondary">
+                <span>
+                  Turn {currentLineIndex + 1} of {episode.dialogue.length}
+                  <span className="opacity-70"> · ≈ {formatClock(stamps[currentLineIndex]?.start ?? 0)}</span>
+                </span>
                 <span>{isSynthesizing ? 'Buffering voice...' : isPlaying ? 'Broadcasting' : 'Ready'}</span>
               </div>
             </div>
 
             {/* Playback Controls */}
-            <div className="flex items-center justify-between pt-1">
+            <div className="flex items-center justify-between gap-2 pt-1">
               <button
                 onClick={() => setMuted(!muted)}
                 aria-label={muted ? "Unmute podcast" : "Mute podcast"}
@@ -791,7 +963,7 @@ export const SwarmPodcastView: React.FC = () => {
                 {muted ? <VolumeX className="w-4 h-4 text-red-400" /> : <Volume2 className="w-4 h-4" />}
               </button>
 
-              <div className="flex items-center gap-3">
+              <div className="flex items-center gap-2 sm:gap-3">
                 <button
                   onClick={handleRestart}
                   aria-label="Restart episode"
@@ -833,7 +1005,7 @@ export const SwarmPodcastView: React.FC = () => {
           </div>
 
           {/* Episode Intelligence Consensus Points */}
-          <div className="rounded-3xl bg-theme-panel/70 border border-theme p-6 flex flex-col gap-4">
+          <div className="rounded-3xl bg-theme-panel/70 border border-theme p-4 sm:p-6 flex flex-col gap-4">
             <div className="flex items-center gap-2 text-xs font-black uppercase tracking-wider text-purple-400">
               <Award className="w-4 h-4" />
               <span>Swarm Verdict Consensus</span>
@@ -849,11 +1021,11 @@ export const SwarmPodcastView: React.FC = () => {
           </div>
 
           {/* Autonomous Cast Roster Info */}
-          <div className="rounded-3xl bg-theme-panel/50 border border-theme p-5 flex flex-col gap-3">
+          <div className="rounded-3xl bg-theme-panel/50 border border-theme p-4 sm:p-5 flex flex-col gap-3">
             <div className="text-[11px] font-black uppercase tracking-wider text-theme-secondary">
               Swarm Specialists Cast
             </div>
-            <div className="grid grid-cols-2 gap-2.5">
+            <div className="grid grid-cols-1 min-[380px]:grid-cols-2 gap-2.5">
               {[
                 { name: 'Sipho Ndlovu', role: 'Presenter', voice: 'Gemini Kore', color: 'border-purple-500/30' },
                 { name: 'Gareth Vance', role: 'Form Analyst', voice: 'Gemini Charon', color: 'border-amber-500/30' },
@@ -871,29 +1043,52 @@ export const SwarmPodcastView: React.FC = () => {
         </div>
 
         {/* Right Column: Live Broadcast Interactive Transcript */}
-        <div className="lg:col-span-7 flex flex-col gap-4">
-          <div className="flex items-center justify-between px-2">
-            <div className="flex items-center gap-2">
-              <Layers className="w-4 h-4 text-purple-400" />
-              <h3 className="text-sm font-black text-white uppercase tracking-wider">
+        <div className="lg:col-span-7 flex flex-col gap-3 sm:gap-4 min-w-0">
+          <div className="flex items-center justify-between gap-2 px-1 sm:px-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <Layers className="w-4 h-4 text-purple-400 shrink-0" />
+              <h3 className="text-xs sm:text-sm font-black text-white uppercase tracking-wider truncate">
                 Live Broadcast Script
               </h3>
+              <span className="hidden md:inline text-[10px] font-mono text-theme-secondary whitespace-nowrap">
+                {episode.dialogue.length} turns · ≈ {formatClock(runtimeSeconds)}
+              </span>
             </div>
-            <span className="text-xs font-mono text-theme-secondary">
-              Click any turn to listen
-            </span>
+            <button
+              onClick={toggleAllTurns}
+              aria-expanded={allTurnsExpanded}
+              className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white/5 border border-theme text-[10px] font-black uppercase tracking-wider text-theme-secondary hover:text-white transition-all"
+            >
+              {allTurnsExpanded ? <ChevronUp className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
+              {allTurnsExpanded ? 'Collapse' : 'Expand all'}
+            </button>
           </div>
+          <p className="px-1 sm:px-2 text-[10px] text-theme-secondary/80 -mt-1.5 sm:-mt-2">
+            Tap a turn to listen · ≈ marks a timestamp estimated until that turn has played
+          </p>
 
-          <div className="flex flex-col gap-3 max-h-[680px] overflow-y-auto pr-1 custom-scrollbar">
+          <div className="flex flex-col gap-2.5 sm:gap-3 max-h-[62vh] lg:max-h-[680px] overflow-y-auto pr-0.5 sm:pr-1 custom-scrollbar">
             {episode.dialogue.map((turn, idx) => {
               const isTurnActive = idx === currentLineIndex;
               const badge = SWARM_BADGES[turn.speaker] || SWARM_BADGES.host;
+              const expanded = !!expandedTurns[idx];
+              const clamp = !expanded && !isTurnActive;
+              const stamp = stamps[idx];
 
               return (
                 <motion.div
                   key={idx}
+                  role="button"
+                  tabIndex={0}
+                  aria-label={`Play turn ${idx + 1}, ${turn.speakerName}`}
                   onClick={() => playLineAudio(idx)}
-                  className={`p-4 sm:p-5 rounded-2xl border transition-all cursor-pointer relative overflow-hidden ${
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      void playLineAudio(idx);
+                    }
+                  }}
+                  className={`p-3 sm:p-5 rounded-2xl border transition-all cursor-pointer relative overflow-hidden focus:outline-none focus-visible:ring-2 focus-visible:ring-purple-500/60 ${
                     isTurnActive
                       ? 'bg-purple-900/25 border-purple-500/60 shadow-lg shadow-purple-500/10 ring-1 ring-purple-500/40'
                       : 'bg-theme-panel/70 border-theme hover:bg-theme-panel hover:border-purple-500/30'
@@ -905,28 +1100,46 @@ export const SwarmPodcastView: React.FC = () => {
                     <div className="absolute top-0 left-0 bottom-0 w-1 bg-purple-500 animate-pulse" />
                   )}
 
-                  <div className="flex items-start gap-3.5">
-                    <span className="text-2xl shrink-0 select-none mt-0.5">{turn.avatar}</span>
+                  <div className="flex items-start gap-2.5 sm:gap-3.5">
+                    <span className="text-xl sm:text-2xl shrink-0 select-none mt-0.5">{turn.avatar}</span>
                     <div className="flex flex-col gap-1 flex-1 min-w-0">
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="flex items-center gap-2 min-w-0">
-                          <span className="text-xs font-black text-white truncate">
-                            {turn.speakerName}
-                          </span>
-                          <span className={`px-2 py-0.2 rounded-md text-[9px] font-black uppercase tracking-wider ${badge.bg} ${badge.color} border ${badge.border}`}>
-                            {turn.roleTitle}
-                          </span>
-                        </div>
-                        <span className="text-[10px] font-mono text-theme-secondary opacity-70">
-                          {turn.voice}
+                      <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                        <span className="text-[11px] sm:text-xs font-black text-white truncate max-w-[50%] sm:max-w-none">
+                          {turn.speakerName}
+                        </span>
+                        <span className={`px-1.5 sm:px-2 py-0.5 rounded-md text-[8px] sm:text-[9px] font-black uppercase tracking-wider ${badge.bg} ${badge.color} border ${badge.border} max-w-[60%] truncate`}>
+                          {turn.roleTitle}
+                        </span>
+                        <span className="ml-auto inline-flex items-center gap-1 text-[9px] sm:text-[10px] font-mono text-theme-secondary opacity-80 whitespace-nowrap">
+                          <Clock className="w-2.5 h-2.5" />
+                          {stamp?.approximate ? '≈' : ''}{formatClock(stamp?.start ?? 0)}
                         </span>
                       </div>
 
-                      <p className={`text-xs sm:text-sm leading-relaxed mt-1 ${
+                      <p className={`text-[11px] sm:text-sm leading-relaxed mt-1 break-words ${
                         isTurnActive ? 'text-purple-100 font-medium' : 'text-theme-secondary'
-                      }`}>
+                      } ${clamp ? 'line-clamp-3' : ''}`}>
                         "{turn.text}"
                       </p>
+
+                      <div className="flex items-center justify-between gap-2 mt-0.5">
+                        {turn.text.length > 180 ? (
+                          <button
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setExpandedTurns((prev) => ({ ...prev, [idx]: !prev[idx] }));
+                            }}
+                            className="text-[10px] font-black uppercase tracking-wider text-purple-300 hover:text-purple-200"
+                          >
+                            {expanded ? 'Show less' : 'Read full turn'}
+                          </button>
+                        ) : (
+                          <span />
+                        )}
+                        <span className="text-[9px] sm:text-[10px] font-mono text-theme-secondary opacity-60 truncate">
+                          {turn.voice}
+                        </span>
+                      </div>
                     </div>
                   </div>
                 </motion.div>

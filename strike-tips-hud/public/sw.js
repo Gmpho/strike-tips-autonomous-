@@ -1,4 +1,8 @@
-const CACHE_VERSION = 'v2.16.3';
+// v2.16.4 — podcast player rework (device-voice fallback, per-turn timestamps,
+// collapsible mobile script panel). Bumping the version is what retires the
+// previous `strike-static-*` / `strike-dynamic-*` caches, so the new HUD bundle
+// is picked up instead of the stale one.
+const CACHE_VERSION = 'v2.16.4';
 const STATIC_CACHE = `strike-static-${CACHE_VERSION}`;
 const DYNAMIC_CACHE = `strike-dynamic-${CACHE_VERSION}`;
 

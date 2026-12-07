@@ -35,6 +35,28 @@ const SYNTH_RATE_MAX = 40;
 const MAX_SYNTH_CHARS = 1000;
 const rateStore = new Map<string, { count: number; resetAt: number }>();
 
+// Gemini 3.1 Flash TTS free tier is 10 requests **per day** (verified 7 Dec
+// 2026: a 7-turn episode answered 429 RESOURCE_EXHAUSTED, "retry in 23h39m").
+// One episode can nearly exhaust the whole day, so remember the wall per
+// isolate: later turns then skip Gemini and fall through to the next engine
+// instead of burning a doomed round-trip each.
+let geminiTtsBlockedUntil = 0;
+
+/** `"retry in 23h39m33.1s"` -> milliseconds, capped at 24h. */
+function parseRetryAfterMs(body: string, fallbackMs = 6 * 3_600_000): number {
+  const match = /retry in ([0-9hms.]+)/i.exec(String(body || ''));
+  if (!match) return fallbackMs;
+  const spec = match[1];
+  let ms = 0;
+  const hours = /(\d+)h/.exec(spec);
+  const minutes = /(\d+)m/.exec(spec);
+  const seconds = /(\d+(?:\.\d+)?)s/.exec(spec);
+  if (hours) ms += Number(hours[1]) * 3_600_000;
+  if (minutes) ms += Number(minutes[1]) * 60_000;
+  if (seconds) ms += Number(seconds[1]) * 1000;
+  return ms > 0 ? Math.min(ms, 24 * 3_600_000) : fallbackMs;
+}
+
 function hitRate(ip: string, max: number): boolean {
   const now = Date.now();
   const entry = rateStore.get(ip + ':' + max);
@@ -126,7 +148,7 @@ async function synthesizeLine(env: Env, text: string, voice: string): Promise<Ui
   const validVoices = ['Kore', 'Puck', 'Charon', 'Fenrir', 'Zephyr'];
   const voiceName = validVoices.includes(voice) ? voice : 'Kore';
 
-  if (env.GEMINI_API_KEY) {
+  if (env.GEMINI_API_KEY && Date.now() >= geminiTtsBlockedUntil) {
     try {
       const resp = await fetch(
         `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_TTS_MODEL}:generateContent?key=${env.GEMINI_API_KEY}`,
@@ -146,9 +168,19 @@ async function synthesizeLine(env: Env, text: string, voice: string): Promise<Ui
         const data: any = await resp.json();
         const b64 = data.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
         if (b64) return pcmToWav(b64ToBytes(b64), 24000, 1);
-      } else if (!env.GROQ_API_KEY) {
-        const friendly = friendlyUpstreamError(resp.status, await resp.text(), 'Gemini', GEMINI_TTS_MODEL);
-        throw new Error(friendly.error);
+      } else {
+        const detail = await resp.text();
+        // Daily quota or a dead key: park Gemini for the rest of its window so
+        // the next turn does not spend 20s to learn the same thing.
+        if (resp.status === 429) {
+          geminiTtsBlockedUntil = Date.now() + parseRetryAfterMs(detail);
+        } else if (resp.status === 401 || resp.status === 403) {
+          geminiTtsBlockedUntil = Date.now() + 24 * 3_600_000;
+        }
+        if (!env.GROQ_API_KEY) {
+          const friendly = friendlyUpstreamError(resp.status, detail, 'Gemini', GEMINI_TTS_MODEL);
+          throw new Error(friendly.error);
+        }
       }
     } catch (err) {
       if (!env.GROQ_API_KEY) throw err;
@@ -156,7 +188,18 @@ async function synthesizeLine(env: Env, text: string, voice: string): Promise<Ui
   }
 
   if (env.GROQ_API_KEY) {
-    return synthesizeWithGroq(env.GROQ_API_KEY, text, voiceName);
+    try {
+      return await synthesizeWithGroq(env.GROQ_API_KEY, text, voiceName);
+    } catch (err: any) {
+      // Groq's Orpheus voices answer 400 `model_terms_required` until an org
+      // admin accepts the terms; say so instead of a bare status code.
+      const message = String(err?.message || 'Groq TTS failed');
+      throw new Error(
+        message.includes('400')
+          ? 'Studio voice unavailable (provider terms not accepted) — the player will use this device\'s voice.'
+          : `Studio voice unavailable (${message}) — the player will use this device's voice.`,
+      );
+    }
   }
   throw new Error('No TTS API key configured on the server.');
 }
@@ -271,18 +314,28 @@ export const onRequest: PagesFunction<Env> = async (context) => {
   }
 
   if (request.method === 'GET' && path.endsWith('/episodes')) {
-    try {
-      const upstream = await fetch(`${MODAL_ORIGIN}/api/podcast/episodes`, {
-        headers: { Accept: 'application/json' },
-      });
-      if (!upstream.ok) {
-        return Response.json({ episodes: [], count: 0 }, { headers: corsHeaders(url.origin) });
+    // A Modal cold start can answer 200 with an empty list (or 500) on the
+    // first hit, which used to render an empty Saved strip for a whole page
+    // load. Retry once, each attempt bounded so the Function still answers
+    // quickly instead of hanging on a minutes-long cold start.
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const upstream = await fetch(`${MODAL_ORIGIN}/api/podcast/episodes`, {
+          headers: { Accept: 'application/json' },
+          signal: AbortSignal.timeout(attempt === 0 ? 8_000 : 12_000),
+        });
+        if (upstream.ok) {
+          const data: any = await upstream.json();
+          if (Array.isArray(data?.episodes) && data.episodes.length > 0) {
+            return Response.json(data, { headers: corsHeaders(url.origin) });
+          }
+        }
+      } catch {
+        // fall through to the retry
       }
-      const data = await upstream.json();
-      return Response.json(data, { headers: corsHeaders(url.origin) });
-    } catch {
-      return Response.json({ episodes: [], count: 0 }, { headers: corsHeaders(url.origin) });
+      if (attempt === 0) await new Promise((r) => setTimeout(r, 400));
     }
+    return Response.json({ episodes: [], count: 0 }, { headers: corsHeaders(url.origin) });
   }
 
   const ip = request.headers.get('cf-connecting-ip') || 'unknown';
@@ -413,7 +466,13 @@ Output raw JSON only.`;
         },
       });
     } catch (err: any) {
-      return Response.json({ error: err.message || 'Audio synthesis failed' }, { status: 500, headers: corsHeaders(url.origin) });
+      // 502 (not 503) on purpose: the client's apiFetch retries 429/503, and a
+      // quota wall would burn three round-trips per turn. The player treats
+      // this as "use the device voice" instead.
+      return Response.json(
+        { error: err.message || 'Audio synthesis failed', code: 'TTS_UNAVAILABLE' },
+        { status: 502, headers: corsHeaders(url.origin) },
+      );
     }
   }
 
