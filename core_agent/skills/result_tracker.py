@@ -150,13 +150,53 @@ def _norm_name(value: str) -> str:
     Only bracketed numbers are dropped — a bare number stays a name token.
     """
     cleaned = re.sub(r"\(\s*\d+\s*\)|\[\s*\d+\s*\]", " ", str(value or "").lower())
+    # ATR/racing-post pages also stamp the horse's country of origin
+    # ("Selhurst (FR) (6)", "Passerine (IRE)"). Those two extra letters are
+    # not part of the name, and they cost exactly the same 0.500 score that
+    # the saddle number did: {selhurst} vs {selhurst, fr}. 7 Dec 2026 — a
+    # Wolverhampton R2 paper single sat PENDING with a blank placing it
+    # should have read as UNPLACED, because the (FR) deflated the match.
+    cleaned = re.sub(r"\(\s*(?!\d+\s*\))[a-z]{2,4}\s*\)", " ", cleaned)
     return re.sub(r"[^a-z0-9\s]", "", cleaned).strip()
 
 
+def _track_key(value: Any) -> str:
+    """Comparable track key: 'ffos_las', 'Ffos Las', 'Ffos-Las' -> 'ffoslas'.
+
+    The ledger stores the bookmaker's slug (``ffos_las``) while the results
+    feed prints the display name ("Ffos Las") and ATR appends the country
+    ("Kenilworth (RSA)"). The cache matcher compared raw lowercased strings,
+    so any slug containing an underscore could never match its own meeting:
+    11 Ffos Las paper bets (7 Dec 2026) sat PENDING for a day while all
+    seven races, with placings, were already in atr_results_snapshot.json.
+    Collapsing everything to [a-z0-9] makes both shapes comparable.
+    """
+    s = str(value or "").lower()
+    s = re.sub(r"\(\s*[a-z]{2,4}\s*\)", " ", s)
+    return re.sub(r"[^a-z0-9]", "", s)
+
+
+def _track_display(value: Any) -> str:
+    """Track slug -> display-ish name for sources that title-case courses.
+
+    Same bug class as ``_track_key``: ATR matches ``track_name.title()``
+    against the course, so ``ffos_las`` became ``Ffos_Las`` and missed
+    "Ffos Las". Passing words instead of a slug keeps that matcher honest.
+    """
+    return re.sub(r"[_\s]+", " ", str(value or "")).strip()
+
+
 def _clean_runner_name(value) -> str:
-    """Runner name without the trailing "(N)" saddle number ATR appends."""
+    """Runner name without the trailing "(N)" saddle number or "(IRE)" flag.
+
+    ATR appends the saddle number and, for foreign-bred runners, the country
+    of origin ("Selhurst (FR) (6)"). Both belong to the card's metadata, not
+    the name, and both deflated overlap scores below the 0.55 bar.
+    """
     return re.sub(
-        r"\s*(?:\(\s*\d+\s*\)|\[\s*\d+\s*\])\s*$", "", str(value or "")
+        r"(?:\s*(?:\(\s*(?:\d+|[A-Za-z]{2,4})\s*\)|\[\s*\d+\s*\]))+\s*$",
+        "",
+        str(value or ""),
     ).strip()
 
 
@@ -227,6 +267,13 @@ def _raceform_url(track: Optional[str], iso_date: Optional[str]) -> Optional[str
     """
     t = str(track or "").strip().lower()
     d = str(iso_date or "")[:10]
+    # Bookmaker slugs arrive with underscores ("ffos_las") while the archive
+    # path uses hyphens. Fold only that, and keep the strict charset gate so a
+    # junk track ("ascot;rm -rf") is still refused rather than URL-encoded into
+    # a plausible-looking path.
+    if not re.fullmatch(r"[a-z][a-z0-9_-]{1,24}", t):
+        return None
+    t = re.sub(r"[_-]+", "-", t).strip("-")
     if not re.fullmatch(r"[a-z][a-z0-9-]{1,24}", t):
         return None
     if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", d):
@@ -1125,6 +1172,9 @@ class ResultTracker:
                 "yesterday": (ts_day - timedelta(days=1)).isoformat(),
             }
             out = []
+            want = _track_key(track)
+            if not want:
+                return []
             for race in blob.get("results") or []:
                 if not isinstance(race, dict):
                     continue
@@ -1135,7 +1185,7 @@ class ResultTracker:
                     day_iso = cal.get(raw_day.lower())
                 if day_iso != iso_date:
                     continue
-                if str(track or "").lower() not in str(race.get("course") or "").lower():
+                if want not in _track_key(race.get("course")):
                     continue
                 out.append(race)
             return out
@@ -1221,7 +1271,7 @@ class ResultTracker:
             try:
                 from core_agent.skills.parsers.attheraces_api import AtTheRacesAPI
                 _fold(await AtTheRacesAPI().get_results_for_track(
-                    track, date=atr_date_label(iso)
+                    _track_display(track), date=atr_date_label(iso)
                 ))
             except Exception as e:
                 logger.debug(f"Exotic ATR lookup failed for {track} {iso}: {e}")
@@ -1280,7 +1330,9 @@ class ResultTracker:
                 from core_agent.skills.parsers.attheraces_api import AtTheRacesAPI
                 atr = AtTheRacesAPI()
                 self._atr_track_cache[key] = (
-                    await atr.get_results_for_track(track, date=key[1])
+                    await atr.get_results_for_track(
+                        _track_display(track), date=key[1]
+                    )
                 ) or []
             runners = _race_runners_by_number(
                 self._atr_track_cache[key], int(race_number or 0)
@@ -2468,10 +2520,10 @@ class ResultTracker:
                             from core_agent.core.strike_tips import _snapshot_non_runners
                             _nr_cache[_bet_day] = _snapshot_non_runners(
                                 _nr_data_dir, _bet_day)
-                    _bt = str(getattr(bet, "track", "") or "").lower()
+                    _bt = _track_key(getattr(bet, "track", ""))
                     _br = int(getattr(bet, "race_number", 0) or 0)
                     _is_nr = any(
-                        c == _bt and r == _br and self._fuzzy_match(h, str(bet.horse)) >= 0.55
+                        _track_key(c) == _bt and r == _br and self._fuzzy_match(h, str(bet.horse)) >= 0.55
                         for (c, r, h) in _nr_cache[_bet_day]
                     )
                 except Exception as nr_err:
