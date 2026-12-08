@@ -23,7 +23,15 @@ python-multipart==0.0.22
 
 # Scrapers & Web
 playwright==1.58.0
-scrapling>=0.4.8
+# Pinned: 0.5.3 moved its fetcher classes behind the `fetchers` extra, so
+# `from scrapling.fetchers import Fetcher, StealthyFetcher` now needs
+# playwright-blocker. With `>=0.4.8` a deploy on 2026-12-08 silently pulled
+# 0.5.3, the import failed, and attheraces_api.py's guard degraded BOTH
+# fetch tiers to a stub — leaving plain httpx, which ATR's Fastly layer
+# answers with 403. Do not float this again; bump deliberately and re-run
+# `_fetch_tiered('/results')` to prove the browser tier still loads.
+scrapling==0.5.3
+playwright-blocker>=1.1.0
 patchright>=1.0.0
 msgspec>=0.19.0
 browserforge>=1.0.0
