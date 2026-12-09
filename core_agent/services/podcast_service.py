@@ -79,6 +79,7 @@ def save_episode(
     kind: str = "manual",
     regions: Optional[List[str]] = None,
     autonomous_date: Optional[str] = None,
+    owner_user_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Persist an episode to podcasts.json, deduplicating by id and keeping latest 30."""
     DATA_DIR.mkdir(parents=True, exist_ok=True)
@@ -92,6 +93,8 @@ def save_episode(
         "regions": episode.get("regions") or (regions or []),
         "createdAt": episode.get("createdAt") or datetime.now(timezone.utc).isoformat(),
     }
+    if owner_user_id and kind != "autonomous":
+        record["owner_user_id"] = str(owner_user_id)
     if autonomous_date:
         record["autonomousDate"] = autonomous_date
 

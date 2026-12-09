@@ -24,6 +24,7 @@ import {
 import { motion } from 'framer-motion';
 import { useHUD } from '../hooks/useHUD';
 import { apiFetch } from '../lib/api-fetch';
+import { accessToken } from '../lib/supabase-auth';
 import {
   episodeStamp,
   formatClock,
@@ -286,7 +287,9 @@ export const SwarmPodcastView: React.FC = () => {
 
     const load = async () => {
       try {
-        const res = await apiFetch('/api/podcast/episodes');
+        const token = await accessToken();
+        const headers: HeadersInit | undefined = token ? { Authorization: `Bearer ${token}` } : undefined;
+        const res = await apiFetch('/api/podcast/episodes', { headers });
         const data = res.ok ? await res.json() : null;
         if (apply(data)) return;
       } catch {
@@ -295,7 +298,9 @@ export const SwarmPodcastView: React.FC = () => {
       await new Promise((r) => window.setTimeout(r, 1200));
       if (!alive) return;
       try {
-        const res = await apiFetch('/api/podcast/episodes');
+        const token = await accessToken();
+        const headers: HeadersInit | undefined = token ? { Authorization: `Bearer ${token}` } : undefined;
+        const res = await apiFetch('/api/podcast/episodes', { headers });
         if (res.ok) apply(await res.json());
       } catch {
         // keep the locally cached episodes
@@ -527,6 +532,8 @@ export const SwarmPodcastView: React.FC = () => {
       audio.pause();
       audio.src = audioUrl;
       audio.muted = mutedRef.current;
+      // Server TTS (Gemini) can run slow; nudge to a natural broadcast pace.
+      audio.playbackRate = 1.12;
 
       if (audio.readyState < 3) {
         await new Promise<void>((resolve) => {
@@ -623,9 +630,10 @@ export const SwarmPodcastView: React.FC = () => {
     }));
 
     try {
+      const token = await accessToken();
       const res = await apiFetch('/api/podcast/generate', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) },
         body: JSON.stringify({
           track: courseName,
           raceNumber: raceNum,

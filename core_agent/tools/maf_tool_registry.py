@@ -480,25 +480,59 @@ async def get_atr_results(strike=None, **kwargs) -> Dict:
 
 async def get_dream_context(strike=None, **kwargs) -> Dict:
     """Return recent AI dreams/insights from background reasoning engine."""
+    form_evidence = None
+    try:
+        from core_agent.core.snapshot_cache import get_snapshot
+        from core_agent.skills.form_evidence import build_runner_evidence, render_evidence_text
+
+        snap = get_snapshot() or {}
+        events = list((snap.get("events") or {}).values())
+        if events:
+            race = events[0]
+            form_evidence = {
+                "track": race.get("course"),
+                "race_number": race.get("raceNumber"),
+                "text": render_evidence_text(
+                    build_runner_evidence(
+                        race.get("course"),
+                        race.get("raceNumber"),
+                        race.get("runners") or [],
+                        day=datetime.now().strftime("%Y-%m-%d"),
+                    ),
+                    limit=8,
+                ),
+            }
+    except Exception:
+        form_evidence = None
+
     try:
         from core_agent.skills.memory.honcho_memory import dream_honcho
         dream_context = dream_honcho.get_dream_context()
         if dream_context:
-            return {"dream_context": dream_context, "source": "honcho_dream_memory"}
-    except Exception as e:
+            out = {"dream_context": dream_context, "source": "honcho_dream_memory"}
+            if form_evidence and form_evidence.get("text"):
+                out["form_evidence"] = form_evidence
+            return out
+    except Exception:
         pass
     # Fallback to local dream memory
     try:
         from core_agent.core.dream_memory import read_memories
         dreams = read_memories("dreams", limit=5)
         if dreams:
-            return {
+            out = {
                 "dream_context": " | ".join(d.get("body", "") for d in dreams if d.get("body")),
-                "source": "local_dream_memory"
+                "source": "local_dream_memory",
             }
+            if form_evidence and form_evidence.get("text"):
+                out["form_evidence"] = form_evidence
+            return out
     except Exception:
         pass
-    return {"dream_context": "", "source": "none", "error": "No dreams available"}
+    out = {"dream_context": "", "source": "none", "error": "No dreams available"}
+    if form_evidence and form_evidence.get("text"):
+        out["form_evidence"] = form_evidence
+    return out
 
 
 async def evaluate_race(

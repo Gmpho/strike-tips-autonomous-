@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Header, HTTPException
 from pydantic import BaseModel
 
 from core_agent.services.podcast_service import (
@@ -19,6 +19,19 @@ from core_agent.services.podcast_service import (
 logger = logging.getLogger("podcast-routes")
 
 router = APIRouter(prefix="/api/podcast", tags=["podcast"])
+
+
+def _optional_user_id(authorization: Optional[str]) -> Optional[str]:
+    """Best-effort user identity for scoping custom podcasts. Never raises."""
+    if not authorization:
+        return None
+    try:
+        from core_agent.routes.league import _user_from_token
+
+        uid, _name, _avatar = _user_from_token(authorization)
+        return uid
+    except Exception:
+        return None
 
 
 class GeneratePodcastRequest(BaseModel):
@@ -39,10 +52,21 @@ class SaveEpisodeRequest(BaseModel):
 
 
 @router.get("/episodes")
-async def get_podcast_episodes():
-    """Return saved autonomous and user-generated podcast episodes (newest first)."""
+async def get_podcast_episodes(authorization: Optional[str] = Header(None)):
+    """Return autonomous episodes (global) and this user's own custom episodes."""
     episodes = load_episodes()
-    return {"episodes": episodes, "count": len(episodes)}
+    uid = _optional_user_id(authorization)
+    visible = []
+    for ep in episodes:
+        kind = str(ep.get("kind") or "manual")
+        if kind == "autonomous":
+            visible.append(ep)
+            continue
+        owner = ep.get("owner_user_id")
+        # Custom/manual episodes are private to their creator.
+        if uid and owner and str(owner) == str(uid):
+            visible.append(ep)
+    return {"episodes": visible, "count": len(visible)}
 
 
 @router.get("/context")
@@ -52,16 +76,17 @@ async def get_podcast_context(track: Optional[str] = None, raceNumber: Optional[
 
 
 @router.post("/episodes")
-async def save_podcast_episode(req: SaveEpisodeRequest):
+async def save_podcast_episode(req: SaveEpisodeRequest, authorization: Optional[str] = Header(None)):
     """Persist an episode created via the edge function or client."""
     if not req.episode or not req.episode.get("dialogue"):
         raise HTTPException(status_code=400, detail="Episode with dialogue is required.")
-    saved = save_episode(req.episode, kind=req.kind, regions=req.regions)
+    owner = _optional_user_id(authorization)
+    saved = save_episode(req.episode, kind=req.kind, regions=req.regions, owner_user_id=owner)
     return {"saved": True, "episode": saved}
 
 
 @router.post("/generate")
-async def generate_podcast_endpoint(req: GeneratePodcastRequest):
+async def generate_podcast_endpoint(req: GeneratePodcastRequest, authorization: Optional[str] = Header(None)):
     """Generate a Swarm Podcast episode (Gemini 3.8 Flash / Gemma 4 / Groq) and persist it."""
     try:
         episode = await generate_podcast_script(
@@ -72,7 +97,8 @@ async def generate_podcast_endpoint(req: GeneratePodcastRequest):
             engine=req.engine,
         )
         if req.save:
-            episode = save_episode(episode, kind="manual")
+            owner = _optional_user_id(authorization)
+            episode = save_episode(episode, kind="manual", owner_user_id=owner)
         return episode
     except Exception as exc:
         logger.exception("Podcast generation failed")

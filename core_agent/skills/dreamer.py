@@ -155,12 +155,27 @@ async def _groq_insight(scenario: str, race: Dict, enriched: str = "") -> str:
     except Exception:
         pass
 
+    form_evidence = ""
+    try:
+        from core_agent.skills.form_evidence import build_runner_evidence, render_evidence_text
+
+        payload = build_runner_evidence(
+            course,
+            race.get("raceNumber"),
+            race.get("runners", []) or [],
+            day=datetime.now().strftime("%Y-%m-%d"),
+        )
+        form_evidence = render_evidence_text(payload, limit=8)
+    except Exception:
+        form_evidence = ""
+
     prompt = (
         f"Horse racing analyst. Scenario: {scenario}\n"
         f"Race: {race.get('course','?')} R{race.get('raceNumber','?')}. "
         f"Runners: {runner_summary}.{search_context}{chroma_context}"
-        + (f"\nBetfair form: {enriched}" if enriched else "") +
-        "\nGive one concise insight (1-2 sentences) on how this affects value/probability."
+        + (f"\nBetfair form: {enriched}" if enriched else "")
+        + (f"\nStructured form evidence (cached):\n{form_evidence}" if form_evidence else "")
+        + "\nGive one concise insight (1-2 sentences) on how this affects value/probability."
     )
     try:
         from core_agent.core import llm_cache as _llm_cache
