@@ -363,17 +363,30 @@ async def get_bankroll_state():
             if paper_mode
             else bankroll.current_bankroll
         )
+        # Limits must describe the money actually at risk. Ticket sizing runs
+        # off the real book (paper mode only floors a drained book), so quoting
+        # 5% of the R177k simulated ledger advertised a R8,877 "max stake" —
+        # the 2026-12-09 blow-up read as if it were allowed.
+        try:
+            from core_agent.core.strike_tips import _stake_sizing_base
+
+            limit_base = _stake_sizing_base(bankroll)
+        except Exception:
+            limit_base = 0.0
+        if limit_base <= 0:
+            limit_base = active_balance
 
         result = BankrollState(
             balance=round(active_balance, 2),
-            dailyLimit=round(active_balance * (bankroll.DAILY_LOSS_LIMIT_PERCENT / 100.0), 2),
+            dailyLimit=round(limit_base * (bankroll.DAILY_LOSS_LIMIT_PERCENT / 100.0), 2),
             dailyLoss=round(abs(today_stats.profit_loss) if today_stats.profit_loss < 0 else 0.0, 2),
-            maxStake=round(active_balance * (bankroll.MAX_BET_PERCENT / 100.0), 2),
+            maxStake=round(limit_base * (bankroll.MAX_BET_PERCENT / 100.0), 2),
             totalExposure=round(total_exposure, 2),
         ).model_dump(by_alias=True)
         result["paperMode"] = paper_mode
         result["paperBalance"] = getattr(bankroll, "paper_balance", _settings.get("paper_balance", BankrollConfig.total_bankroll))
         result["realBalance"] = bankroll.current_bankroll
+        result["sizingBase"] = round(limit_base, 2)
         return result
 
     # Fallback to JSON file
@@ -381,13 +394,22 @@ async def get_bankroll_state():
     active_balance = data.get("paper_balance", _default_start) if paper_mode else data.get("current_bankroll", _default_start)
     tpl = data.get("total_profit_loss", 0.0)
     daily_loss = abs(tpl) if tpl < 0 else 0.0
+    # Same sizing base rule as the governor: real book first, starting
+    # bankroll as the floor — never the inflated simulated ledger.
+    _real = float(data.get("current_bankroll") or 0)
+    if _real > 0:
+        _limit_base = _real
+    else:
+        _paper_cfg = float(data.get("paper_balance") or 0)
+        _limit_base = min(_paper_cfg, _default_start) if _paper_cfg > 0 else _default_start
     return {
         "balance": round(active_balance, 2),
-        "dailyLimit": round(active_balance * 0.20, 2),
+        "dailyLimit": round(_limit_base * 0.20, 2),
         "dailyLoss": round(daily_loss, 2),
-        "maxStake": round(active_balance * 0.05, 2),
+        "maxStake": round(_limit_base * 0.05, 2),
         "totalExposure": 0.0,
         "paperMode": paper_mode,
         "paperBalance": data.get("paper_balance", _default_start),
         "realBalance": data.get("current_bankroll", _default_start),
+        "sizingBase": round(_limit_base, 2),
     }

@@ -1798,6 +1798,34 @@ if "/app" not in sys.path:
 from core_agent.config.settings import TRACKS
 
 
+def _stake_sizing_base(bankroll) -> float:
+    """Bankroll base used to size a single ticket.
+
+    Sizing has always run off the REAL bankroll (5% ≈ R190 on a R3.8k book).
+    Paper mode only needs a *floor*, never the simulated ledger: on 2026-12-09
+    sizing on ``paper_balance`` (R139k) produced R2,000–R6,700 "paper" tickets
+    that read like real money on the dashboard. Conversely, when the real
+    account is drained (0) auto-bets recorded R0.00 tickets (2026-12-07), so
+    that case falls back to the configured starting bankroll — never the
+    inflated paper ledger.
+    """
+    base = float(getattr(bankroll, "current_bankroll", 0) or 0)
+    if base > 0:
+        return base
+    try:
+        from core_agent.config.settings import BankrollConfig
+        from core_agent.skills.bankroll_manager.governor import _load_paper_settings
+
+        start = float(BankrollConfig.total_bankroll)
+        paper = _load_paper_settings(getattr(bankroll, "data_dir", "./data"))
+        if not bool(paper.get("paper_mode")):
+            return base
+        configured = float(paper.get("paper_balance") or 0)
+        return min(configured, start) if configured > 0 else start
+    except Exception:
+        return base
+
+
 class StrikeTips:
     """
     Main Strike Tips orchestrator.
@@ -2892,12 +2920,13 @@ class StrikeTips:
         if override_stake:
             stake = override_stake
         else:
+            sizing_balance = _stake_sizing_base(self.bankroll)
             # Use Kelly-based stake from analyzer (DSI-scaled via track/race,
             # odds-scaled cap via odds so longshots can't take full 5%).
             max_stake = self.bankroll.calculate_max_stake(
-                edge_percent, track, race_number, odds=odds
+                edge_percent, track, race_number, odds=odds, balance=sizing_balance
             )
-            stake = min(max_stake, self.bankroll.current_bankroll * 0.05)
+            stake = min(max_stake, sizing_balance * 0.05)
 
         # Record the bet
         bet = self.bankroll.record_bet(
