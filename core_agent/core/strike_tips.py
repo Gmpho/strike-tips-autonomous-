@@ -1826,6 +1826,75 @@ def _stake_sizing_base(bankroll) -> float:
         return base
 
 
+def _paper_daily_stake_cap(bankroll) -> float:
+    """Paper account's daily stake ceiling (R2,500 unless settings say otherwise).
+
+    Lives in settings.json as ``paper_daily_stake_cap`` so the number can move
+    without a redeploy. Paper mode has no live-money loss limit, so this is the
+    only brake on how much a busy multi-meeting card can stake in a day.
+    """
+    cap = 2500.0
+    try:
+        path = os.path.join(getattr(bankroll, "data_dir", "./data"), "settings.json")
+        if os.path.exists(path):
+            with open(path) as f:
+                settings = json.load(f)
+            configured = settings.get("paper_daily_stake_cap")
+            if configured:
+                cap = float(configured)
+    except Exception:
+        pass
+    return cap
+
+
+def _paper_staked_today(bankroll) -> float:
+    """Stakes placed today that still hold money, ignoring voided tickets.
+
+    ``get_today_stats().total_staked`` sums every row written today, including
+    VOID ones whose stake was refunded. The 2026-12-09 repair cancelled eight
+    oversized tickets (R37,930), so counting them would mark the whole R2,500
+    paper ceiling spent before a single honest ticket was placed.
+    """
+    try:
+        bankroll.refresh_from_disk()
+    except Exception:
+        pass
+    today = date.today().isoformat()
+    total = 0.0
+    for bet in getattr(bankroll, "_bets", None) or []:
+        if str(getattr(bet, "date", "") or "") != today:
+            continue
+        if str(getattr(bet, "status", "") or "").upper() == "VOID":
+            continue
+        total += float(getattr(bet, "stake", 0.0) or 0.0)
+    return round(total, 2)
+
+
+def _paper_daily_stake_room(bankroll, stake: float) -> float:
+    """Stake that still fits under the paper account's daily ceiling.
+
+    Live money is capped by ``can_bet_today``; paper mode skipped it entirely,
+    so a four-meeting UK day staked R2,884 against a R3.8k book (2026-12-09).
+    Paper gets a flat daily cap (default R2,500): the ticket is trimmed to the
+    remaining room and returns 0.0 once the day is spent.
+    """
+    try:
+        from core_agent.skills.bankroll_manager.governor import _load_paper_settings
+
+        paper = _load_paper_settings(getattr(bankroll, "data_dir", "./data"))
+        if not bool(paper.get("paper_mode")):
+            return stake
+        ceiling = _paper_daily_stake_cap(bankroll)
+        if ceiling <= 0:
+            return stake
+        room = ceiling - _paper_staked_today(bankroll)
+        if room <= 0:
+            return 0.0
+        return round(min(stake, room), 2)
+    except Exception:
+        return stake
+
+
 class StrikeTips:
     """
     Main Strike Tips orchestrator.
@@ -2927,6 +2996,18 @@ class StrikeTips:
                 edge_percent, track, race_number, odds=odds, balance=sizing_balance
             )
             stake = min(max_stake, sizing_balance * 0.05)
+
+        # Paper mode has no loss limit of its own; give it a flat daily stake
+        # cap (settings ``paper_daily_stake_cap``, R2,500 default) so a busy
+        # multi-meeting card cannot stake several times the book in a day.
+        stake = _paper_daily_stake_room(self.bankroll, stake)
+        if stake <= 0:
+            logger.info(
+                "Bet skipped: paper daily ceiling reached (%s R%s)",
+                track,
+                race_number,
+            )
+            return None
 
         # Record the bet
         bet = self.bankroll.record_bet(

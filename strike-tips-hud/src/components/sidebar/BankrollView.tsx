@@ -244,7 +244,16 @@ export const BankrollView: React.FC = () => {
           <div className="mt-4 flex gap-6">
             <div>
               <div className="text-[9px] font-bold text-theme-secondary uppercase mb-0.5">Daily Limit</div>
-              <div className="text-sm font-black text-theme-primary tracking-tight">R {(bankroll?.dailyLimit ?? 0).toFixed(2)}</div>
+              <div className={`text-sm font-black tracking-tight ${
+                bankroll?.stakedToday != null && bankroll.dailyLimit > 0 && bankroll.stakedToday >= bankroll.dailyLimit
+                  ? 'text-amber-400'
+                  : 'text-theme-primary'
+              }`}>R {(bankroll?.dailyLimit ?? 0).toFixed(2)}</div>
+              {bankroll?.stakedToday != null && (
+                <div className="text-[9px] font-bold text-theme-secondary mt-0.5">
+                  R {bankroll.stakedToday.toFixed(2)} staked today
+                </div>
+              )}
             </div>
             <div>
               <div className="text-[9px] font-bold text-theme-secondary uppercase mb-0.5">Max Stake</div>

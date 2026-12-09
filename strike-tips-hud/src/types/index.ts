@@ -67,6 +67,9 @@ export interface BankrollState {
   paperBalance?: number | null;
   /** Real-funds ledger (untouched while paperMode is on); null until seeded. */
   realBalance?: number | null;
+  /** Stakes placed today that still hold money (voided tickets excluded).
+   *  Compared against dailyLimit by the sidebar so the cap is auditable. */
+  stakedToday?: number;
 }
 
 export interface LearningState {

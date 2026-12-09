@@ -375,10 +375,22 @@ async def get_bankroll_state():
             limit_base = 0.0
         if limit_base <= 0:
             limit_base = active_balance
+        # Paper money is stopped by its flat daily stake cap (settings
+        # paper_daily_stake_cap, R2,500 default), not by the live loss limit —
+        # the HUD's "Daily Limit" must quote the brake that actually applies.
+        if paper_mode:
+            try:
+                from core_agent.core.strike_tips import _paper_daily_stake_cap
+
+                daily_limit = _paper_daily_stake_cap(bankroll)
+            except Exception:
+                daily_limit = limit_base * (bankroll.DAILY_LOSS_LIMIT_PERCENT / 100.0)
+        else:
+            daily_limit = limit_base * (bankroll.DAILY_LOSS_LIMIT_PERCENT / 100.0)
 
         result = BankrollState(
             balance=round(active_balance, 2),
-            dailyLimit=round(limit_base * (bankroll.DAILY_LOSS_LIMIT_PERCENT / 100.0), 2),
+            dailyLimit=round(daily_limit, 2),
             dailyLoss=round(abs(today_stats.profit_loss) if today_stats.profit_loss < 0 else 0.0, 2),
             maxStake=round(limit_base * (bankroll.MAX_BET_PERCENT / 100.0), 2),
             totalExposure=round(total_exposure, 2),
@@ -387,6 +399,13 @@ async def get_bankroll_state():
         result["paperBalance"] = getattr(bankroll, "paper_balance", _settings.get("paper_balance", BankrollConfig.total_bankroll))
         result["realBalance"] = bankroll.current_bankroll
         result["sizingBase"] = round(limit_base, 2)
+        try:
+            from core_agent.core.strike_tips import _paper_staked_today
+
+            staked_today = _paper_staked_today(bankroll)
+        except Exception:
+            staked_today = float(today_stats.total_staked or 0.0)
+        result["stakedToday"] = round(staked_today, 2)
         return result
 
     # Fallback to JSON file
@@ -404,7 +423,12 @@ async def get_bankroll_state():
         _limit_base = min(_paper_cfg, _default_start) if _paper_cfg > 0 else _default_start
     return {
         "balance": round(active_balance, 2),
-        "dailyLimit": round(_limit_base * 0.20, 2),
+        "dailyLimit": round(
+            float(_settings.get("paper_daily_stake_cap") or 2500.0)
+            if paper_mode
+            else _limit_base * 0.20,
+            2,
+        ),
         "dailyLoss": round(daily_loss, 2),
         "maxStake": round(_limit_base * 0.05, 2),
         "totalExposure": 0.0,
@@ -412,4 +436,5 @@ async def get_bankroll_state():
         "paperBalance": data.get("paper_balance", _default_start),
         "realBalance": data.get("current_bankroll", _default_start),
         "sizingBase": round(_limit_base, 2),
+        "stakedToday": 0.0,
     }
