@@ -737,27 +737,48 @@ class AtTheRacesAPI:
         self._burst_left = max(0, int(pages))
         self._burst_flag_written = False
 
+    # Per-race /racecard pages are Fastly-challenged like /results, but there
+    # can be hundreds of them — never on the feed's hourly allowance and never
+    # more than a handful per run. A separate, slower gate keeps us polite.
+    _ENRICH_STEALTH_MIN_GAP_SECS = 4 * 3600
+    _ENRICH_STEALTH_MAX_PER_RUN = 3
 
-    def _fetch(self, path: str, allow_stealth: bool = True) -> Optional[bytes]:
+    def _enrich_stealth_allowed(self) -> bool:
+        """A tiny, separate browser allowance for racecard enrichment only."""
+        try:
+            import time as _time
+            from core_agent.config.paths import DATA_DIR
+
+            flag = DATA_DIR / ".atr_enrich_stealth_last"
+            if flag.exists():
+                last = float(flag.read_text().strip() or 0)
+                if _time.time() - last < self._ENRICH_STEALTH_MIN_GAP_SECS:
+                    return False
+            flag.write_text(str(_time.time()))
+            return True
+        except Exception:
+            return False  # fail closed — no budget means no browser hammering
+
+
+    def _fetch(self, path: str, allow_stealth: bool = True, *, feed_breaker: bool = True) -> Optional[bytes]:
         """Fetch with the circuit breaker wrapped around the tiered fallback.
 
         ``allow_stealth=False`` keeps enrichment off the throttled headless
-        tier: hundreds of per-race pages must never consume the hourly
-        browser allowance that feeds the /results page itself.
+        tier. ``feed_breaker=False`` allows a bounded stealth fetch (enrichment)
+        without letting its misses trip the feed circuit breaker.
         """
         if atr_circuit_open():
             # Half-open: during the cooldown ONE feed fetch per interval is
             # still attempted, so ATR is picked up the moment it opens
-            # instead of after the full 6h. Per-race enrichment
-            # (allow_stealth=False) stays fully blocked — hundreds of pages
-            # must never slip through on a probe.
-            if allow_stealth and atr_circuit_probe_due():
+            # instead of after the full 6h. Non-feed (enrichment) stays fully
+            # blocked — it must never slip through on a probe.
+            if allow_stealth and feed_breaker and atr_circuit_probe_due():
                 logger.info("ATR circuit breaker half-open — probing %s", path)
             else:
                 logger.debug("ATR circuit breaker open — skipping %s", path)
                 return None
         body = self._fetch_tiered(path, allow_stealth=allow_stealth)
-        if allow_stealth:
+        if feed_breaker and allow_stealth:
             if body:
                 _record_success()
             elif getattr(self, "_self_throttled", False):
@@ -767,12 +788,10 @@ class AtTheRacesAPI:
                 )
             else:
                 _record_failure(path)
-        else:
-            # Per-race enrichment, cheap tiers only. It has its own failure
-            # budget: 240 /racecard pages is normal for a big card, and their
-            # misses must never trip the FEED's breaker (Nov-2026: 15 misses
-            # tripped it minutes after a successful 113-race feed fetch and
-            # blinded /results for the rest of the afternoon).
+        elif not feed_breaker:
+            # Per-race enrichment has its own failure budget: misses must never
+            # trip the FEED's breaker (Nov-2026: 15 racecard misses tripped it
+            # minutes after a successful feed fetch and blinded /results).
             import time as _time
 
             if body:
@@ -792,7 +811,7 @@ class AtTheRacesAPI:
                     )
         return body
 
-    def _fetch_tiered(self, path: str, allow_stealth: bool = True) -> Optional[bytes]:
+    def _fetch_tiered(self, path: str, allow_stealth: bool = True, *, stealth_gate: str = "feed") -> Optional[bytes]:
         """Fetch page with cheap-first tiered fallback: httpx → Fetcher → StealthyFetcher.
 
         Order matters: the 5-min cron hammers these URLs, so the lightweight
@@ -800,6 +819,10 @@ class AtTheRacesAPI:
         resort (max 1/hour, shared flag on the data volume). Each tier must
         return HTTP 200 with a non-challenge body, otherwise the next tier is
         tried. A 200 challenge shell (e.g. Fastly 3KB page) is NOT accepted.
+
+        ``stealth_gate='feed'`` uses the shared hourly feed allowance.
+        ``stealth_gate='caller'`` skips the feed gate (caller enforces its own
+        smaller budget, e.g. enrichment).
         """
         url = f"{self.BASE_URL}{path}"
         self._self_throttled = False
@@ -851,7 +874,10 @@ class AtTheRacesAPI:
         # Bulk enrichment (per-race full pages) passes allow_stealth=False so
         # it never eats the hourly allowance.
         if _STEALTH_AVAILABLE and allow_stealth:
-            if not self._stealth_allowed():
+            gate_ok = True
+            if stealth_gate == "feed":
+                gate_ok = self._stealth_allowed()
+            if not gate_ok:
                 # Only this tier can pass Fastly. Skipping it is our throttle,
                 # not the host's block: record it so the breaker stays shut.
                 self._self_throttled = True
@@ -1161,11 +1187,12 @@ class AtTheRacesAPI:
             return []
         return out
 
-    def get_full_result(self, full_url: str) -> List[Dict[str, Any]]:
+    def get_full_result(self, full_url: str, *, allow_stealth: bool = False) -> List[Dict[str, Any]]:
         """Fetch one /racecard page and return its whole finishing order.
 
-        Cheap tiers only (httpx → curl_cffi): per-race enrichment must never
-        consume the throttled headless-Chromium allowance. Returns [] on any
+        Cheap tiers first; optional bounded stealth (caller-gated) as a last
+        resort because Fastly blocks plain HTTP on /racecard pages. Stealth
+        enrichment never touches the feed circuit breaker. Returns [] on any
         miss — callers keep the /results summary.
         """
         if not full_url:
@@ -1175,7 +1202,11 @@ class AtTheRacesAPI:
         if _time.time() < getattr(self, "_enrichment_blocked_until", 0):
             return []  # paused after repeated misses; feed pages unaffected
         try:
-            html = self._fetch(full_url, allow_stealth=False)
+            if allow_stealth:
+                # Cheap tiers first, then browser (caller already budgeted it).
+                html = self._fetch_tiered(full_url, allow_stealth=True, stealth_gate="caller")
+            else:
+                html = self._fetch(full_url, allow_stealth=False, feed_breaker=False)
             if not html or len(html) < 10_000:
                 return []
             return self._parse_full_race(html)
@@ -1238,10 +1269,43 @@ class AtTheRacesAPI:
             def _fetch_one(r: Dict[str, Any]) -> tuple:
                 if _time.time() > end:
                     return r, []
-                return r, self.get_full_result(r["full_url"])
+                return r, self.get_full_result(r["full_url"], allow_stealth=False)
 
+            missed: List[Dict[str, Any]] = []
             with ThreadPoolExecutor(max_workers=self._ENRICH_WORKERS) as pool:
                 for r, full in pool.map(_fetch_one, pending):
+                    sig = self._summary_sig(r.get("runners") or [])
+                    ok = bool(full)
+                    if ok:
+                        cache[r["full_url"]] = {
+                            "runners": full,
+                            "sig": sig,
+                            "ok": True,
+                            "fetched_at": _time.time(),
+                        }
+                        if len(full) >= len(r.get("runners") or []):
+                            r["runners"] = full
+                        elif _placed({"runners": full}) > _placed(r):
+                            r["runners"] = full
+                        r["full"] = True
+                        enriched += 1
+                    else:
+                        missed.append(r)
+
+            # /racecard pages are Fastly-challenged like /results; cheap tiers
+            # often miss. Use a TINY, separate browser budget (not the feed's
+            # hourly allowance) so a few races get full placings without
+            # hammering the host. Never on the feed circuit breaker.
+            if missed and _time.time() < end:
+                stealth_n = 0
+                budget_open = self._enrich_stealth_allowed()
+                for r in missed:
+                    if _time.time() > end:
+                        break
+                    full: List[Dict] = []
+                    if budget_open and stealth_n < self._ENRICH_STEALTH_MAX_PER_RUN:
+                        stealth_n += 1
+                        full = self.get_full_result(r["full_url"], allow_stealth=True)
                     sig = self._summary_sig(r.get("runners") or [])
                     ok = bool(full)
                     cache[r["full_url"]] = {
@@ -1251,14 +1315,17 @@ class AtTheRacesAPI:
                         "fetched_at": _time.time(),
                     }
                     if ok:
-                        # Full card is a superset of the summary for the same
-                        # race; a thin summary kept only when the fetch missed.
                         if len(full) >= len(r.get("runners") or []):
                             r["runners"] = full
                         elif _placed({"runners": full}) > _placed(r):
                             r["runners"] = full
                         r["full"] = True
                         enriched += 1
+                if stealth_n:
+                    logger.info(
+                        "ATR enrichment: used %d bounded stealth racecard fetch(es)",
+                        stealth_n,
+                    )
             self._full_cache_store(cache)
         logger.debug(
             "ATR full-result enrichment: %d/%d races enriched (%d cache hits)",

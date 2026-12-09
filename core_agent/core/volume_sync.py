@@ -28,6 +28,38 @@ def _in_modal_container() -> bool:
     return bool(os.getenv("MODAL_TASK_ID"))
 
 
+def _volume_handle():
+    global _volume
+    if _volume is None:
+        import modal
+
+        _volume = modal.Volume.from_name(_VOLUME_NAME)
+    return _volume
+
+
+def commit_volume() -> bool:
+    """Publish this container's volume changes to every other container.
+
+    Returns True when the commit succeeded (or when we are not inside a Modal
+    container, where the local file is the source of truth). Returns False on
+    a real commit failure so callers holding user data can report it instead
+    of pretending the write landed.
+
+    Volumes are last-write-wins per file: an uncommitted write is invisible to
+    siblings, and a sibling that rewrites the same file from a stale view will
+    delete it. Callers doing read-modify-write must reload, merge, commit and
+    then verify (see `core_agent.skills.league.settlement`).
+    """
+    if not _in_modal_container():
+        return True
+    try:
+        _volume_handle().commit()
+        return True
+    except Exception as e:
+        logger.warning(f"Volume commit failed: {e}")
+        return False
+
+
 def sync_volume(max_age_secs: int = 30) -> bool:
     """Pull latest committed volume state if older than max_age_secs.
 

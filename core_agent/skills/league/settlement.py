@@ -42,6 +42,153 @@ def _read_jsonl(path: str) -> List[Dict[str, Any]]:
     return out
 
 
+# ── Concurrent-write safety for the picks log ───────────────────────────────
+# Modal Volumes are last-write-wins per file. Every function below rewrites
+# `league_picks.jsonl` wholesale (atomic replace), so a long-lived container
+# that still holds an old view will publish that view over picks the API
+# container appended meanwhile. Dec-2026: a punter picked the whole Kenilworth
+# card at 08:20, saw it accepted, and every line of it was gone by the time the
+# board refreshed — the settlement container's stale copy won the race and
+# deletion is silent. So: reload before reading, merge the rewrite onto the
+# freshest copy, commit, and verify the rows survived.
+
+
+def _pick_ident(p: Dict[str, Any]) -> str:
+    """Stable identity for one pick row.
+
+    `dedup_key` is `race_id|uid` and every row on the live log carries one.
+    The fallback keeps older/foreign rows addressable without inventing a key
+    that would change once the row is updated.
+    """
+    key = p.get("dedup_key")
+    if key:
+        return str(key)
+    return "|".join(
+        str(p.get(k) or "")
+        for k in ("user_id", "entity_id", "race_id", "created_at")
+    )
+
+
+def _row_keys(rows: List[Dict[str, Any]]) -> List[str]:
+    """One identity per row, disambiguated when a key repeats.
+
+    A duplicate key must not let two rows share state — a settlement applied to
+    one would be written onto both (a legacy fixture with two picks sharing a
+    `dedup_key` is enough to trigger it). Suffixing the 2nd, 3rd, … occurrence
+    keeps each row addressable while preserving the file's order.
+    """
+    seen: Dict[str, int] = {}
+    keys: List[str] = []
+    for r in rows:
+        base = _pick_ident(r) if isinstance(r, dict) else ""
+        n = seen.get(base, 0)
+        seen[base] = n + 1
+        keys.append(base if n == 0 else f"{base}#{n}")
+    return keys
+
+
+def _reload_volume_now() -> None:
+    """Make the latest committed volume state visible in this container."""
+    try:
+        from core_agent.core.volume_sync import sync_volume
+
+        sync_volume(max_age_secs=0)
+    except Exception as exc:  # never fatal — a no-op outside Modal
+        logger.debug("League picks reload skipped: %s", exc)
+
+
+def _commit_volume_now() -> bool:
+    try:
+        from core_agent.core.volume_sync import commit_volume
+
+        return bool(commit_volume())
+    except Exception as exc:
+        logger.debug("League picks commit skipped: %s", exc)
+        return False
+
+
+def _atomic_write_rows(path: str, rows: List[Dict[str, Any]]) -> None:
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        for r in rows:
+            f.write(json.dumps(r) + "\n")
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def _write_rows_merged(
+    path: str, updates: Dict[str, Dict[str, Any]], attempts: int = 3
+) -> bool:
+    """Apply `updates` (identity -> full row) to the log, keeping new picks.
+
+    Rows appended since this pass read the file are not in `updates`, so they
+    are carried over untouched instead of being deleted. A row that a stale
+    sibling deletes outright is restored from `updates` — we know it exists and
+    what it settled to. After committing we re-read the log and retry if the
+    commit was clobbered.
+    """
+    if not updates:
+        return True
+    for attempt in range(1, attempts + 1):
+        _reload_volume_now()
+        disk = _read_jsonl(path)
+        seen = set()
+        for r, key in zip(disk, _row_keys(disk)):
+            new = updates.get(key)
+            if new is not None:
+                r.clear()
+                r.update(new)
+                seen.add(key)
+        # Put back any pick a sibling's stale copy dropped entirely.
+        for key, new in updates.items():
+            if key not in seen:
+                disk.append(new)
+                logger.warning(
+                    "League picks: restored pick %s dropped by a stale "
+                    "container copy", key,
+                )
+        _atomic_write_rows(path, disk)
+        if not _commit_volume_now():
+            logger.warning(
+                "League picks commit failed (%d row(s) updated) — retrying",
+                len(updates),
+            )
+            continue
+        _reload_volume_now()
+        present = set(_row_keys(_read_jsonl(path)))
+        missing = [k for k in updates if k not in present]
+        if not missing:
+            return True
+        logger.warning(
+            "League picks rewrite lost %d row(s) to a concurrent commit "
+            "(attempt %d/%d) — merging again",
+            len(missing), attempt, attempts,
+        )
+    return False
+
+
+def _changed_rows(
+    rows: List[Dict[str, Any]], snapshot: Dict[str, Dict[str, Any]]
+) -> Dict[str, Dict[str, Any]]:
+    """Rows mutated in place since `snapshot` was taken, keyed by identity."""
+    keys = _row_keys(rows)
+    return {
+        key: r
+        for r, key in zip(rows, keys)
+        if isinstance(r, dict) and snapshot.get(key) != r
+    }
+
+
+def _snapshot_rows(rows: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
+    keys = _row_keys(rows)
+    return {
+        key: json.loads(json.dumps(r))
+        for r, key in zip(rows, keys)
+        if isinstance(r, dict)
+    }
+
+
 def _name_tokens(name: Any) -> set:
     s = re.sub(r"\([^)]*\)", " ", str(name or "").lower())
     # Apostrophes join, they don't split: "That's A Gimme" == "Thats A Gimme".
@@ -482,9 +629,11 @@ def repair_misnumbered_picks(
     position is left alone: its verdict has spoken.
     """
     path = os.path.join(data_dir, picks_filename)
+    _reload_volume_now()
     rows = _read_jsonl(path)
     if not rows:
         return {"checked": 0, "repaired": 0}
+    snapshot = _snapshot_rows(rows)
 
     atr_by_time = load_atr_races_by_time(data_dir, now_iso)
     checked = 0
@@ -523,13 +672,7 @@ def repair_misnumbered_picks(
         )
 
     if changed:
-        tmp = path + ".tmp"
-        with open(tmp, "w") as f:
-            for r in rows:
-                f.write(json.dumps(r) + "\n")
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, path)
+        _write_rows_merged(path, _changed_rows(rows, snapshot))
     if checked:
         logger.info(
             "League race-number repair: %d pick(s) checked, %d repaired",
@@ -557,9 +700,11 @@ def rescore_settled_picks(
     Returns {"checked": n, "upgraded": n}.
     """
     path = os.path.join(data_dir, picks_filename)
+    _reload_volume_now()
     rows = _read_jsonl(path)
     if not rows:
         return {"checked": 0, "upgraded": 0}
+    snapshot = _snapshot_rows(rows)
     winners = load_winner_details(data_dir, now_iso)
     by_time = load_winner_details_by_time(data_dir, now_iso)
 
@@ -615,13 +760,7 @@ def rescore_settled_picks(
         )
 
     if changed:
-        tmp = path + ".tmp"
-        with open(tmp, "w") as f:
-            for r in rows:
-                f.write(json.dumps(r) + "\n")
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, path)
+        _write_rows_merged(path, _changed_rows(rows, snapshot))
     if checked:
         logger.info(
             "League re-score: %d settled pick(s) without a position checked, %d upgraded",
@@ -649,6 +788,7 @@ def settle_open_picks(
     Returns {"settled": n, "won": n, "pending": n}.
     """
     path = os.path.join(data_dir, picks_filename)
+    _reload_volume_now()
     rows = _read_jsonl(path)
     winners = load_winner_details(data_dir, now_iso)
     by_time = load_winner_details_by_time(data_dir, now_iso)
@@ -676,6 +816,8 @@ def settle_open_picks(
         by_time = load_winner_details_by_time(data_dir, now_iso)
     except Exception as exc:
         logger.warning("League re-score skipped: %s", exc)
+
+    snapshot = _snapshot_rows(rows)
 
     settled_n = 0
     won_n = 0
@@ -838,13 +980,7 @@ def settle_open_picks(
                 p.get("dedup_key") or p.get("race_id"), _e,
             )
     if changed:
-        tmp = path + ".tmp"
-        with open(tmp, "w") as f:
-            for r in rows:
-                f.write(json.dumps(r) + "\n")
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, path)
+        _write_rows_merged(path, _changed_rows(rows, snapshot))
 
     return {
         "settled": settled_n,

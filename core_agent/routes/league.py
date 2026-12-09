@@ -142,24 +142,27 @@ def _pick(b, etype, eid, name, region, won, odds, position, raw, book="real") ->
     }
 
 
-def _sync_volume() -> None:
+def _sync_volume(max_age_secs: int = 5) -> None:
     try:
         from core_agent.core.volume_sync import sync_volume
-        sync_volume(max_age_secs=5)
+        sync_volume(max_age_secs=max_age_secs)
     except Exception:
         pass
 
 
-def _commit_volume() -> None:
+def _commit_volume() -> bool:
+    """Publish the picks log; True when the write is durable.
+
+    Modal Volumes are last-write-wins per file, so a commit that silently
+    fails would leave a punter's pick visible only in this container — it
+    would disappear on the next sibling rewrite. The POST handler reports a
+    failure rather than answering "ok".
+    """
     try:
-        import os as _os
-        if not _os.getenv("MODAL_TASK_ID"):
-            return
-        import modal
-        vol = modal.Volume.from_name("strike-tips-data")
-        vol.commit()
+        from core_agent.core.volume_sync import commit_volume
+        return bool(commit_volume())
     except Exception:
-        pass
+        return False
 
 
 def _resolve_orphan_race_id(pick: Dict[str, Any]) -> Optional[str]:
@@ -824,6 +827,9 @@ async def submit_pick(body: PickIn, authorization: Optional[str] = Header(None))
         off = off.replace(tzinfo=ZoneInfo("Africa/Johannesburg"))
     if datetime.now(timezone.utc) >= off - timedelta(minutes=LOCK_MINUTES):
         raise HTTPException(409, "locked")
+    # Read the dedup log from the freshest committed state: a stale view would
+    # miss a pick made on another container and let a punter double up.
+    _sync_volume(max_age_secs=0)
     # duplicate check (log scan)
     for p in _load_user_picks():
         if p.get("user_id") == uid and p.get("race_id") == body.race_id:
@@ -854,12 +860,49 @@ async def submit_pick(body: PickIn, authorization: Optional[str] = Header(None))
         "dedup_key": f"{body.race_id}|{uid}",
         "avatar": _resolve_avatar(uid, google_avatar),
     }
-    os.makedirs(os.path.dirname(PICKS_LOG), exist_ok=True)
-    with open(PICKS_LOG, "a") as f:
-        f.write(json.dumps(row) + "\n")
-        f.flush()
-        os.fsync(f.fileno())
-    _commit_volume()
+    def _append() -> None:
+        os.makedirs(os.path.dirname(PICKS_LOG), exist_ok=True)
+        with open(PICKS_LOG, "a") as f:
+            f.write(json.dumps(row) + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+
+    def _row_present() -> bool:
+        try:
+            with open(PICKS_LOG) as _f:
+                for _line in _f:
+                    _line = _line.strip()
+                    if not _line:
+                        continue
+                    try:
+                        if json.loads(_line).get("dedup_key") == row["dedup_key"]:
+                            return True
+                    except Exception:
+                        continue
+        except Exception:
+            return False
+        return False
+
+    _append()
+    # Commit, then prove the row is really on the volume before answering ok.
+    # Volumes are last-write-wins per file: a long-lived sibling container can
+    # publish an older copy of this log over our append, and the punter's whole
+    # card would vanish after the app showed it as saved (Dec-2026: exactly
+    # that happened to one player's Kenilworth picks).
+    saved = False
+    for _attempt in range(3):
+        # A commit returning None is a legacy no-op stub; None is not a
+        # failure, only an explicit False is. Either way the read-back below
+        # is the real proof that the pick is on the volume.
+        if _commit_volume() is False:
+            logger.warning("League pick commit failed — verifying anyway")
+        _sync_volume(max_age_secs=0)
+        if _row_present():
+            saved = True
+            break
+        _append()  # a sibling rewrote the log without our row: put it back
+    if not saved:
+        raise HTTPException(503, "Pick could not be saved — try again")
     return {"ok": True, "locked_at": (off - timedelta(minutes=LOCK_MINUTES)).isoformat()}
 
 

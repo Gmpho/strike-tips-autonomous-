@@ -323,20 +323,31 @@ def _resolve_race_off_utc(event: dict, now_utc: datetime) -> Optional[datetime]:
     """Best UTC off-time for a race, from Betway ``t``/``st`` and Betfair.
 
     Betway's ``t``/``st`` are UTC wall-clock (verified against GetDaily's
-    ``expectedStartEpoch``); ``bf_off_time`` is SAST wall-clock stamped by the
-    Betfair merge. The old code trusted ``bf_off_time`` unconditionally, so a
-    stale Betfair time 33 minutes later than Betway's kept a finished race on
-    the card long past its real off-time (Scottsville R1, 2026-11-22).
+    ``expectedStartEpoch``). Betfair provides an exact UTC epoch
+    (``bf_off_epoch_ms`` / ``offTimeEpochMs``) for every market; prefer it.
+    The SAST wall-clock string (``bf_off_time``) is only a fallback for older
+    snapshots — it is SAST by conversion so subtracting 2h recovers UTC for SA,
+    but midnight-sentinel/rollover edges made AU/international races look
+    unparseable and kept them open for hours.
     """
-    bf_raw = event.get("bf_off_time")
-    # Betfair's wall-clock must resolve against the SAME "now" as Betway's,
-    # otherwise the day base silently falls back to the host clock and the
-    # result drifts a whole day on any machine whose date differs.
-    bf_off = (
-        _sast_to_utc(_parse_race_off_time(bf_raw, race_date=now_utc))
-        if bf_raw
-        else None
-    )
+    bf_off = None
+    epoch = event.get("bf_off_epoch_ms") or event.get("offTimeEpochMs")
+    if epoch:
+        try:
+            bf_off = datetime.fromtimestamp(int(epoch) / 1000, tz=timezone.utc).replace(tzinfo=None)
+        except (TypeError, ValueError, OSError):
+            bf_off = None
+
+    if bf_off is None:
+        bf_raw = event.get("bf_off_time")
+        # Betfair's wall-clock must resolve against the SAME "now" as Betway's,
+        # otherwise the day base silently falls back to the host clock and the
+        # result drifts a whole day on any machine whose date differs.
+        bf_off = (
+            _sast_to_utc(_parse_race_off_time(bf_raw, race_date=now_utc))
+            if bf_raw
+            else None
+        )
 
     bw_raw = event.get("t") or event.get("st")
     # Force the parser's "today" base to UTC so the result does not depend on
@@ -461,14 +472,22 @@ def _close_overdue_races(
     _BF_ONLY_GHOST_SECS = 2 * 60 * 60  # 2 hours
     cleaned = {}
     for eid, e in filtered.items():
-        if e.get("bf_off_time") and not (e.get("t") or e.get("st")):
-            # Betfair-injected only — check age via bf_off_time
-            bf_off2 = _sast_to_utc(_parse_race_off_time(e.get("bf_off_time"), race_date=now))
+        if (e.get("bf_off_time") or e.get("bf_off_epoch_ms") or e.get("offTimeEpochMs")) and not (e.get("t") or e.get("st")):
+            # Betfair-injected only — check age via exact epoch, then SAST string.
+            bf_off2 = None
+            epoch = e.get("bf_off_epoch_ms") or e.get("offTimeEpochMs")
+            if epoch:
+                try:
+                    bf_off2 = datetime.fromtimestamp(int(epoch) / 1000, tz=timezone.utc).replace(tzinfo=None)
+                except (TypeError, ValueError, OSError):
+                    bf_off2 = None
+            if bf_off2 is None and e.get("bf_off_time"):
+                bf_off2 = _sast_to_utc(_parse_race_off_time(e.get("bf_off_time"), race_date=now))
             if bf_off2 and (now - bf_off2).total_seconds() > _BF_ONLY_GHOST_SECS:
                 logger.info(
-                    "Betfair-only ghost dropped: %s R%s (bf_off_time %s, age %.1fh)",
+                    "Betfair-only ghost dropped: %s R%s (off %s, age %.1fh)",
                     e.get("en", "?"), e.get("raceNumber", "?"),
-                    e.get("bf_off_time", "?"),
+                    e.get("bf_off_time") or epoch,
                     (now - bf_off2).total_seconds() / 3600,
                 )
                 continue
@@ -1076,6 +1095,12 @@ def _merge_bf_into(betway_state: dict, bf_snapshot: dict) -> None:
         bf_off = bf_match.get("offTime")
         if bf_off and "bf_off_time" not in event:
             event["bf_off_time"] = bf_off
+        bf_epoch = bf_match.get("offTimeEpochMs")
+        if bf_epoch and "bf_off_epoch_ms" not in event:
+            try:
+                event["bf_off_epoch_ms"] = int(bf_epoch)
+            except (TypeError, ValueError):
+                pass
         bf_date = bf_match.get("eventDate")
         if bf_date and "bf_event_date" not in event:
             event["bf_event_date"] = bf_date

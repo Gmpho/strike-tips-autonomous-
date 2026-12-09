@@ -100,3 +100,33 @@ def test_expires_at_is_stamped_from_betway_clock():
     assert "r2" in out
     expected = off.replace(tzinfo=timezone.utc).timestamp() + 300
     assert out["r2"]["expires_at"] == expected
+
+
+def test_epoch_off_time_is_preferred_over_sast_midnight_sentinel():
+    """AU/international Betfair epoch is exact UTC; SAST-string fallback can
+    become a midnight sentinel and leave the race open for hours."""
+    now = _utc(datetime(2026, 12, 8, 5, 30, tzinfo=timezone.utc))
+    # Real off was 03:00 UTC. SAST string is 00:00 (midnight sentinel) which
+    # the old path rejected as a placeholder.
+    epoch_ms = int(datetime(2026, 12, 8, 3, 0, tzinfo=timezone.utc).timestamp() * 1000)
+    event = {"bf_off_time": "00:00", "bf_off_epoch_ms": epoch_ms}
+    assert _resolve_race_off_utc(event, now) == datetime(2026, 12, 8, 3, 0)
+    out = _close_overdue_races(
+        {"aus": {"en": "Australia: Randwick", "raceNumber": 1,
+                 "bf_off_time": "00:00", "bf_off_epoch_ms": epoch_ms}},
+        max_minutes_after_off=5,
+        now_utc=now,
+    )
+    assert "aus" not in out, "epoch-proven past AU race must close on time"
+
+
+def test_epoch_off_time_without_betway_clock_closes_betfair_only_ghost():
+    now = _utc(datetime(2026, 12, 8, 6, 0, tzinfo=timezone.utc))
+    epoch_ms = int(datetime(2026, 12, 8, 3, 0, tzinfo=timezone.utc).timestamp() * 1000)
+    out = _close_overdue_races(
+        {"aus": {"en": "Australia: Flemington", "raceNumber": 2,
+                 "bf_off_epoch_ms": epoch_ms}},
+        max_minutes_after_off=5,
+        now_utc=now,
+    )
+    assert "aus" not in out

@@ -57,11 +57,34 @@ def _normalise(name: str) -> str:
 
 class RacingOddsAPI:
     BASE_URL = "https://www.racing-odds.com"
+    _BLOCK_BACKOFF_SECS = 6 * 3600
+
+    def __init__(self) -> None:
+        self._blocked_until = 0.0
+
+    @staticmethod
+    def _is_block_page(body: bytes, status: int = 200) -> bool:
+        if status in (403, 429, 503):
+            return True
+        if not body:
+            return False
+        head = body[:4000].lower()
+        return (
+            b"attention required! | cloudflare" in head
+            or b"cf-challenge" in head
+            or b"/cdn-cgi/challenge-platform" in head
+            or b"access denied" in head
+        )
 
     def _fetch(self, path: str) -> Optional[bytes]:
         url = f"{self.BASE_URL}{path}"
         if not _SCRAPLING_AVAILABLE:
             logger.warning("Racing-odds scrapling not installed — using stub fallback, will return empty")
+            return None
+        import time as _time
+
+        if _time.time() < self._blocked_until:
+            logger.debug("Racing-odds blocked by recent 403/challenge — skipping %s", path)
             return None
 
         # DNS pre-check — skip Scrapling retries if domain can't resolve
@@ -75,13 +98,22 @@ class RacingOddsAPI:
 
         try:
             page = Fetcher.get(url, impersonate="chrome131", timeout=8)
-            if page.status != 200:
-                logger.debug("Racing-odds %s -> %s", path, page.status)
+            status = getattr(page, "status", 0) or 0
+            body = page.body if page and page.body else b""
+            if self._is_block_page(body, status):
+                self._blocked_until = _time.time() + self._BLOCK_BACKOFF_SECS
+                logger.warning(
+                    "Racing-odds blocked (HTTP %s, %d bytes) — backing off %dh (datacenter egress/Cloudflare)",
+                    status, len(body), self._BLOCK_BACKOFF_SECS // 3600,
+                )
                 return None
-            body_len = len(page.body) if page.body else 0
+            if status != 200:
+                logger.debug("Racing-odds %s -> %s", path, status)
+                return None
+            body_len = len(body)
             if body_len < 500:
                 logger.debug("Racing-odds %s suspiciously small body (%d bytes)", path, body_len)
-            return page.body
+            return body
         except Exception as e:
             logger.debug("Racing-odds fetch failed for %s: %s", path, e)
             return None
