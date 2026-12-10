@@ -36,9 +36,23 @@ _AUS = {"flemington", "randwick", "caulfield", "moonee valley", "rosehill",
         "canterbury", "doomben", "launceston", "shepparton", "globe derby",
         "gloucester park"}
 _USA = {"churchill downs", "santa anita", "belmont park", "saratoga",
-        "parx racing", "finger lakes", "mahoning valley", "mountaineer",
+        "parx racing", "parx", "finger lakes", "mahoning valley", "mountaineer",
         "charles town", "lone star", "remington park", "delta downs",
-        "penn national", "horseshoe indianapolis", "woodbine"}
+        "penn national", "horseshoe indianapolis", "woodbine",
+        # Dec-2026: these were missing, so a USA meeting on the live card
+        # resolved to "OTHER" and could never be scanned for its region.
+        "gulfstream", "gulfstream park", "fair grounds", "turfway park",
+        "keeneland", "aqueduct", "del mar", "laurel park", "pimlico",
+        "monmouth park", "delaware park", "thistledown", "los alamitos",
+        "louisiana downs", "philadelphia", "presque isle downs",
+        "fairmount park",
+        # Bare venue names as the live card prints them (no "Park"/"Downs"
+        # suffix) — resolution is exact-match, so "Turfway" missed "Turfway
+        # Park" and the meeting could never be scanned for its region.
+        "turfway", "remington", "oaklawn", "sam houston", "golden gate fields",
+        "hawthorne", "ellis park", "colonial downs", "prairie meadows",
+        "will rogers downs", "sunland park", "zia park", "turf paradise",
+        "mountaineer park"}
 # woodbine is CAN per HUD but grouped here for simplicity; override below
 _CAN = {"woodbine"}
 # Gulf (Nov-2026): the Betfair exchange feed carries Bahrain (group "BAH")

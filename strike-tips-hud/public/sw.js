@@ -1,6 +1,6 @@
-// v2.16.7 — podcast cast: prefer local OS voices (localService: true) over
-// remote Chrome Google voices that ignore utterance.pitch and rate.
-const CACHE_VERSION = 'v2.16.7';
+// v2.16.8 — UK/IRE paper bets staked (not R0 analysis-only); USA TAB cards
+// visible in HUD; daily report chunks so SA+UK rows both land in Telegram.
+const CACHE_VERSION = 'v2.16.8';
 const STATIC_CACHE = `strike-static-${CACHE_VERSION}`;
 const DYNAMIC_CACHE = `strike-dynamic-${CACHE_VERSION}`;
 

@@ -583,6 +583,7 @@ class StrikeTipsScheduler:
                                         stake=advised_stake,
                                         confidence=confidence,
                                         reasoning=vb.get("reasoning", "Value detected by AI model analysis during continuous scan."),
+                                        is_paper=bool(getattr(brain.strike.bankroll, "is_paper_mode", False)),
                                     )
                     except Exception as e:
                         print(f"[ERR] Failed to send continuous scan individual value bet alerts: {e}")

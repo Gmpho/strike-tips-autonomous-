@@ -196,7 +196,15 @@ export const App: React.FC = () => {
       return byCourse || (Number(a.raceNumber || 0) - Number(b.raceNumber || 0));
     });
     const MAX_VISIBLE_CARDS = 18;
-    const visibleEvents = showAllRaces ? events : events.slice(0, MAX_VISIBLE_CARDS);
+    // Quick view slices the region-ordered card, so on a full SA + UK afternoon
+    // the first 18 cards are never USA — a Gulfstream card could not be reached
+    // at all. USA stays visible in quick view (Dec-2026).
+    const visibleEvents = showAllRaces
+      ? events
+      : [
+          ...events.slice(0, MAX_VISIBLE_CARDS),
+          ...events.slice(MAX_VISIBLE_CARDS).filter((e) => regionOf(e.course) === 'USA'),
+        ];
 
     switch (activeView) {
       case 'dashboard':

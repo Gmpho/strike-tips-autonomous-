@@ -328,15 +328,22 @@ class TelegramNotifier:
         confidence: str,
         reasoning: str,
         ref: str = "",
+        is_paper: bool = False,
     ) -> bool:
-        """Send a value bet alert asynchronously"""
+        """Send a value bet alert asynchronously
+
+        ``stake`` is the stake that was actually placed. Zero means nothing
+        was staked (analysis-only leg, or the governor/daily cap refused), and
+        the alert says so. A non-zero stake on a paper ticket is shown with a
+        paper footer, so a sized paper bet never reads as real money.
+        """
         confidence_emoji = {
             "STRONG_VALUE": "🔥",
             "VALUE": "✅",
             "MARGINAL": "💛",
         }.get(confidence, "📊")
-        # Paper/analysis-only alerts (Europe stage 2: stake 0.00) must never
-        # wear Kelly sizing language — it implies money is moving.
+        # Paper/analysis-only alerts (stake 0.00) must never wear Kelly sizing
+        # language — it implies money is moving.
         paper = stake == 0.0
 
         text = (
@@ -344,11 +351,14 @@ class TelegramNotifier:
             f"📍 <b>{track.title()} - Race {race_number}</b> ({race_time})\n"
             f"🐎 <b>{horse}</b>\n"
             f"💰 Odds: {odds} | Edge: +{edge_percent:.1f}%\n"
-            + (f"💵 Advised Stake: R{stake:.2f}\n\n"
+            + (f"💵 {'Paper stake' if is_paper else 'Advised Stake'}: R{stake:.2f}\n\n"
                if not paper else "📊 <i>Analysis only — not staked.</i>\n\n")
             + f"📝 <i>{_clip_reasoning(reasoning)}</i>\n\n"
-            + ("⚠️ Bet responsibly. Sized by Kelly × DSI (odds-capped)."
-               if not paper else "⚠️ Bet responsibly. Paper flag — no money moved.")
+            + ("⚠️ Bet responsibly. 📝 Paper ticket — sized like real money, no money moved."
+               if (not paper and is_paper) else
+               "⚠️ Bet responsibly. Sized by Kelly × DSI (odds-capped)."
+               if not paper else
+               "⚠️ Bet responsibly. Paper flag — no money moved.")
             + (f"\n<code>{ref}</code>" if ref else "")
         )
         await self.broadcast(text)
@@ -401,12 +411,19 @@ class TelegramNotifier:
             if skipped:
                 logger.info("Broadcast skipping quarantined chats: %s", skipped)
             targets = [t for t in targets if t not in quarantined]
+        # Split on line boundaries, not mid-line. The hard grapheme cut used
+        # here landed inside a report row ("... [WO|N] +R26.16") and inside
+        # HTML entities, so Telegram rejected the tail chunk and the reader got
+        # SA rows only — a UK row that settled was simply never shown
+        # (Dec-2026). split_for_telegram keeps every line whole.
         try:
-            from core_agent.agent.telegram_format import _split_grapheme_safe
+            from core_agent.agent.telegram_format import split_for_telegram
 
-            chunks = _split_grapheme_safe(text, 4000)
+            chunks = split_for_telegram(text, max_length=3800)
         except Exception:
-            chunks = [text[i:i+4000] for i in range(0, len(text), 4000)]
+            chunks = [text[i:i+3800] for i in range(0, len(text), 3800)]
+        if not chunks:
+            chunks = [text]
         ok = True
         for t in targets:
             for chunk in chunks:
@@ -487,9 +504,17 @@ class TelegramNotifier:
                     if 0 < edge < 1:
                         edge *= 100
                     badge = "🔥" if edge >= 15.0 else "✅" if edge >= 8.0 else "💛"
+                    _staked_now = 0.0
+                    try:
+                        _staked_now = float(vb.get("stake_placed") or 0.0)
+                    except (ValueError, TypeError):
+                        _staked_now = 0.0
+                    _stake_note = (
+                        f" | 📝 paper R{_staked_now:.2f}" if _staked_now > 0 else ""
+                    )
                     lines.append(
                         f"  R{race['race_number']}: {badge} {horse_name} @ {vb.get('odds_decimal', '?')} "
-                        f"(+{edge:.1f}%)"
+                        f"(+{edge:.1f}%){_stake_note}"
                     )
 
         lines.append("\n⚠️ Always bet responsibly.")

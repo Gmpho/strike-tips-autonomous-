@@ -632,7 +632,36 @@ def europe_scan():
     return {"status": "complete"}
 
 
-# ── Daily spend report (budget guard at 06:00 SAST) ─────────────────────
+# ── USA wave (added Dec-2026) ──────────────────────────────────────────
+# USA racing runs late on the SA clock: today's card starts at 19:20 (Gulfstream)
+# and the last US meeting goes off at 04:46 (Charles Town). One cron therefore
+# holds two windows — 18:15 SAST (before the first offs, evening block) and
+# 00:15 SAST (the late Turfway/Mountaineer/Remington/Charles Town block) — so
+# the free-tier cron count stays at four. Cards+prices come from TAB's own
+# fields sheet, because Betway returns every USA runner as "SP".
+@app.function(
+    image=image,
+    secrets=secrets,
+    volumes=VOLUMES,
+    memory=1024,
+    timeout=1800,
+    max_containers=1,
+    schedule=modal.Cron("15 18,0 * * *", timezone="Africa/Johannesburg"),
+)
+def usa_scan():
+    """USA wave — 18:15 and 00:15 SAST, analysis only (never stakes)."""
+    import subprocess
+
+    logger.info("Scheduled USA scan starting...")
+    result = subprocess.run(
+        ["python3", "core_agent/core/strike_tips.py", "scan", "--region", "USA"],
+        capture_output=True,
+        text=True,
+    )
+    print(result.stdout)
+    if result.stderr:
+        print(f"Errors: {result.stderr}")
+    return {"status": "complete"}
 @app.function(
     image=image,
     secrets=secrets,

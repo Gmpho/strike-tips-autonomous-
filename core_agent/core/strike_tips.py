@@ -401,6 +401,183 @@ def _snapshot_live_odds(data_dir: str, today_iso: str) -> Dict[tuple, Dict[str, 
     return out
 
 
+# Regions whose ONLY reliable card+price source is TAB's own fields sheet.
+# Betway lists these meetings but returns "SP" on every runner, so anything
+# priced from the live API is unusable for a value edge.
+_TAB_PDF_REGIONS = {"USA"}
+
+
+def _sast_off_already_passed(race_time: str, grace_minutes: int = 10) -> bool:
+    """True when a provably-SAST ``HH:MM`` off time has already gone off.
+
+    TAB's fields sheet is a South African product and prints SAST, so this is
+    the one place a wall-clock time can be trusted without an epoch. Used to
+    keep the late USA window (00:15 SAST) from re-analysing the evening block
+    (Gulfstream 19:20-22:50) and flagging "value" on races that have already
+    been run — a result nobody can bet. Anything unparseable fails open: a race
+    is only dropped when its time proves it is over.
+    """
+    from datetime import datetime as _dt, timedelta as _td
+    from zoneinfo import ZoneInfo
+
+    txt = str(race_time or "").strip()[:5]
+    if ":" not in txt:
+        return False
+    try:
+        hh, mm = (int(x) for x in txt.split(":")[:2])
+    except (TypeError, ValueError):
+        return False
+    if not (0 <= hh <= 23 and 0 <= mm <= 59):
+        return False
+    now = _dt.now(ZoneInfo("Africa/Johannesburg"))
+    off = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
+    # Resolve to the nearest occurrence of that wall-clock time. A late window
+    # (00:15 SAST) looking at a 04:46 off time sees it as *future* (tomorrow's
+    # small hours), while Gulfstream's 19:20 block stays provably past.
+    if off - now > _td(hours=12):
+        off -= _td(days=1)
+    elif now - off > _td(hours=12):
+        off += _td(days=1)
+    return off < now - _td(minutes=grace_minutes)
+
+
+async def _races_from_tab_fields_pdf(
+    track: str, today_iso: str
+) -> "List[ScrapedRace]":
+    """Race shells (and forecast prices) for a meeting from TAB's fields sheet.
+
+    TAB publishes one fields PDF per meeting per day under
+    ``FieldsPDF/International`` / ``FieldsPDF/Small``. For a USA meeting that
+    sheet is the *only* place a price exists: Betway returns the card with
+    ``SP`` on every runner, which leaves the scan with a market it cannot
+    price and therefore no edge, no flag and no report line.
+
+    Only whitelisted regions are read (``_TAB_PDF_REGIONS``) — SA/UK/IRE keep
+    their existing Betway, AUS and Computaform paths untouched.
+
+    Returns an empty list when the meeting has no sheet today; the caller then
+    continues down its normal fallbacks. Never raises.
+    """
+    from core_agent.skills.parsers.tab_content import fetch_manifest, parse_name
+
+    want = _norm_text(track)
+    if not want:
+        return []
+    try:
+        manifest = await fetch_manifest()
+    except Exception as e:
+        print(f"[TAB-PDF] manifest unavailable for {track}: {e}")
+        return []
+
+    wanted_day = str(today_iso).replace("-", ".")
+    candidates: List[Dict] = []
+    for entries in (manifest or {}).values():
+        for e in entries or []:
+            if str(e.get("region") or "").upper() not in _TAB_PDF_REGIONS:
+                continue
+            if _norm_text(e.get("meeting")) != want:
+                continue
+            if str(e.get("date") or "") and str(e.get("date")) != wanted_day:
+                # A card for another day is never today's racing.
+                continue
+            if not e.get("path"):
+                continue
+            candidates.append(e)
+    if not candidates:
+        return []
+    # "International" and "Small" carry the same meeting; prefer the first
+    # (International) so a race is never read twice.
+    candidates.sort(key=lambda e: (str(e.get("tag")) == "Small",))
+    entry = candidates[0]
+
+    try:
+        import fitz  # PyMuPDF, already in the prod image
+        import httpx
+
+        async with httpx.AsyncClient(timeout=45, follow_redirects=True) as client:
+            r = await client.get(
+                str(entry["path"]),
+                headers={"Referer": "https://www.tab.co.za/"},
+            )
+        if r.status_code != 200 or not r.content:
+            print(f"[TAB-PDF] {track}: download failed ({r.status_code})")
+            return []
+        with fitz.open(stream=r.content, filetype="pdf") as doc:
+            text = "\n".join(page.get_text() for page in doc)
+    except Exception as e:
+        print(f"[TAB-PDF] {track}: fetch/parse failed: {e}")
+        return []
+
+    from core_agent.skills.parsers.tab_fields_pdf import parse_fields_sheet
+
+    parsed_name = parse_name(str(entry["path"]).rsplit("/", 1)[-1], "")
+    display = (parsed_name.get("meeting") or track).title()
+    races_raw = parse_fields_sheet(
+        text,
+        track=display,
+        jurisdiction=str(entry.get("region") or "").upper(),
+        meeting_date=today_iso,
+    )
+    if not races_raw:
+        return []
+    # Drop only races the sheet's own SAST clock proves are already over.
+    _open = [rr for rr in races_raw if not _sast_off_already_passed(rr.get("race_time"))]
+    if len(_open) != len(races_raw):
+        print(
+            f"[TAB-PDF] {display}: skipped {len(races_raw) - len(_open)} race(s) "
+            f"already off (analysing a run race flags value nobody can take)"
+        )
+    races_raw = _open
+    if not races_raw:
+        return []
+
+    from core_agent.skills.parsers.tab4racing import ScrapedRace, ScrapedRunner
+
+    out: List[ScrapedRace] = []
+    for rr in races_raw:
+        runners: List[ScrapedRunner] = []
+        for run in rr.get("runners") or []:
+            runners.append(
+                ScrapedRunner(
+                    horse_name=str(run.get("horse_name") or ""),
+                    odds_decimal=float(run.get("odds_decimal") or 0.0),
+                    odds_fractional=run.get("odds_fractional"),
+                    jockey=run.get("jockey"),
+                    trainer=run.get("trainer"),
+                    barrier=run.get("draw"),
+                    weight=run.get("weight"),
+                    form=run.get("form"),
+                    age=run.get("age"),
+                    sex=run.get("sex"),
+                )
+            )
+        out.append(
+            ScrapedRace(
+                track=display,
+                race_number=int(rr.get("race_number") or 0),
+                race_time=str(rr.get("race_time") or ""),
+                distance=rr.get("distance"),
+                # The sheet states the surface (Turf/Dirt) and never the going.
+                # Labelling it "Good" would invent a condition we were not
+                # given, so the surface is passed through as the condition.
+                track_condition=str(rr.get("surface") or "Unknown"),
+                runners=runners,
+                race_class=rr.get("race_class"),
+                prize_money=None,
+                bet_types=[],
+                jurisdiction=str(rr.get("jurisdiction") or ""),
+                meeting_date=today_iso,
+            )
+        )
+    priced = sum(1 for r in out for run in r.runners if run.odds_decimal > 1.0)
+    total = sum(len(r.runners) for r in out)
+    print(
+        f"[TAB-PDF] {display}: {len(out)} race(s), {priced}/{total} runner(s) "
+        f"priced from forecast betting"
+    )
+    return out
+
+
 def _races_from_market_snapshot(
     data_dir: str, track: str, today_iso: str
 ) -> "List[ScrapedRace]":
@@ -1990,7 +2167,20 @@ class StrikeTips:
                             track, today_iso
                         )
                     if not races:
-                        # Last resort: the monitor's published card. It carries
+                        # TAB's own fields sheet for this meeting. It is the
+                        # only source with a price for a USA card (Betway
+                        # returns Gulfstream with SP on every runner), and it
+                        # carries the runner form too. Preferred over the
+                        # snapshot for the whitelisted regions because the
+                        # snapshot's USA races have no odds at all.
+                        races = await _races_from_tab_fields_pdf(track, today_iso)
+                        if races:
+                            print(
+                                f"[TAB-PDF] Recovered {len(races)} race(s) for "
+                                f"{track} from TAB's fields sheet"
+                            )
+                    if not races:
+                        # Next: the monitor's published card. It carries
                         # Betfair-spine and merged-source races that Betway's
                         # live API never listed, so a blocked or empty live
                         # feed no longer means "nothing to analyse".
@@ -2978,6 +3168,7 @@ class StrikeTips:
         confidence: str,
         override_stake: Optional[float] = None,
         distance: Optional[int] = None,
+        notify: bool = True,
     ) -> Optional[Dict]:
         """
         Place a bet through the bankroll governor
@@ -3027,7 +3218,7 @@ class StrikeTips:
 
             # Notify (paper bets are labelled — Oct-2026: unlabeled PAPER
             # tickets celebrated as real money on alive night).
-            if self.telegram:
+            if self.telegram and notify:
                 _paper_tag = " 📝PAPER" if getattr(bet, "is_paper", False) else ""
                 _fire_async(self.telegram.send_message(
                     f"[NOTE] <b>Bet Placed{_paper_tag}</b>\n\n"
@@ -3480,6 +3671,7 @@ class StrikeTips:
                                     confidence=confidence,
                                     reasoning=vb.get("reasoning", "Value detected by AI model analysis."),
                                     ref=_tag().strip("[]"),
+                                    is_paper=bool(getattr(self.bankroll, "is_paper_mode", False)),
                                 )
             except Exception as e:
                 print(f"[ERR] Failed to send individual value bet alerts: {e}")
@@ -3871,39 +4063,79 @@ class StrikeTips:
             })
         return plays
 
-    def _record_paper_bets_for_region(self, all_results: Dict) -> None:
-        """Append UK value bets to bet_history.json as paper rows (is_paper=True).
+    def _stake_region_paper_bets(
+        self,
+        all_results: Dict,
+        jurisdictions: Optional[Dict[str, str]] = None,
+    ) -> Dict[tuple, float]:
+        """Stake the UK/IRE leg of a region scan as paper tickets.
 
-        Makes UK tracks visible in analytics/region ROI without moving any
-        money and without touching the (protected) bankroll governor. Dedups by
-        (date, track, race, horse) so re-scans do not stack duplicates.
+        Dec-2026 user decision: the UK/IRE leg is no longer analysis-only. It
+        used to be appended to ``bet_history.json`` by hand with ``stake: 0.0``
+        ("UK paper value bet (analysis only)"), which bypassed the governor and
+        the daily cap — so every UK ticket showed R0.00 and returned R0.00,
+        and the Telegram alert said "Analysis only — not staked."
+
+        Each flag now goes through ``place_bet`` like an SA auto-bet: sized from
+        the real bankroll's Kelly cap, trimmed by the shared paper daily ceiling
+        (R2,500), gated by the same edge/delusion/duplicate checks, and stamped
+        ``is_paper`` so no real money moves. Stakes are R100-R190 per ticket on
+        the current book, well inside the R2,500 day.
+
+        The USA leg stays analysis-only by decision: it is reported, never
+        staked and never recorded (no R0 tickets).
+
+        Args:
+            all_results: meeting -> analysed races, as returned by the scan.
+            jurisdictions: optional meeting -> manifest region map. Meetings
+                absent from the map fall back to ``_jurisdiction_for_track``.
+
+        Returns:
+            ``{(track_lower, race_number, horse_lower): stake}`` for every bet
+            that was actually placed. A missing key means "not staked", which
+            is exactly what the alert must then say.
         """
         import json as _json
         import os as _os
-        import uuid as _uuid
-        from datetime import date as _date
-        from datetime import datetime as _dt
 
-        path = _os.path.join(self.data_dir, "bet_history.json")
-        try:
-            if _os.path.exists(path):
-                with open(path) as f:
-                    bets = _json.load(f)
-            else:
-                bets = []
-        except Exception:
-            return
-        if not isinstance(bets, list):
-            return
+        if getattr(self, "bankroll", None) is None:
+            print("[REGION] No bankroll manager — UK/IRE value bets will not be staked")
+            return {}
 
-        existing = {
-            (str(b.get("date")), str(b.get("track")), int(b.get("race_number") or 0), str(b.get("horse")))
-            for b in bets
-            if isinstance(b, dict)
+        # Only the UK/IRE leg moves money (paper). Everything else in a
+        # multi-region scan (USA, AUS, ...) is reported, never recorded.
+        recordable = {"UK", "IRE", "GB"}
+        jur_by_track = {
+            str(k).strip().lower(): str(v or "").upper()
+            for k, v in (jurisdictions or {}).items()
         }
-        today = _date.today().isoformat()
-        added = 0
+
+        min_edge = 5.5
+        try:
+            settings_path = _os.path.join(self.data_dir, "settings.json")
+            if _os.path.exists(settings_path):
+                with open(settings_path) as f:
+                    _settings = _json.load(f)
+                if not bool(_settings.get("auto_bet_enabled", True)):
+                    print(
+                        "[REGION] auto_bet_enabled is off — UK/IRE value bets "
+                        "are reported but not staked"
+                    )
+                    return {}
+                min_edge = float(_settings.get("auto_bet_min_edge", 5.5) or 5.5)
+        except Exception as e:
+            print(f"[WARN] Could not read staking settings: {e}")
+
+        placed: Dict[tuple, float] = {}
+        total_staked = 0.0
+        staked = 0
+        refused = 0
+        skipped_regions = set()
         for track, races in (all_results or {}).items():
+            jur = jur_by_track.get(str(track).strip().lower()) or _jurisdiction_for_track(track)
+            if jur not in recordable:
+                skipped_regions.add(jur or "OTHER")
+                continue
             for race in (races or []):
                 if not isinstance(race, dict):
                     continue
@@ -3911,20 +4143,24 @@ class StrikeTips:
                     rn_int = int(race.get("race_number"))
                 except (ValueError, TypeError):
                     rn_int = 0
+                if rn_int <= 0:
+                    continue
+                # Phantom-value guard, same as the SA auto-bet path: a field
+                # priced entirely at the old 5.0 placeholder is not a market.
+                _vb_odds = [
+                    float(vb.get("odds_decimal") or vb.get("odds") or 0)
+                    for vb in (race.get("value_bets") or [])
+                    if isinstance(vb, dict)
+                ]
+                _real = [o for o in _vb_odds if o > 0]
+                if _real and all(o == 5.0 for o in _real):
+                    print(f"[REGION] {track} R{rn_int}: all odds are 5.0 placeholder — not staked")
+                    continue
                 for vb in (race.get("value_bets") or []):
                     if not isinstance(vb, dict):
                         continue
-                    horse = vb.get("horse") or ""
+                    horse = str(vb.get("horse") or "").strip()
                     if not horse:
-                        continue
-                    key = (today, str(track), rn_int, str(horse))
-                    if key in existing:
-                        continue
-                    try:
-                        odds = float(vb.get("odds_decimal") or vb.get("odds") or 0)
-                    except (ValueError, TypeError):
-                        odds = 0.0
-                    if odds <= 1.0:
                         continue
                     try:
                         edge = float(vb.get("edge_percent") or vb.get("edge") or 0)
@@ -3932,40 +4168,132 @@ class StrikeTips:
                         edge = 0.0
                     if 0 < edge < 1:
                         edge *= 100
-                    bets.append({
-                        "bet_id": str(_uuid.uuid4()),
-                        "timestamp": _dt.now().isoformat(),
-                        "date": today,
-                        "track": str(track),
-                        "race_number": rn_int,
-                        "horse": str(horse),
-                        "odds": odds,
-                        "stake": 0.0,
-                        "potential_return": 0.0,
-                        "status": "PENDING",
-                        "edge_percent": edge,
-                        "confidence": str(vb.get("confidence") or "VALUE"),
-                        "distance": race.get("distance"),
-                        "actual_return": None,
-                        "profit_loss": None,
-                        "notes": "UK paper value bet (analysis only)",
-                        "is_paper": True,
-                        "placed": None,
-                    })
-                    existing.add(key)
-                    added += 1
-        if not added:
-            return
+                    if edge < min_edge:
+                        refused += 1
+                        continue
+                    odds = resolve_auto_bet_odds(vb)
+                    if odds is None:
+                        refused += 1
+                        print(f"[REGION] {track} R{rn_int}: no bettable odds for {horse} — not staked")
+                        continue
+                    bet = self.place_bet(
+                        track=str(track),
+                        race_number=rn_int,
+                        horse=horse,
+                        odds=odds,
+                        edge_percent=edge,
+                        confidence=str(vb.get("confidence") or "VALUE"),
+                        distance=race.get("distance"),
+                        # The per-bet value alert carries the stake; a second
+                        # "Bet Placed" message for the same horse is noise.
+                        notify=False,
+                    )
+                    if not bet:
+                        # Governor wall / duplicate / daily cap — logged there.
+                        refused += 1
+                        continue
+                    stake = float(bet.get("stake") or 0.0)
+                    if stake <= 0:
+                        refused += 1
+                        continue
+                    placed[(str(track).strip().lower(), rn_int, horse.lower())] = stake
+                    # Annotate the analysed value bet so the digest can show
+                    # the ticket size next to the price (additive field only).
+                    vb["stake_placed"] = stake
+                    vb["is_paper"] = True
+                    total_staked += stake
+                    staked += 1
+
+        if staked:
+            print(
+                f"[LEDGER] Staked {staked} UK/IRE paper bet(s) totalling "
+                f"R{total_staked:.2f} (shared R2,500 daily cap)"
+            )
+        if refused:
+            print(f"[LEDGER] {refused} UK/IRE value bet(s) left unstaked (edge/odds/governor/cap)")
+        if skipped_regions:
+            print(
+                "[LEDGER] Analysis-only regions not recorded (no paper row): "
+                + ", ".join(sorted(skipped_regions))
+            )
+        return placed
+
+    def _meetings_including_snapshot(
+        self, meetings: List[Dict], regions: List[str]
+    ) -> List[Dict]:
+        """Manifest meetings plus the meetings today's live card proves exist.
+
+        The TAB manifest only carries the meetings TAB publishes a sheet for
+        (today: Belmont Park and Gulfstream Park for the USA). The monitor's
+        card also carries Fair Grounds, Woodbine, Charles Town, Mountaineer,
+        Remington and Turfway — all priced — so a USA scan that trusted the
+        manifest alone covered 2 of 8 meetings. Every added entry comes from a
+        race on the snapshot: no meeting is ever invented.
+        """
+        import json as _json
+        import os as _os
+
         try:
-            tmp = path + ".tmp"
-            with open(tmp, "w") as f:
-                _json.dump(bets, f, indent=2, default=str)
-                f.flush()
-                _os.fsync(f.fileno())
-            _os.replace(tmp, path)
-            print(f"[LEDGER] Recorded {added} UK paper bet(s) to bet_history.json")
-        except Exception as e:
-            print(f"[WARN] Failed to record UK paper bets: {e}")
+            from core_agent.skills.league.regions import region_of
+        except Exception:
+            return meetings
+        want = {str(r).upper() for r in regions}
+        try:
+            with open(_os.path.join(self.data_dir, "market_snapshot_latest.json")) as f:
+                snap = _json.load(f)
+        except Exception:
+            return meetings
+        today_iso = date.today().isoformat()
+        # Same day proof the race reader uses: an event's own absolute stamp
+        # first, else the snapshot's write stamp. A snapshot left over from
+        # yesterday proves nothing about today, so its meetings are never added
+        # (the local snapshot on this host is exactly that case).
+        snap_day = _snapshot_sast_day(snap)
+        out = list(meetings)
+        have = [
+            (str(m.get("region") or "").upper(), _norm_text(m.get("meeting")))
+            for m in out
+        ]
+        added = 0
+        for ev in (snap.get("events") or {}).values():
+            if not isinstance(ev, dict) or ev.get("isFinished"):
+                continue
+            day = str(ev.get("race_day") or ev.get("bf_event_date") or "")[:10]
+            if day:
+                if day != today_iso:
+                    continue
+            elif snap_day != today_iso:
+                continue
+            course = str(ev.get("course") or ev.get("en") or "").split(":")[-1].strip()
+            if not course:
+                continue
+            code = str(region_of(course) or "OTHER").upper()
+            codes = {"UK", "IRE"} if code == "UK_IE" else {code}
+            if not (codes & want):
+                continue
+            key = _norm_text(course)
+            # Same venue under another name: the manifest slugs a meeting
+            # ("gulfstream_park") while the card uses the venue ("Gulfstream").
+            if any(
+                reg in codes and k and (key == k or key in k or k in key)
+                for reg, k in have
+            ):
+                continue
+            out.append({
+                "meeting": course,
+                "region": "UK" if code == "UK_IE" else code,
+                "date": today_iso.replace("-", "."),
+                "tag": "snapshot",
+                "path": "",
+            })
+            have.append((("UK" if code == "UK_IE" else code), key))
+            added += 1
+        if added:
+            print(
+                f"[REGION] Added {added} live-card meeting(s) the TAB manifest "
+                f"does not name"
+            )
+        return out
 
     async def run_region_scan(
         self,
@@ -3994,7 +4322,13 @@ class StrikeTips:
         print("=" * 60)
         manifest = await fetch_manifest()
         meetings = meetings_for_regions(manifest, regions)
-        print(f"[REGION] {len(meetings)} manifest meetings for {regions}")
+        # The TAB manifest names only the meetings it publishes a sheet for
+        # (today: Belmont Park + Gulfstream Park in the USA). The monitor's own
+        # card also carries Fair Grounds, Woodbine, Charles Town, Mountaineer,
+        # Remington and Turfway, all priced. Add those so a USA scan covers the
+        # card the HUD actually shows instead of two meetings.
+        meetings = self._meetings_including_snapshot(meetings, regions)
+        print(f"[REGION] {len(meetings)} meetings for {regions} (manifest + live card)")
         all_results: Dict[str, List[Dict]] = {}
         for i, m in enumerate(meetings):
             name = m["meeting"]
@@ -4036,13 +4370,25 @@ class StrikeTips:
         )
         print(f"\n[OK] Region scan complete! {total_value_bets} value bets, "
               f"{len(all_results)} meetings")
-        # Record UK value bets as paper rows in the ledger so analytics and
-        # region ROI show UK tracks (labelled paper, no money moves). Approved
-        # by user; does not touch the governor or move any funds.
+        # The manifest knows each meeting's region for real; use it so a track
+        # absent from the league's canonical map cannot land on "OTHER" and
+        # vanish from the HUD's jurisdiction filter. Built here (not later) so
+        # the ledger guard below judges each meeting the same way the HUD does.
+        _region_by_track = {
+            str(m.get("meeting", "")).strip().lower(): str(m.get("region") or "").upper()
+            for m in meetings
+        }
+        # Stake the UK/IRE value bets as paper tickets (Dec-2026: the leg is no
+        # longer analysis-only). Real Kelly sizing, shared R2,500 daily cap, the
+        # governor's edge/duplicate gates — and no real money, because paper
+        # mode stamps every row. USA stays analysis-only: reported, never staked.
+        _staked_by_bet: Dict[tuple, float] = {}
         try:
-            self._record_paper_bets_for_region(all_results)
+            _staked_by_bet = self._stake_region_paper_bets(
+                all_results, jurisdictions=_region_by_track
+            )
         except Exception as e:
-            print(f"[WARN] UK paper bet recording failed: {e}")
+            print(f"[WARN] UK/IRE paper staking failed: {e}")
         # Persist the regional card's off-times for the settlement tracker.
         # result_tracker cannot see a UK/IRE race in the SA market snapshot or
         # the SA daily scan, so its off-time gate failed closed and every
@@ -4096,25 +4442,20 @@ class StrikeTips:
         # same choke point so SA guards apply correctly (non-SA passes).
         try:
             exotic_plays: List[Dict] = []
-            # The manifest knows each meeting's region for real; use it so a
-            # track absent from the league's canonical map cannot land on
-            # "OTHER" and vanish from the HUD's jurisdiction filter.
-            _region_by_track = {
-                str(m.get("meeting", "")).strip().lower(): str(
-                    m.get("region") or ""
-                ).upper()
-                for m in meetings
-            }
             for _track, _races in all_results.items():
                 if not _races:
+                    continue
+                # Forecast/Tricast is a UK/IRE single-race bet type with UK
+                # wording. A USA meeting has no such pool here, so building
+                # one for it would put a false "UK tricast" on the exotics tab.
+                _jur = _region_by_track.get(str(_track).strip().lower()) or ""
+                if _jur not in ("UK", "IRE", "GB"):
                     continue
                 exotic_plays.extend(
                     self._build_uk_single_race_exotics(
                         _track,
                         _races,
-                        jurisdiction=_region_by_track.get(
-                            str(_track).strip().lower()
-                        ),
+                        jurisdiction=_jur,
                     )
                 )
             if exotic_plays:
@@ -4132,14 +4473,24 @@ class StrikeTips:
         except Exception as e:
             print(f"[WARN] UK exotic build/save failed: {e}")
         if self.telegram:
+            # One scan can now cover more than Europe (USA was added Dec-2026),
+            # so the digest is titled for what it actually contains instead of
+            # calling a Gulfstream card "Europe".
+            _codes = {str(r).upper() for r in regions}
+            _title = (
+                "Europe Intelligence Report"
+                if _codes <= {"UK", "IRE", "GB"}
+                else "International Intelligence Report"
+            )
             try:
                 await self.telegram.send_daily_tips(
-                    all_results, title="Europe Intelligence Report")
+                    all_results, title=_title)
             except Exception as e:
                 print(f"[ERR] Europe report send failed: {e}")
-            # Stage 2 (Oct-2026): individual value alerts, NO staking.
-            # Same gates as SA (telegramEnabled, priority_only edge>=15),
-            # stake shown as 0.00 paper — never placed, never recorded.
+            # Individual value alerts. UK/IRE flags were staked above, so the
+            # alert carries the stake that was actually placed and says so —
+            # "Analysis only — not staked" is now only true for the legs that
+            # really are analysis-only (USA) or that the governor/cap refused.
             try:
                 _sp = os.path.join(self.data_dir, "settings.json")
                 _te, _po = True, False
@@ -4150,6 +4501,11 @@ class StrikeTips:
                     _po = _s.get("valueBetAlerts", False)
                 if _te:
                     for _track, _races in all_results.items():
+                        _jur2 = (
+                            _region_by_track.get(str(_track).strip().lower())
+                            or _jurisdiction_for_track(_track)
+                            or "INTL"
+                        )
                         for _race in _races:
                             if not isinstance(_race, dict):
                                 continue
@@ -4174,14 +4530,34 @@ class StrikeTips:
                                     # chance and a fake edge.
                                     continue
                                 _conf = "STRONG_VALUE" if _edge >= 15.0 else "VALUE" if _edge >= 8.0 else "MARGINAL"
+                                try:
+                                    _rn2 = int(_race.get("race_number") or 0)
+                                except (ValueError, TypeError):
+                                    _rn2 = 0
+                                _stake2 = float(
+                                    _staked_by_bet.get(
+                                        (str(_track).strip().lower(), _rn2, str(_horse).lower()),
+                                        0.0,
+                                    )
+                                    or 0.0
+                                )
+                                _reason2 = _vb.get("reasoning") or (
+                                    f"{_jur2} value flag."
+                                    if _stake2 > 0
+                                    else f"{_jur2} value flag (analysis only — not staked)."
+                                )
                                 await self.telegram.send_value_bet(
                                     horse=_horse, track=_track,
-                                    race_number=_race.get("race_number", 0),
+                                    race_number=_rn2,
                                     race_time=_race.get("race_time", "TBD"),
-                                    odds=_odds, edge_percent=_edge, stake=0.0,
+                                    odds=_odds, edge_percent=_edge, stake=_stake2,
                                     confidence=_conf,
-                                    reasoning=(_vb.get("reasoning") or "Europe value flag (analysis only — not staked)."),
-                                    ref=f"EUR-{_track[:3].upper()}",
+                                    reasoning=_reason2,
+                                    # UK/IRE keep the established "EUR-" reference
+                                    # (Europe); a USA alert is tagged for what it
+                                    # is so the two never read alike.
+                                    ref=f"{'EUR' if _jur2 in ('UK', 'IRE', 'GB') else _jur2[:3]}-{_track[:3].upper()}",
+                                    is_paper=True,
                                 )
             except Exception as e:
                 print(f"[ERR] Europe individual alerts failed: {e}")
