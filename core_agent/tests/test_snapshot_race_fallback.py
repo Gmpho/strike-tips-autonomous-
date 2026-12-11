@@ -92,14 +92,28 @@ def test_finished_races_and_thin_fields_are_skipped(tmp_path):
     assert [r.race_number for r in races] == [3]
 
 
-def test_unpriced_runners_keep_the_field_intact(tmp_path):
+def test_unpriced_runners_keep_the_field_intact_but_stay_unpriced(tmp_path):
+    """An absent price is not a price (Dec-2026).
+
+    This used to rewrite every unpriced runner to 5.0, which turned "no
+    market" into "every horse is a 20% chance" and produced a card full of
+    identical 5.0 value bets. The field must survive; the price must not be
+    invented.
+    """
     ev = _event(runners=3)
     for r in ev["runners"]:
         r["odds"] = None
     _write(tmp_path, [ev])
     races = _races_from_market_snapshot(str(tmp_path), "Greyville", _today())
     assert len(races[0].runners) == 3
-    assert all(r.odds_decimal > 1.0 for r in races[0].runners)
+    assert all(r.odds_decimal == 0.0 for r in races[0].runners)
+    assert all(r.price_source is None for r in races[0].runners)
+
+
+def test_market_snapshot_keeps_the_price_it_was_given(tmp_path):
+    _write(tmp_path, [_event(runners=2)])
+    races = _races_from_market_snapshot(str(tmp_path), "Greyville", _today())
+    assert [r.odds_decimal for r in races[0].runners] == [3.0, 4.0]
 
 
 def test_missing_or_unreadable_snapshot_is_empty(tmp_path):

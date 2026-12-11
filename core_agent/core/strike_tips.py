@@ -407,6 +407,23 @@ def _snapshot_live_odds(data_dir: str, today_iso: str) -> Dict[tuple, Dict[str, 
 _TAB_PDF_REGIONS = {"USA"}
 
 
+def _meeting_display_name(name: str) -> str:
+    """Proper name for a meeting ("Gulfstream_Park" -> "Gulfstream Park").
+
+    The manifest slug is underscore-joined and tabs/reports printed it raw
+    ("Gulfstream_Park — analysis unavailable"), which reads as a database key
+    rather than a racecourse.
+    """
+    txt = str(name or "").replace("_", " ").strip()
+    if not txt:
+        return ""
+    # Title-case the slug ("gulfstream_park" -> "Gulfstream Park") but keep
+    # short all-caps tokens (USA, UK, UAE) as they were written.
+    return " ".join(
+        w if (w.isupper() and len(w) <= 3) else w.capitalize() for w in txt.split()
+    )
+
+
 def _sast_off_already_passed(race_time: str, grace_minutes: int = 10) -> bool:
     """True when a provably-SAST ``HH:MM`` off time has already gone off.
 
@@ -439,6 +456,61 @@ def _sast_off_already_passed(race_time: str, grace_minutes: int = 10) -> bool:
     elif now - off > _td(hours=12):
         off += _td(days=1)
     return off < now - _td(minutes=grace_minutes)
+
+
+def _tab_pdf_text_attempts(content: bytes) -> "List[tuple]":
+    """Text extracts for a TAB fields PDF, in the order worth trying.
+
+    ``page.get_text()`` returns content-stream order. The US fields sheets draw
+    their table column-by-column, so unsorted extraction interleaves rows and
+    the parser finds no race header at all — the live Gulfstream sheet yielded
+    **0 races** unsorted and **9 races / 40 priced runners** sorted (11 Dec
+    2026). Sorted extraction restores reading order; pypdf is a second,
+    independent implementation for a sheet PyMuPDF reads badly.
+
+    Returns ``[(label, text), ...]``; an extractor that raises is skipped with
+    its error recorded in the label so the caller can log what was tried.
+    """
+    attempts: List[tuple] = []
+    try:
+        import fitz  # PyMuPDF, already in the prod image
+
+        with fitz.open(stream=content, filetype="pdf") as doc:
+            text = "\n".join(page.get_text("text", sort=True) for page in doc)
+        if text.strip():
+            attempts.append(("pymupdf(sorted)", text))
+        else:
+            attempts.append(("pymupdf(sorted): empty", ""))
+    except Exception as e:
+        attempts.append((f"pymupdf(sorted): {e}", ""))
+    try:
+        import io
+
+        from pypdf import PdfReader
+
+        reader = PdfReader(io.BytesIO(content))
+        text = "\n".join((page.extract_text() or "") for page in reader.pages)
+        if text.strip():
+            attempts.append(("pypdf", text))
+        else:
+            attempts.append(("pypdf: empty", ""))
+    except Exception as e:
+        # pypdf is an optional safety net: the prod image ships PyMuPDF, so a
+        # missing pypdf costs nothing as long as the primary extractor works.
+        attempts.append((f"pypdf: {e}", ""))
+    return attempts
+
+
+def _any_priced_runner(races: List[Any]) -> bool:
+    """True when at least one runner on the card carries a real price."""
+    for race in races or []:
+        for run in getattr(race, "runners", None) or []:
+            try:
+                if float(getattr(run, "odds_decimal", 0) or 0) > 1.0:
+                    return True
+            except (TypeError, ValueError):
+                continue
+    return False
 
 
 async def _races_from_tab_fields_pdf(
@@ -491,7 +563,6 @@ async def _races_from_tab_fields_pdf(
     entry = candidates[0]
 
     try:
-        import fitz  # PyMuPDF, already in the prod image
         import httpx
 
         async with httpx.AsyncClient(timeout=45, follow_redirects=True) as client:
@@ -502,24 +573,48 @@ async def _races_from_tab_fields_pdf(
         if r.status_code != 200 or not r.content:
             print(f"[TAB-PDF] {track}: download failed ({r.status_code})")
             return []
-        with fitz.open(stream=r.content, filetype="pdf") as doc:
-            text = "\n".join(page.get_text() for page in doc)
+        content = r.content
     except Exception as e:
-        print(f"[TAB-PDF] {track}: fetch/parse failed: {e}")
+        print(f"[TAB-PDF] {track}: download failed: {e}")
         return []
 
     from core_agent.skills.parsers.tab_fields_pdf import parse_fields_sheet
 
     parsed_name = parse_name(str(entry["path"]).rsplit("/", 1)[-1], "")
-    display = (parsed_name.get("meeting") or track).title()
-    races_raw = parse_fields_sheet(
-        text,
-        track=display,
-        jurisdiction=str(entry.get("region") or "").upper(),
-        meeting_date=today_iso,
-    )
+    display = _meeting_display_name(parsed_name.get("meeting") or track)
+    jurisdiction = str(entry.get("region") or "").upper()
+    # Parse with each extractor until one finds races. Extraction that yields
+    # text but no races is the dangerous case (the old code returned [] and the
+    # caller silently fell through to an unpriced snapshot), so it is logged
+    # with the extractor that produced it.
+    races_raw: List[Dict] = []
+    tried: List[str] = []
+    used = ""
+    for label, text in _tab_pdf_text_attempts(content):
+        tried.append(label)
+        if not text:
+            continue
+        parsed = parse_fields_sheet(
+            text,
+            track=display,
+            jurisdiction=jurisdiction,
+            meeting_date=today_iso,
+        )
+        if parsed:
+            races_raw = parsed
+            used = label
+            break
     if not races_raw:
+        print(
+            f"[TAB-PDF] {display}: extraction produced 0 races "
+            f"({'; '.join(tried) or 'no extractor available'})"
+        )
         return []
+    print(
+        f"[TAB-PDF] {display}: {used} -> {len(races_raw)} race(s), "
+        f"{sum(int(r.get('priced_runners') or 0) for r in races_raw)}/"
+        f"{sum(len(r.get('runners') or []) for r in races_raw)} priced"
+    )
     # Drop only races the sheet's own SAST clock proves are already over.
     _open = [rr for rr in races_raw if not _sast_off_already_passed(rr.get("race_time"))]
     if len(_open) != len(races_raw):
@@ -537,10 +632,11 @@ async def _races_from_tab_fields_pdf(
     for rr in races_raw:
         runners: List[ScrapedRunner] = []
         for run in rr.get("runners") or []:
+            _odds = float(run.get("odds_decimal") or 0.0)
             runners.append(
                 ScrapedRunner(
                     horse_name=str(run.get("horse_name") or ""),
-                    odds_decimal=float(run.get("odds_decimal") or 0.0),
+                    odds_decimal=_odds,
                     odds_fractional=run.get("odds_fractional"),
                     jockey=run.get("jockey"),
                     trainer=run.get("trainer"),
@@ -549,6 +645,11 @@ async def _races_from_tab_fields_pdf(
                     form=run.get("form"),
                     age=run.get("age"),
                     sex=run.get("sex"),
+                    # TAB's number is the meeting's *forecast* line, never a
+                    # bookmaker quote. Provenance travels with the price so the
+                    # report can label it "forecast" instead of implying a live
+                    # market we do not have.
+                    price_source="tab_forecast" if _odds > 1.0 else None,
                 )
             )
         out.append(
@@ -641,10 +742,16 @@ def _races_from_market_snapshot(
                 odds = float(r.get("odds"))
             except (TypeError, ValueError):
                 odds = 0.0
+            # An unpriced runner stays unpriced. This used to be rewritten to
+            # 5.0, which turned "no market" into "every horse is a 20% chance"
+            # and produced 22 identical 5.0 "value bets" (two at +30% edge) on
+            # tonight's USA card (11 Dec 2026). 0.0 is the honest encoding: no
+            # price, no edge, no flag.
             if odds <= 1.0:
-                # Unpriced runner: keep the field intact for analysis; the
-                # value validator drops it when no live price exists.
-                odds = 5.0
+                odds = 0.0
+            _src = r.get("price_source") or ev.get("price_source")
+            if odds <= 1.0:
+                _src = None
             try:
                 draw = int(r.get("draw") or 0)
             except (TypeError, ValueError):
@@ -657,6 +764,7 @@ def _races_from_market_snapshot(
                     trainer=r.get("trainerName") or r.get("trainer") or None,
                     barrier=draw,
                     form=r.get("form") or None,
+                    price_source=str(_src) if _src else None,
                 )
             )
         if len(runners) < 2:
@@ -821,7 +929,13 @@ def _snapshot_non_runners(data_dir, today_iso: str) -> set:
 
 
 def _slim_race_for_prompt(r, track: str) -> dict:
-    """Minimal race card for LLM value prompts (see prompt-diet note at call site)."""
+    """Minimal race card for LLM value prompts (see prompt-diet note at call site).
+
+    An unpriced runner is sent as ``"odds": null`` — never as a number. The
+    model cannot compute an edge without a price, and a fabricated one (the old
+    flat 5.0) is how a "20% chance" market appeared on a card no book had
+    priced.
+    """
     _slim_runners = []
     for _sr in (r.runners or [])[:14]:
         if isinstance(_sr, dict):
@@ -830,15 +944,25 @@ def _slim_race_for_prompt(r, track: str) -> dict:
             _fm = _sr.get("form") or _sr.get("last_5_runs")
             _jk = _sr.get("jockey")
             _tr = _sr.get("trainer")
+            _src = _sr.get("price_source")
         else:
             _nm = getattr(_sr, "horse_name", None)
             _od = getattr(_sr, "odds_decimal", None)
             _fm = getattr(_sr, "form", None) or getattr(_sr, "last_5_runs", None)
             _jk = getattr(_sr, "jockey", None)
             _tr = getattr(_sr, "trainer", None)
+            _src = getattr(_sr, "price_source", None)
+        try:
+            _od = float(_od) if _od is not None else 0.0
+        except (TypeError, ValueError):
+            _od = 0.0
         _slim_runners.append({
-            "horse": _nm, "odds": _od, "form": _fm,
-            "jockey": _jk, "trainer": _tr,
+            "horse": _nm,
+            "odds": _od if _od > 1.0 else None,
+            "price": _src if _od > 1.0 else "none",
+            "form": _fm,
+            "jockey": _jk,
+            "trainer": _tr,
         })
     return {
         "track": getattr(r, "track", track),
@@ -2159,6 +2283,20 @@ class StrikeTips:
                         r for r in all_betway_races if track.lower() in r.track.lower()
                     ]
 
+                    if races and not _any_priced_runner(races):
+                        # A card with no price anywhere is not a market. Betway
+                        # lists the USA meetings and returns "SP" on every
+                        # runner, so without this the scan ran on an unpriced
+                        # field (and, before Dec-2026, on a fabricated flat
+                        # 5.0). TAB's fields sheet carries the forecast line.
+                        _sheet = await _races_from_tab_fields_pdf(track, today_iso)
+                        if _sheet:
+                            print(
+                                f"[TAB-PDF] {track}: Betway card carried no price; "
+                                f"using the fields sheet ({len(_sheet)} race(s))"
+                            )
+                            races = _sheet
+
                     if not races:
                         print(
                             f"[WARN] No Betway data for {track}. Falling back to TAB scraper..."
@@ -2265,6 +2403,7 @@ class StrikeTips:
                         _live = _live_odds_for(_prices, getattr(_run, "horse_name", ""))
                         if _live:
                             _run.odds_decimal = _live
+                            _run.price_source = "market"
                             _hydrated += 1
                 if _hydrated:
                     print(f"[ODDS] Hydrated {_hydrated} runner prices from the live snapshot for {track}")
@@ -2308,6 +2447,12 @@ class StrikeTips:
                 # fields (verdict/comments/pedigree/owner) stay on the HUD,
                 # out of the prompt. Slim card ≈ 60-70% smaller.
                 _slim_race = _slim_race_for_prompt(r, track)
+                _no_price = any(
+                    run.get("odds") is None for run in _slim_race.get("runners", [])
+                )
+                _all_unpriced = all(
+                    run.get("odds") is None for run in _slim_race.get("runners", [])
+                )
                 prompt = (
                     f"Analyze this single race for value: {json.dumps(_slim_race)}. "
                     f"Context: {track} Race {r.race_number}. {_dist_hint}"
@@ -2318,6 +2463,22 @@ class StrikeTips:
                     "'reasoning' (string, max 2 sentences). "
                     f"{{'race_number': {r.race_number}, 'summary': '...', 'value_bets': [...]}}"
                 )
+                if _no_price:
+                    # A null price means no market exists for that runner. The
+                    # model must not invent one (the old card handed it a flat
+                    # 5.0 and it dutifully found +30% edges).
+                    _price_rule = (
+                        " 'odds': null means NO market price exists for that "
+                        "runner. Never invent, estimate or assume a price; "
+                        "never emit a value_bet for a runner whose odds are "
+                        "null (too short a price is not a value bet)."
+                    )
+                    if _all_unpriced:
+                        _price_rule += (
+                            " This race has no prices at all: return an empty "
+                            "value_bets list and a form-only summary."
+                        )
+                    prompt += _price_rule
                 prompts.append(prompt)
 
             # Dispatch: date-scoped prompt cache first, then batched Groq
@@ -2456,6 +2617,46 @@ class StrikeTips:
                     insight.get("value_bets", []),
                     [run.horse_name for run in r.runners],
                 )
+                # No price, no edge. A selection on an unpriced runner is an
+                # opinion with no market to beat — and the old flat-5.0
+                # placeholder manufactured both at once (11 Dec 2026: 22 "value
+                # bets" at 5.0, two at +30%/+21.7% edge, on a card no book had
+                # priced). Runners keep their provenance so the report can say
+                # "forecast" rather than imply a live quote.
+                _runner_odds: Dict[str, float] = {}
+                _runner_sources: Dict[str, Optional[str]] = {}
+                for _run in r.runners or []:
+                    try:
+                        _o = float(getattr(_run, "odds_decimal", 0) or 0)
+                    except (TypeError, ValueError):
+                        _o = 0.0
+                    _k = _norm_horse(getattr(_run, "horse_name", ""))
+                    _runner_odds[_k] = _o
+                    _runner_sources[_k] = getattr(_run, "price_source", None)
+                _dropped_unpriced = [
+                    str(vb.get("horse") or vb.get("name") or "")
+                    for vb in _vbs
+                    if _runner_odds.get(
+                        _norm_horse(vb.get("horse") or vb.get("name") or ""), 0.0
+                    ) <= 1.0
+                ]
+                if _dropped_unpriced:
+                    print(
+                        f"[ODDS] {track} R{r.race_number}: dropped "
+                        f"{len(_dropped_unpriced)} selection(s) with no market "
+                        f"price: {', '.join(_dropped_unpriced)}"
+                    )
+                _vbs = [
+                    vb
+                    for vb in _vbs
+                    if _runner_odds.get(
+                        _norm_horse(vb.get("horse") or vb.get("name") or ""), 0.0
+                    ) > 1.0
+                ]
+                for vb in _vbs:
+                    _src = _runner_sources.get(_norm_horse(vb.get("horse") or ""))
+                    if _src:
+                        vb["price_source"] = _src
                 # Re-anchor selection odds on the live market price. Only when
                 # this race actually has snapshot coverage: a race we cannot
                 # price must not have its selections silently deleted.
@@ -2465,6 +2666,7 @@ class StrikeTips:
                 if _prices:
                     _vbs = _apply_live_odds(_vbs, _prices)
 
+                _priced_runners = [k for k, v in _runner_odds.items() if v > 1.0]
                 results.append(
                     {
                         "track": track,
@@ -2479,6 +2681,16 @@ class StrikeTips:
                         "distance": r.distance,
                         "condition": r.track_condition,
                         "runners": [run.horse_name for run in r.runners],
+                        # Empty and false when nobody priced the race: the
+                        # report says so instead of printing an odds column.
+                        "prices_available": bool(_priced_runners),
+                        "price_sources": sorted(
+                            {
+                                _runner_sources.get(k)
+                                for k in _priced_runners
+                                if _runner_sources.get(k)
+                            }
+                        ),
                         "value_bets": _vbs,
                         "ai_insight": insight.get("summary", analysis_result),
                     }
@@ -2605,11 +2817,16 @@ class StrikeTips:
                         else:
                             runner.form = extra
 
-                    # Override placeholder odds (5.0 = SP) with Computaform forecast odds
-                    if forecast and runner.odds_decimal in (0, 5.0):
+                    # Fill an unpriced runner from Computaform's forecast.
+                    # (Was ``in (0, 5.0)`` back when 5.0 stood in for "SP" —
+                    # that placeholder is gone, and a real 5.0 price must never
+                    # be overwritten by a forecast.)
+                    if forecast and float(runner.odds_decimal or 0) <= 1.0:
                         runner.odds_decimal = float(forecast)
+                        if not getattr(runner, "price_source", None):
+                            runner.price_source = "tab_forecast"
                         logger.debug(
-                            "[PDF] Overrode odds for %s: 5.0 → %.1f (Computaform Fcst)",
+                            "[PDF] Filled odds for %s: unpriced -> %.1f (Computaform Fcst)",
                             runner.horse_name, float(forecast),
                         )
 

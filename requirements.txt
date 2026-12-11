@@ -37,6 +37,11 @@ msgspec>=0.19.0
 browserforge>=1.0.0
 beautifulsoup4==4.14.3
 PyMuPDF==1.25.3
+# Second, independent PDF text extractor. The US TAB fields sheets are drawn
+# column-by-column: PyMuPDF's unsorted stream yields 0 races on a card that
+# parses to 9 when read in reading order, so a fallback extractor earns its
+# place (Dec-2026). Lazy import: harmless when PyMuPDF works.
+pypdf==7.3.1
 ddgs==9.11.4
 requests>=2.32.3,<2.33
 certifi==2026.10.19  # eMudhra/emSign CA incident (Oct-2026): pip/httpx must not trust revoked intermediates

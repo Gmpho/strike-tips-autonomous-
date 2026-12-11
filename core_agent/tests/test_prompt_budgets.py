@@ -58,7 +58,19 @@ def test_slim_shape_contract():
                                 "condition", "runners"}
     assert len(slim["runners"]) <= 14  # capped even for oversize fields
     for r in slim["runners"]:
-        assert set(r.keys()) == {"horse", "odds", "form", "jockey", "trainer"}
+        assert set(r.keys()) == {"horse", "odds", "price", "form", "jockey", "trainer"}
+        # Every fixture runner is priced, so nothing is nulled out here.
+        assert r["odds"] > 1.0
+
+
+def test_unpriced_runner_is_sent_as_null_not_a_number():
+    """The model must see "no price", not a fabricated one (Dec-2026)."""
+    race = _enriched_race(n_runners=3)
+    race.runners[1]["odds_decimal"] = 0.0
+    slim = st._slim_race_for_prompt(race, "vaal")
+    assert slim["runners"][1]["odds"] is None
+    assert slim["runners"][1]["price"] == "none"
+    assert slim["runners"][0]["odds"] > 1.0
 
 
 def test_slim_stays_in_budget():

@@ -32,6 +32,8 @@ interface Runner {
   rating?: number | null;
   claim?: string | null;
   star?: number | null;
+  /** 'tab_forecast' when the number is a morning-line estimate, not a live quote. */
+  price_source?: string | null;
 }
 interface Backer {
   handle: string | null;
@@ -546,7 +548,12 @@ export const PicksView: React.FC = () => {
                                         </div>
                                       )}
                                     </div>
-                                    <span className="text-slate-400 text-sm w-12 text-right shrink-0">{runner.odds}</span>
+                                    <span className="text-slate-400 text-sm w-12 text-right shrink-0">
+                                      {runner.odds}
+                                      {runner.price_source === 'tab_forecast' && (
+                                        <span className="block text-[9px] text-amber-500/80 leading-none mt-0.5">fcst</span>
+                                      )}
+                                    </span>
                                     {!locked && !race.is_finished && (
                                       <button
                                         onClick={() => submitPick(race, runner)}

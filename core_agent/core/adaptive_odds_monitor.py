@@ -708,9 +708,26 @@ def _merge_ro_into(betway_state: dict, ro_snapshot: dict):
                 if matches:
                     ro_horse = ro_match["horses"].get(matches[0])
                     fuzzy_horse_matches += 1
-            if ro_horse:
-                runner["ro_odds"] = ro_horse.get("odds")
-                runner["ro_bookmakers"] = ro_horse.get("ro_bookmakers", {})
+            if not ro_horse:
+                continue
+            ro_odds = ro_horse.get("odds") or ro_horse.get("odds_decimal") or 0
+            try:
+                ro_odds = float(ro_odds)
+            except (TypeError, ValueError):
+                ro_odds = 0.0
+            if ro_odds > 1.0:
+                try:
+                    current = float(runner.get("odds") or 0)
+                except (TypeError, ValueError):
+                    current = 0.0
+                # Additive only: never overwrite a real Betway/Betfair/SportyBet
+                # price. racing-odds fills the "no market" gap (USA SP runners)
+                # and carries provenance so the report can name the source.
+                if current <= 1.0:
+                    runner["odds"] = ro_odds
+                    runner["price_source"] = "racing-odds"
+                runner["ro_odds"] = ro_odds
+                runner["ro_bookmakers"] = ro_horse.get("ro_bookmakers") or ro_horse.get("bookmakers") or {}
 
     logger.info(
         "Racing-Odds merged into %d/%d Betway races (fuzzy horse matches: %d)",

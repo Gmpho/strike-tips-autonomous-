@@ -59,6 +59,14 @@ class ScrapedRunner:
     pedigree: Optional[str] = None
     owner: Optional[str] = None
     verdict: Optional[str] = None
+    # Provenance of ``odds_decimal`` (Dec-2026). A TAB fields-sheet price is a
+    # morning-line *forecast*, not a bookmaker's live market, and the report
+    # must never present the two as the same thing.
+    #   "betway" / "betfair" / "sportybet" -> live book price
+    #   "tab_forecast"                     -> TAB forecast betting line
+    #   "racing-odds"                      -> comparison-site live price
+    #   None                               -> no price exists (odds 0.0)
+    price_source: Optional[str] = None
 
 
 @dataclass

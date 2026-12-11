@@ -27,6 +27,19 @@ QUARANTINE_FILENAME = "telegram_blocked.json"
 QUARANTINE_TTL_SECS = 7 * 24 * 3600
 
 
+def _meeting_label(name: str) -> str:
+    """Report-facing meeting name ("Gulfstream_Park" -> "Gulfstream Park").
+
+    The manifest slug was printed raw, so a USA row read like a database key.
+    """
+    txt = str(name or "").replace("_", " ").strip()
+    if not txt:
+        return ""
+    return " ".join(
+        w if (w.isupper() and len(w) <= 3) else w.capitalize() for w in txt.split()
+    )
+
+
 def _analysis_unavailable_reason(races: List[Dict]) -> str:
     """Short, honest reason for a meeting with no insight and no value bets.
 
@@ -37,6 +50,11 @@ def _analysis_unavailable_reason(races: List[Dict]) -> str:
     """
     if not races:
         return "no races returned"
+    dicts = [r for r in races if isinstance(r, dict)]
+    if dicts and all(r.get("prices_available") is False for r in dicts):
+        # Dec-2026: a USA card can be read in full and still have no market.
+        # Say that, rather than blaming the model.
+        return "no prices yet"
     runners = 0
     dict_runners = 0
     priced = 0
@@ -456,12 +474,12 @@ class TelegramNotifier:
             # entirely, indistinguishable from "no value today" — the Europe
             # digest showed 1 of 5 meetings while the other 4 returned nothing.
             if vb_count > 0:
-                lines.append(f"\n📍 <b>{track.title()}</b> — {vb_count} selections")
+                lines.append(f"\n📍 <b>{_meeting_label(track)}</b> — {vb_count} selections")
             elif any(str(r.get("ai_insight") or "").strip() for r in races):
-                lines.append(f"\n📍 <b>{track.title()}</b> — no value found")
+                lines.append(f"\n📍 <b>{_meeting_label(track)}</b> — no value found")
             else:
                 lines.append(
-                    f"\n📍 <b>{track.title()}</b> — ⚠️ analysis unavailable "
+                    f"\n📍 <b>{_meeting_label(track)}</b> — ⚠️ analysis unavailable "
                     f"({_analysis_unavailable_reason(races)})"
                 )
             for race in races:
@@ -512,9 +530,16 @@ class TelegramNotifier:
                     _stake_note = (
                         f" | 📝 paper R{_staked_now:.2f}" if _staked_now > 0 else ""
                     )
+                    # A TAB "price" is the meeting's forecast line, not a book
+                    # quote. Say so, so nobody treats it as takeable.
+                    _price_note = (
+                        " <i>(forecast)</i>"
+                        if str(vb.get("price_source") or "") == "tab_forecast"
+                        else ""
+                    )
                     lines.append(
                         f"  R{race['race_number']}: {badge} {horse_name} @ {vb.get('odds_decimal', '?')} "
-                        f"(+{edge:.1f}%){_stake_note}"
+                        f"(+{edge:.1f}%){_price_note}{_stake_note}"
                     )
 
         lines.append("\n⚠️ Always bet responsibly.")
