@@ -786,8 +786,22 @@ async def run_odds_monitor():
     try:
         from core_agent.core.racing_hours import in_quiet_hours, sast_hour
         if in_quiet_hours(sast_hour()):
-            logger.info("Odds monitor quiet-hours skip")
-            return
+            # Don't stand down while the card still has live (unfinished)
+            # races — international/US meetings run past 23:00 SAST.
+            _live = False
+            try:
+                from core_agent.core.snapshot_cache import get_snapshot as _gs
+                _evs = (_gs() or {}).get("events") or {}
+                _live = any(
+                    isinstance(v, dict) and not v.get("isFinished")
+                    for v in _evs.values()
+                )
+            except Exception:
+                _live = False
+            if not _live:
+                logger.info("Odds monitor quiet-hours skip")
+                return
+            logger.info("Odds monitor quiet-hours: live races still on card, running")
     except Exception as _e:
         logger.debug("quiet-hours check skipped: %r", _e)
     # Meeting-aware skip (Oct-2026 cost work): dark days have no SA card,
