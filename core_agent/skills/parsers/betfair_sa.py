@@ -409,10 +409,17 @@ class BetfairSA:
             logger.info("Betfair SA: no markets found for country_filter=%s", self.country_filter)
             return {"events": {}, "count": 0}
 
+        # Cap per run: impersonated fetches are heavier than plain httpx and
+        # a 300+ market fan-out can stall the monitor cycle. The rolling cache
+        # fills the rest over subsequent cycles.
+        MAX_MARKETS_PER_RUN = 60
+        if len(market_ids) > MAX_MARKETS_PER_RUN:
+            logger.info("Betfair SA: capping market detail fetch to %d/%d (rolling cache fills rest)", MAX_MARKETS_PER_RUN, len(market_ids))
+            market_ids = market_ids[:MAX_MARKETS_PER_RUN]
         logger.debug("Betfair SA: fetching runner details for %d markets", len(market_ids))
 
         # 2. Fetch runner details per market (concurrent, bounded).
-        sem = asyncio.Semaphore(8)
+        sem = asyncio.Semaphore(6)
         tasks = [self._fetch_market(client, mid, headers, sem) for mid in market_ids]
         market_results = await asyncio.gather(*tasks)
 
