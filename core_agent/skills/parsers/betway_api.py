@@ -343,6 +343,80 @@ def _load_daily_cache() -> Optional[Dict[str, Any]]:
     return payload if isinstance(payload, dict) and payload.get("regions") else None
 
 
+# Last-resort published card (11 Dec 2026). Betway can refuse Modal's egress
+# for a whole day while the Worker's HUD-traffic refresh keeps landing 200s
+# from a South African colo. Before this, a refused cycle returned
+# ``events: {}`` and blanked the HUD even though KV held a good card from
+# another writer. Reading that card back (marked stale) is always better than
+# publishing nothing; the sanitizer still drops finished/overdue races.
+EDGE_SNAPSHOT_KEYS = ("odds:full_snapshot", "odds:full_snapshot_home")
+
+
+async def _edge_snapshot_card() -> Optional[Dict[str, Any]]:
+    """Newest non-empty card published to Worker KV, or None.
+
+    Keys are read over the Cloudflare REST API (``cf_kv``), not
+    ``*.workers.dev``: Modal's colo frequently gets a Cloudflare 403 from the
+    Worker hostname while ``api.cloudflare.com`` answers fine.
+
+    Returns a *copy* shaped like ``get_snapshot_format`` output with
+    ``fetch_ok: False`` and ``stale: True`` — the feed really is down, the
+    card is just the last thing that was true.
+    """
+    try:
+        from core_agent.core import cf_kv
+    except Exception:  # pragma: no cover - partial installs
+        return None
+    if not cf_kv.configured():
+        global _KV_UNCONFIGURED_LOGGED
+        if not _KV_UNCONFIGURED_LOGGED:
+            _KV_UNCONFIGURED_LOGGED = True
+            logger.warning(
+                "Edge snapshot fallback DISABLED: EDGE_KV_ACCOUNT_ID / "
+                "EDGE_KV_API_TOKEN are not set in this container."
+            )
+        return None
+
+    from core_agent.core.worker_snapshot import _stamp
+
+    best: Optional[Dict[str, Any]] = None
+    best_ts = 0.0
+    for key in EDGE_SNAPSHOT_KEYS:
+        snap = await cf_kv.kv_get_json(key)
+        if not isinstance(snap, dict):
+            continue
+        events = snap.get("events")
+        if not isinstance(events, dict) or not events:
+            continue
+        ts = _stamp(snap.get("timestamp"))
+        if best is None or ts >= best_ts:
+            best, best_ts = snap, ts
+    if best is None:
+        return None
+
+    events = {
+        str(eid): dict(event)
+        for eid, event in (best.get("events") or {}).items()
+        if isinstance(event, dict) and not event.get("isFinished")
+    }
+    if not events:
+        return None
+    card = dict(best)
+    card["events"] = events
+    card["count"] = len(events)
+    card["fetch_ok"] = False
+    card["stale"] = True
+    card["stale_since"] = best.get("timestamp") or datetime.now().isoformat()
+    card["recovered_from"] = "kv_snapshot"
+    logger.warning(
+        "Betway refused this colo — serving the last published KV card "
+        "(%d race(s), stamped %s) instead of an empty dashboard",
+        len(events),
+        best.get("timestamp") or "unknown",
+    )
+    return card
+
+
 def _load_refresh_state() -> Dict[str, float]:
     """Last-successful-fetch epoch per event id (disk-backed, best effort).
 
@@ -1466,8 +1540,19 @@ class BetwayAPI:
         """
         raw = await self.fetch_racing_data()
         if raw.get("status") == "error":
+            fetch_error = str(raw.get("error", "unknown"))[:200]
+            # Never publish ``events: {}`` while a good card is still readable:
+            # the KV copy was written by whichever writer Betway did accept.
+            try:
+                fallback = await _edge_snapshot_card()
+            except Exception as exc:  # pragma: no cover - best effort
+                logger.debug("Edge snapshot fallback skipped: %s", exc)
+                fallback = None
+            if fallback:
+                fallback["fetch_error"] = fetch_error
+                return fallback
             return {"events": {}, "count": 0, "fetch_ok": False,
-                    "fetch_error": str(raw.get("error", "unknown"))[:200]}
+                    "fetch_error": fetch_error}
 
         events = {}
         for det in raw.get("details", []):

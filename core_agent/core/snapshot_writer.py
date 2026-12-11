@@ -534,6 +534,33 @@ def carry_forward_prices(clean: Dict[str, Any], path: Any = None) -> Dict[str, A
     return clean
 
 
+def _incumbent_live_events(path: Any = None) -> Dict[str, Any]:
+    """Still-current races from the file on disk, or ``{}``.
+
+    Used by the empty-card guard: a writer whose fetch failed must not replace
+    a good card with ``events: {}``. Re-sanitising the incumbent means races
+    that genuinely finished/expired are still dropped, so this can never keep
+    an old meeting alive — it only stops a *sudden* empty write from blanking
+    a live card (11 Dec 2026: a refused Betway cycle emptied the HUD while the
+    same races were still to jump).
+    """
+    path = path or MARKET_SNAPSHOT_PATH
+    try:
+        with open(path) as f:
+            prev = json.load(f)
+    except Exception:
+        return {}
+    events = prev.get("events") if isinstance(prev, dict) else None
+    if not isinstance(events, dict) or not events:
+        return {}
+    try:
+        return sanitize_snapshot(
+            {"events": events}, source=str(prev.get("snapshot_source") or "unknown")
+        )["events"]
+    except Exception:  # pragma: no cover - defensive
+        return {}
+
+
 def write_market_snapshot(
     state: Dict[str, Any],
     *,
@@ -584,6 +611,42 @@ def write_market_snapshot(
             clean["count"] = len(deduped)
     except Exception as exc:  # pragma: no cover - defensive
         logger.debug("Post-merge dedupe skipped: %s", exc)
+
+    # Empty-card guard: an empty payload must never overwrite a card whose
+    # races are still current. The merge above normally restores them, so the
+    # guard's real job is to *label* the result: a total fetch failure that
+    # reuses the previous card must publish ``stale`` (and its real age) rather
+    # than pass the old races off as a live cycle. When the incumbent is
+    # genuinely finished the sanitizer returns nothing and the empty write
+    # goes through as before (11 Dec 2026: a refused cycle blanked the HUD).
+    incoming_events = state.get("events") if isinstance(state, dict) else None
+    if not (incoming_events or {}):
+        try:
+            info = _last_write_info(path)
+        except Exception:  # pragma: no cover - defensive
+            info = {}
+        recent = float(info.get("mtime") or 0.0)
+        recovered = clean.get("events") or {}
+        if not recovered and recent and time.time() - recent < 18 * 3600:
+            recovered = _incumbent_live_events(path)
+        if recovered:
+            clean["events"] = recovered
+            clean["count"] = len(recovered)
+            clean["stale"] = True
+            if not clean.get("stale_since"):
+                incumbent_ts = float(info.get("timestamp") or 0.0)
+                clean["stale_since"] = (
+                    datetime.fromtimestamp(incumbent_ts).isoformat()
+                    if incumbent_ts > 0.0
+                    else datetime.now().isoformat()
+                )
+            clean["recovered_from"] = "previous_card"
+            logger.warning(
+                "Empty-card guard: %s produced 0 races while %d incumbent "
+                "race(s) are still live — publishing them marked stale",
+                source,
+                len(recovered),
+            )
 
     if source in ("scheduler_scan", "daily_scan"):
         try:
