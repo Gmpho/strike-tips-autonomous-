@@ -21,8 +21,17 @@ from core_agent.core.snapshot_writer import sanitize_snapshot
 from core_agent.skills.parsers import betway_api as bw
 
 
-def _future_t(minutes=90):
-    return (datetime.now(timezone.utc) + timedelta(minutes=minutes)).strftime("%H:%M")
+def _future_t(minutes=90, base=None):
+    """Future off-time in the card's clock.
+
+    ``t`` is UTC wall-clock with no date, so a "90 minutes from now" built
+    from the SAST host clock is read as UTC and, after ~20:00 UTC, correctly
+    deferred to tomorrow's card. Tests that go through the card gate pass the
+    pinned ``card_clock``.
+    """
+    if base is None:
+        base = datetime.now(timezone.utc).replace(tzinfo=None)
+    return (base + timedelta(minutes=minutes)).strftime("%H:%M")
 
 
 def test_daily_ids_empty_when_cache_is_stale(tmp_path, monkeypatch):
@@ -53,14 +62,15 @@ def test_daily_ids_missing_cache_is_empty(tmp_path, monkeypatch):
     assert bw.daily_event_ids() == set()
 
 
-def test_races_absent_from_todays_card_are_dropped(monkeypatch):
+def test_races_absent_from_todays_card_are_dropped(monkeypatch, card_clock):
     monkeypatch.setattr(bw, "daily_event_ids", lambda *a, **k: {101, 102})
     state = {
         "events": {
-            "101": {"en": "UK and Ireland: Huntingdon", "t": _future_t()},
-            "102": {"en": "USA: Zia Park", "t": _future_t()},
+            "101": {"en": "UK and Ireland: Huntingdon", "t": _future_t(base=card_clock)},
+            "102": {"en": "USA: Zia Park", "t": _future_t(base=card_clock)},
             # Saturday's Scottsville card — same wall clock, different day.
-            "999": {"en": "South Africa: Scottsville", "raceNumber": 2, "t": _future_t()},
+            "999": {"en": "South Africa: Scottsville", "raceNumber": 2,
+                    "t": _future_t(base=card_clock)},
         }
     }
     out = mon._drop_stale_card_entries(state)
@@ -107,11 +117,11 @@ def test_carried_forward_betfair_row_from_tomorrow_is_dropped(monkeypatch):
     assert out["events"] == {}
 
 
-def test_unavailable_daily_list_never_empties_the_card(monkeypatch):
+def test_unavailable_daily_list_never_empties_the_card(monkeypatch, card_clock):
     monkeypatch.setattr(bw, "daily_event_ids", lambda *a, **k: set())
     # No card at all — not even a stale one — is no evidence against any race.
     monkeypatch.setattr(bw, "daily_event_days_any_age", lambda *a, **k: {})
-    state = {"events": {"101": {"en": "USA: Zia Park", "t": _future_t()}}}
+    state = {"events": {"101": {"en": "USA: Zia Park", "t": _future_t(base=card_clock)}}}
     out = mon._drop_stale_card_entries(state)
     assert set(out["events"]) == {"101"}
 

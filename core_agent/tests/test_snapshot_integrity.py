@@ -147,24 +147,35 @@ def test_set_snapshot_prefers_producer_source(tmp_path, monkeypatch):
 # ── Writer source priority ────────────────────────────────────────────────
 
 
-def _live_event(offset_minutes: float = 120.0):
-    future = datetime.now() + timedelta(minutes=offset_minutes)
-    return {"en": "Vaal", "raceNumber": 1, "t": future.strftime("%H:%M")}
+def _live_event(base, race_number: int = 1, offset_minutes: float = 120.0):
+    """A race still to come, in the card's own clock (UTC wall time).
+
+    Distinct race numbers matter: ``_dedupe_races`` collapses events that
+    share a track + race number, so two "Vaal R1" fixtures are one race by
+    definition (11 Dec 2026).
+    """
+    future = base + timedelta(minutes=offset_minutes)
+    return {"en": "Vaal", "raceNumber": race_number, "t": future.strftime("%H:%M")}
 
 
-def test_scan_write_does_not_clobber_fresher_monitor_file(tmp_path, monkeypatch):
+def test_scan_write_does_not_clobber_fresher_monitor_file(
+    tmp_path, monkeypatch, card_clock
+):
     """The morning race: a scan payload must not overwrite the live monitor file."""
     path = tmp_path / "market_snapshot_latest.json"
     monkeypatch.setattr(snapshot_writer, "MARKET_SNAPSHOT_PATH", path)
 
-    monitor_state = {"events": {"m1": _live_event()}, "snapshot_source": "monitor"}
+    monitor_state = {
+        "events": {"m1": _live_event(card_clock, 1)},
+        "snapshot_source": "monitor",
+    }
     written = snapshot_writer.write_market_snapshot(monitor_state, source="monitor")
     assert path.exists()
     monitor_ts = json.loads(path.read_text())["timestamp"]
 
     older_payload = {
-        "events": {"s1": _live_event()},
-        "timestamp": (datetime.now() - timedelta(minutes=30)).isoformat(),
+        "events": {"s1": _live_event(card_clock, 2)},
+        "timestamp": (card_clock - timedelta(minutes=30)).isoformat(),
     }
     out = snapshot_writer.write_market_snapshot(
         older_payload, source="scheduler_scan", path=path
@@ -178,19 +189,19 @@ def test_scan_write_does_not_clobber_fresher_monitor_file(tmp_path, monkeypatch)
     assert set(current["events"]) == {"m1"}
 
 
-def test_scan_write_wins_when_monitor_file_is_stale(tmp_path, monkeypatch):
+def test_scan_write_wins_when_monitor_file_is_stale(tmp_path, monkeypatch, card_clock):
     """Fallback path: an old monitor file yields to a fresh scan payload."""
     path = tmp_path / "market_snapshot_latest.json"
     monkeypatch.setattr(snapshot_writer, "MARKET_SNAPSHOT_PATH", path)
 
     stale_monitor = {
-        "events": {"m1": _live_event()},
+        "events": {"m1": _live_event(card_clock, 1)},
         "snapshot_source": "monitor",
-        "timestamp": (datetime.now() - timedelta(hours=5)).isoformat(),
+        "timestamp": (card_clock - timedelta(hours=5)).isoformat(),
     }
     path.write_text(json.dumps(stale_monitor))
 
-    fresh = {"events": {"s1": _live_event()}}
+    fresh = {"events": {"s1": _live_event(card_clock, 2)}}
     out = snapshot_writer.write_market_snapshot(
         fresh, source="scheduler_scan", path=path
     )
@@ -201,17 +212,17 @@ def test_scan_write_wins_when_monitor_file_is_stale(tmp_path, monkeypatch):
     assert set(out["events"]) == {"m1", "s1"}
 
 
-def test_monitor_write_never_blocked(tmp_path, monkeypatch):
+def test_monitor_write_never_blocked(tmp_path, monkeypatch, card_clock):
     """The live writer always persists, whatever the file holds."""
     path = tmp_path / "market_snapshot_latest.json"
     monkeypatch.setattr(snapshot_writer, "MARKET_SNAPSHOT_PATH", path)
     path.write_text(json.dumps({
-        "events": {"s1": _live_event()},
+        "events": {"s1": _live_event(card_clock, 2)},
         "snapshot_source": "scheduler_scan",
-        "timestamp": datetime.now().isoformat(),
+        "timestamp": card_clock.isoformat(),
     }))
     out = snapshot_writer.write_market_snapshot(
-        {"events": {"m1": _live_event()}}, source="monitor", path=path
+        {"events": {"m1": _live_event(card_clock, 1)}}, source="monitor", path=path
     )
     current = json.loads(path.read_text())
     assert current["snapshot_source"] == "monitor"
@@ -367,16 +378,19 @@ def _write_cache(path, events):
 # ── Modal volume reload (cross-container visibility, Sep-2026) ───────────────
 
 
-def _write_snapshot_file(path, source="monitor"):
-    # A race ~30 min from now survives the off-time closer's pruning.
-    # Naive local (the closer compares against naive datetime.now()).
-    t = (datetime.now() + timedelta(minutes=30)).strftime("%H:%M")
+def _write_snapshot_file(path, source="monitor", base=None):
+    # A race ~30 min from now survives the off-time closer's pruning. ``base``
+    # is the pinned card clock: a naive local (SAST) "30 min from now" is read
+    # as UTC and deferred to tomorrow's card after ~21:30 SAST.
+    base = base or datetime.now()
+    t = (base + timedelta(minutes=30)).strftime("%H:%M")
     path.write_text(
         json.dumps(
             {
                 "events": {"a": {"en": "Vaal", "raceNumber": 1, "t": t}},
                 "count": 1,
-                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "timestamp": (base if base.tzinfo else base.replace(
+                    tzinfo=timezone.utc)).isoformat(),
                 "snapshot_source": source,
             }
         )
@@ -406,7 +420,7 @@ async def _run_one_refresh_cycle():
 
 
 @pytest.mark.asyncio
-async def test_disk_refresh_loop_reloads_modal_volume(tmp_path, monkeypatch):
+async def test_disk_refresh_loop_reloads_modal_volume(tmp_path, monkeypatch, card_clock):
     """The web container's volume mount caches the startup view.
 
     disk_refresh_loop must call volume.reload() before stat, or the monitor
@@ -433,7 +447,7 @@ async def test_disk_refresh_loop_reloads_modal_volume(tmp_path, monkeypatch):
     monkeypatch.setenv("MODAL_TASK_ID", "test-task")  # simulate Modal runtime
 
     snap = tmp_path / "market_snapshot_latest.json"
-    _write_snapshot_file(snap)
+    _write_snapshot_file(snap, base=card_clock)
     monkeypatch.setattr(snapshot_cache, "MARKET_SNAPSHOT_PATH", snap)
     monkeypatch.setattr(snapshot_cache, "_last_disk_mtime", 0.0)
 
@@ -489,7 +503,9 @@ async def test_volume_reload_prefers_async_form(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_disk_refresh_loop_falls_back_to_local_stat(tmp_path, monkeypatch):
+async def test_disk_refresh_loop_falls_back_to_local_stat(
+    tmp_path, monkeypatch, card_clock
+):
     """Outside Modal (no modal module/token) the loop still refreshes from
     the local mount — docker-compose and same-container writers — and the
     volume lookup backs off instead of retrying every cycle."""
@@ -502,7 +518,7 @@ async def test_disk_refresh_loop_falls_back_to_local_stat(tmp_path, monkeypatch)
     monkeypatch.setitem(sys.modules, "modal", None)  # `import modal` fails
 
     snap = tmp_path / "market_snapshot_latest.json"
-    _write_snapshot_file(snap)
+    _write_snapshot_file(snap, base=card_clock)
     monkeypatch.setattr(snapshot_cache, "MARKET_SNAPSHOT_PATH", snap)
     monkeypatch.setattr(snapshot_cache, "_last_disk_mtime", 0.0)
 

@@ -34,8 +34,12 @@ def _isolated_race_registry(tmp_path, monkeypatch):
     monkeypatch.setattr(snapshot_writer, "RACE_REGISTRY_PATH", tmp_path / "registry.json")
 
 
-def _future_hhmm(minutes=90):
-    return (datetime.now() + timedelta(minutes=minutes)).strftime("%H:%M")
+_DEFAULT_OFF_UTC = "14:00"  # only read by the pruner; tests that go through it pass ``at=``
+
+
+def _future_hhmm(base, minutes=90):
+    """Future off-time in the card's clock (UTC), never the host's SAST clock."""
+    return (base + timedelta(minutes=minutes)).strftime("%H:%M")
 
 
 def _snapshot(events, source=None):
@@ -45,28 +49,33 @@ def _snapshot(events, source=None):
     return out
 
 
-def _race(runners, course="Vaal", number=1):
+def _race(runners, course="Vaal", number=1, at=None):
     return {"en": course, "course": course, "raceNumber": number,
-            "t": _future_hhmm(), "runners": runners}
+            "t": _future_hhmm(at) if at is not None else _DEFAULT_OFF_UTC,
+            "runners": runners}
 
 
 # ── 1. Monitor card is authoritative over scan writers ──────────────────────
 
 
-def test_scan_write_skipped_while_monitor_card_is_fresh(tmp_path, monkeypatch):
+def test_scan_write_skipped_while_monitor_card_is_fresh(
+    tmp_path, monkeypatch, card_clock
+):
     """A later-running scan must not clobber a fresh, priced monitor card."""
     path = tmp_path / "market_snapshot_latest.json"
     monkeypatch.setattr(snapshot_writer, "MARKET_SNAPSHOT_PATH", path)
 
     snapshot_writer.write_market_snapshot(
-        _snapshot({"m1": _race([{"name": "A", "odds": 4.5}])}, "monitor"),
+        _snapshot({"m1": _race([{"name": "A", "odds": 4.5}], at=card_clock)}, "monitor"),
         source="monitor",
         path=path,
     )
     before = path.read_text()
 
     out = snapshot_writer.write_market_snapshot(
-        _snapshot({"s1": _race([{"name": "B", "odds": "SP"}], number=2)}),
+        _snapshot(
+            {"s1": _race([{"name": "B", "odds": "SP"}], number=2, at=card_clock)}
+        ),
         source="scheduler_scan",
         path=path,
     )
@@ -76,18 +85,20 @@ def test_scan_write_skipped_while_monitor_card_is_fresh(tmp_path, monkeypatch):
     assert {"m1", "s1"} <= set(out["events"])
 
 
-def test_scan_write_takes_over_once_monitor_card_ages_out(tmp_path, monkeypatch):
+def test_scan_write_takes_over_once_monitor_card_ages_out(
+    tmp_path, monkeypatch, card_clock
+):
     """A dead monitor cannot freeze the card forever."""
     path = tmp_path / "market_snapshot_latest.json"
     monkeypatch.setattr(snapshot_writer, "MARKET_SNAPSHOT_PATH", path)
     path.write_text(json.dumps({
-        "events": {"m1": _race([{"name": "A", "odds": 4.5}])},
+        "events": {"m1": _race([{"name": "A", "odds": 4.5}], at=card_clock)},
         "snapshot_source": "monitor",
-        "timestamp": (datetime.now() - timedelta(hours=2)).isoformat(),
+        "timestamp": (card_clock - timedelta(hours=2)).isoformat(),
     }))
 
     snapshot_writer.write_market_snapshot(
-        _snapshot({"s1": _race([{"name": "B", "odds": 2.1}], number=2)}),
+        _snapshot({"s1": _race([{"name": "B", "odds": 2.1}], number=2, at=card_clock)}),
         source="scheduler_scan",
         path=path,
     )

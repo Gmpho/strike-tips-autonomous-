@@ -141,8 +141,15 @@ async def test_event_without_a_start_time_is_always_fetched(monkeypatch, tmp_pat
 
 
 @pytest.mark.asyncio
-async def test_failed_event_is_retried_next_cycle(monkeypatch, tmp_path):
-    """A 403 must not park the race for 25 minutes."""
+async def test_failed_event_is_retried_next_cycle(monkeypatch, tmp_path, card_clock):
+    """A 403 must not park the race for 25 minutes.
+
+    ``card_clock`` matters: the fixture's race is 8h out, and Betway's
+    GetDaily day check compares its ``expectedStartEpoch`` to "today" in SAST.
+    Built from the host clock after 16:00 SAST that instant is already
+    tomorrow, so the row was (correctly) dropped and this test failed every
+    evening — 11 Dec 2026.
+    """
     api, calls = _install(
         monkeypatch, tmp_path, [(1, 8 * 3600)], fail_ids={1}
     )
