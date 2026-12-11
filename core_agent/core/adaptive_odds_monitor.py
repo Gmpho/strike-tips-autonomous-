@@ -170,6 +170,10 @@ SOURCE_PHASE_TIMEOUT_SECS = 480
 # The edge cron parks SportyBet prices here; Modal cannot reach the Worker
 # itself (error 1010 from workers.dev) but can reach api.cloudflare.com.
 SPORTYBET_KV_KEY = "sportybet:prices:v1"
+# Betfair SA form (gear/age/owner/claims) — same edge-KV pattern. The
+# monitor also falls back to direct fetch with browser impersonation because
+# exchange.betfairsa.co.za returns a CF challenge to plain datacenter httpx.
+BETFAIR_FORM_KV_KEY = "betfair:form:v1"
 FALLBACK_SNAPSHOT_TTL_SECS = 120
 # A repeated failed refresh must not pin a stale price table to the card
 # forever: after this age the fallback reports "no prices" instead. Matches
@@ -2216,6 +2220,31 @@ class AdaptiveOddsMonitor:
         3. Never raises — an empty snapshot makes the merge a no-op.
         """
         empty = {"events": {}, "count": 0}
+        # Prefer an edge-fetched form snapshot (Cloudflare egress) when present.
+        # The Betfair JSON API is CF-challenged on Modal datacenter egress.
+        if _cf_kv is not None and _cf_kv.configured():
+            try:
+                data = await _cf_kv.kv_get_json(BETFAIR_FORM_KV_KEY)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("Betfair SA KV read failed: %s", exc)
+                data = None
+            if isinstance(data, dict) and data.get("events"):
+                events = data["events"]
+                if isinstance(events, dict) and events:
+                    logger.info("Betfair SA: using edge-KV form (%d market(s))", len(events))
+                    # Still upsert into the local rolling cache so replay works
+                    # if KV goes stale later in the day.
+                    cache = self._load_bf_cache()
+                    now_ts = datetime.now().timestamp()
+                    fresh = {
+                        mid: {**ev, "_bf_cached_at": now_ts}
+                        for mid, ev in events.items()
+                        if isinstance(ev, dict)
+                    }
+                    cache.update(fresh)
+                    cache = self._prune_bf_events(cache)
+                    self._save_bf_cache(cache)
+                    return {"events": fresh, "count": len(fresh), "cached_count": len(cache), "source": "edge-kv"}
         try:
             form = await self.betfair.get_form_format()
         except Exception as e:

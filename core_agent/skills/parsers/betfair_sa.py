@@ -286,6 +286,57 @@ class BetfairSA:
         self.time_ranges = time_ranges if time_ranges is not None else _TIME_RANGES
         self.cache_dir = cache_dir or (DATA_DIR / "betfair_form")
         os.makedirs(self.cache_dir, exist_ok=True)
+        # Plain httpx is challenged by Cloudflare on Modal datacenter egress.
+        # After the first challenge we switch to browser impersonation for the
+        # rest of this run (same host/endpoint, same answer either way).
+        self._prefer_impersonation = False
+
+    async def _get_json(self, client, url: str, headers: dict) -> Optional[Any]:
+        """Fetch JSON, falling back to browser impersonation on CF challenge."""
+        if not self._prefer_impersonation:
+            try:
+                resp = await client.get(url, headers=headers)
+                if resp.status_code == 200:
+                    ct = (resp.headers.get("content-type") or "").lower()
+                    body = resp.text or ""
+                    if "json" in ct or body.lstrip().startswith(("[", "{")):
+                        return resp.json()
+                # 403/challenge/520 -> impersonate.
+                if resp.status_code in (403, 429, 503, 520):
+                    self._prefer_impersonation = True
+                    logger.info(
+                        "Betfair SA: Cloudflare challenge (HTTP %s) on %s — switching to impersonated fetch",
+                        resp.status_code, url,
+                    )
+            except Exception as e:
+                logger.debug("Betfair SA plain fetch failed for %s: %s", url, e)
+        # Fallback: browser impersonation (passes CF challenge that blocks
+        # datacenter httpx). scrapling is in the prod image; curl_cffi is the
+        # lighter fallback.
+        try:
+            from scrapling.fetchers import Fetcher
+
+            page = await asyncio.to_thread(
+                Fetcher.get, url, impersonate="chrome131", timeout=30
+            )
+            body = page.body if page and getattr(page, "body", None) else b""
+            status = getattr(page, "status", 0) or 0
+            if status == 200 and body:
+                return json.loads(body)
+            logger.debug("Betfair SA scrapling fetch %s -> HTTP %s (%s bytes)", url, status, len(body))
+        except Exception as e:
+            logger.debug("Betfair SA scrapling fetch failed for %s: %s", url, e)
+        try:
+            from curl_cffi.requests import AsyncSession
+
+            async with AsyncSession(impersonate="chrome131", timeout=30) as session:
+                resp = await session.get(url, headers=headers)
+                if resp.status_code == 200:
+                    return resp.json()
+                logger.debug("Betfair SA curl_cffi fetch %s -> HTTP %s", url, resp.status_code)
+        except Exception as e:
+            logger.debug("Betfair SA curl_cffi fetch failed for %s: %s", url, e)
+        return None
 
     async def get_form_format(self) -> Dict[str, Any]:
         """Return form data in the flat snapshot shape used by the merge.
@@ -318,11 +369,9 @@ class BetfairSA:
         for tr in self.time_ranges:
             try:
                 url = f"{BASE_URL}/api/horse-racing/7/all?timeRange={tr}"
-                resp = await client.get(url, headers=headers)
-                resp.raise_for_status()
-                raw = resp.json()
+                raw = await self._get_json(client, url, headers)
                 if not isinstance(raw, list):
-                    logger.debug("Betfair SA timeRange=%s: non-list response, skipping", tr)
+                    logger.debug("Betfair SA timeRange=%s: no usable response, skipping", tr)
                     continue
                 groups = raw
             except Exception as e:
@@ -469,14 +518,14 @@ class BetfairSA:
         for attempt in range(3):
             try:
                 async with sem:
-                    resp = await client.get(url, headers=headers)
-                if resp.status_code == 200:
-                    return market_id, resp.json()
-                logger.debug("Betfair SA market %s -> HTTP %d", market_id, resp.status_code)
+                    data = await self._get_json(client, url, headers)
+                if isinstance(data, dict):
+                    return market_id, data
+                logger.debug("Betfair SA market %s -> no usable response", market_id)
             except Exception as e:
                 logger.debug("Betfair SA market %s attempt %d failed: %s", market_id, attempt + 1, e)
-                if attempt < len(backoff):
-                    await asyncio.sleep(backoff[attempt])
+            if attempt < len(backoff):
+                await asyncio.sleep(backoff[attempt])
         logger.info("Betfair SA market %s: all attempts failed -- skipping", market_id)
         return market_id, None
 
