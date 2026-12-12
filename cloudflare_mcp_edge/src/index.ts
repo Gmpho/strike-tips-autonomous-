@@ -7,6 +7,7 @@ import { racingKnowledge, searchKnowledge, getKnowledge, getTrackKnowledge, list
 import { cronFetchBetway, cronFetchSportyBet, RAW_CURSOR_KEY, RAW_SLOTS } from "./betway-cron";
 import { createTrafficFetcher } from "./betway-traffic";
 import { BETFAIR_FORM_KEY, cronFetchBetfairForm } from "./betfair-form";
+import { RACING_ODDS_KEY, cronFetchRacingOdds } from "./racing-odds";
 
 // The cron's colo is refused by Betway; HUD requests arrive at a colo that
 // answers 200. Refresh from that traffic instead, in the background.
@@ -24,6 +25,17 @@ const triggerBetfairFormFetch = createTrafficFetcher({
     return { ok: r.ok, daily: 0, fetched: r.fetched, failed: r.failed, slots: [], next: r.cursor };
   },
   log: (line) => console.log(line.replace("betway-traffic-fetch", "betfair-form-fetch")),
+  minGapMs: 5 * 60_000,
+});
+
+// Racing-Odds.com answers Modal with a bare 403, so its racecards ride the same
+// edge bridge. The cron carries its own 10-minute throttle.
+const triggerRacingOddsFetch = createTrafficFetcher({
+  fetchBetway: async (env) => {
+    const r = await cronFetchRacingOdds(env);
+    return { ok: r.ok, daily: 0, fetched: r.details, failed: 0, slots: [], next: r.cursor };
+  },
+  log: (line) => console.log(line.replace("betway-traffic-fetch", "racing-odds-fetch")),
   minGapMs: 5 * 60_000,
 });
 
@@ -534,6 +546,7 @@ async function handleGET(request: Request, url: URL, env: Env, ctx?: ExecutionCo
         );
         triggerBetwayTrafficFetch(env, ctx, colo);
         triggerBetfairFormFetch(env, ctx, colo);
+        triggerRacingOddsFetch(env, ctx, colo);
       }
       if (!full) return json({ note: "No snapshot available" });
       try {
@@ -570,6 +583,37 @@ async function handleGET(request: Request, url: URL, env: Env, ctx?: ExecutionCo
       // Raw bridge payload; Modal parses it with BetfairSA._parse_market.
       const raw = await env.ODDS_KV.get(BETFAIR_FORM_KEY, "text");
       if (!raw) return json({ note: "No Betfair form snapshot" });
+      return new Response(raw, {
+        headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
+      });
+    }
+
+    if (path === "/api/racing-odds/pages") {
+      // Same bridge, HTML payloads. Return the manifest by default so the
+      // ~800 KB of racecards only travels when asked for explicitly.
+      const raw = await env.ODDS_KV.get(RACING_ODDS_KEY, "text");
+      if (!raw) return json({ note: "No racing-odds snapshot" });
+      if (url.searchParams.get("full") !== "1") {
+        try {
+          const parsed = JSON.parse(raw) as {
+            ts?: string;
+            pages?: Record<string, string>;
+            cursor?: number;
+            error?: string;
+          };
+          const pages = parsed.pages || {};
+          return json({
+            ts: parsed.ts || null,
+            cursor: parsed.cursor ?? null,
+            error: parsed.error ?? null,
+            count: Object.keys(pages).length,
+            paths: Object.keys(pages).slice(0, 40),
+            bytes: Object.values(pages).reduce((n, p) => n + p.length, 0),
+          });
+        } catch {
+          return json({ note: "Unparsable racing-odds snapshot" });
+        }
+      }
       return new Response(raw, {
         headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
       });
@@ -1023,6 +1067,12 @@ export default {
       cronFetchBetfairForm(env)
         .then((r) => console.log("betfair-form-cron", JSON.stringify(r)))
         .catch((e) => console.error("betfair-form-cron failed", String(e))),
+    );
+    // Racing-Odds.com: the US card's only price source; own 10-minute throttle.
+    ctx.waitUntil(
+      cronFetchRacingOdds(env)
+        .then((r) => console.log("racing-odds-cron", JSON.stringify(r)))
+        .catch((e) => console.error("racing-odds-cron failed", String(e))),
     );
   },
 };
