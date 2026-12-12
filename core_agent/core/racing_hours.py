@@ -22,7 +22,15 @@ QUIET_END_HOUR = 5     # 05:00 SAST: monitors resume
 # empty from 01:00 until 07:00 SAST. A dark day needs no such grace: the
 # monitor writes a fresh empty card on its first cycle and stands down again.
 # 90 minutes is ~a sixth of a racing day and still 18x the cron cadence.
-DARK_DAY_MAX_AGE_SECS = 90 * 60
+#
+# Dec-2026: 90 minutes was still catastrophic in the other direction. On
+# Saturday 12 Dec every upstream (Betway, Betfair, SportyBet, racing-odds)
+# refused Modal's egress at 07:02 SAST, the cycle wrote an empty but
+# "successful" card, and the gate then starved the board until 08:32 SAST on a
+# day with 390 priced races. 20 minutes is still far longer than the 5-minute
+# cadence (a genuine dark day costs ~3 cycles/hour, not 12) while a broken
+# source wave recovers within one punter-visible pause.
+DARK_DAY_MAX_AGE_SECS = 20 * 60
 
 
 def in_quiet_hours(hour: int) -> bool:

@@ -1164,6 +1164,22 @@ class BetwayAPI:
             except Exception as exc:  # pragma: no cover - best effort
                 logger.debug("Edge-KV daily KV fallback failed: %s", exc)
         if isinstance(data, dict) and data.get("regions"):
+            # Never re-stamp a card whose every race is from an earlier SAST
+            # day. The Worker KV daily key can hold yesterday's list (the edge
+            # refreshes on its own schedule, and Betway's "Today" lags the
+            # midnight rollover); saving that as today's card made
+            # daily_event_days() look authoritative and the id gate deleted
+            # every Betway row — 12 Dec 2026, empty board at 07:02 SAST.
+            pairs = _event_day_pairs(data)
+            today_sast = _today_sast()
+            known = [day for _eid, day in pairs if day is not None]
+            if known and today_sast not in known:
+                logger.warning(
+                    "Edge-KV daily card holds no race today (%d earlier-day rows) "
+                    "— keeping the previous cache instead of re-stamping it",
+                    len(known),
+                )
+                return False
             _save_daily_cache(data)
             logger.info("Edge-KV path refreshed stale GetDaily cache")
             return True

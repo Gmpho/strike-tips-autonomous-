@@ -27,6 +27,9 @@ from core_agent.core.http_client import get_async_client
 logger = logging.getLogger("betfair-sa")
 
 BASE_URL = "https://exchange.betfairsa.co.za/customer"
+# Worker-KV slot holding the raw `/api/market/{id}` payloads fetched from the
+# edge (Cloudflare colo) because this host's egress is CF-challenged.
+BETFAIR_FORM_KV_KEY = "betfair:form:v1"
 
 # Canonical gear tokens (normalized at parse time, per design.md).
 _CANONICAL_GEAR = [
@@ -291,6 +294,65 @@ class BetfairSA:
         # rest of this run (same host/endpoint, same answer either way).
         self._prefer_impersonation = False
 
+    async def _impersonated_json(self, url: str, headers: dict) -> Optional[Any]:
+        """Browser-impersonated GET — the only tier that clears the CF challenge.
+
+        Datacenter httpx gets HTTP 403 + "Just a moment…" from
+        ``exchange.betfairsa.co.za``. Both tiers below send a real Chrome
+        fingerprint instead. Order matters: curl_cffi is proven from this
+        project's own egress (12 Dec 2026: 309 markets parsed) and is far
+        lighter than spinning up scrapling.
+
+        Every failure is logged at WARNING with the tier's own reason — the
+        silent ``return None`` this replaced left prod with
+        ``no markets found for country_filter=None`` and no way to tell which
+        tier had failed.
+        """
+        errors: List[str] = []
+
+        try:
+            from curl_cffi import requests as curl_requests
+
+            resp = await asyncio.to_thread(
+                curl_requests.get,
+                url,
+                impersonate="chrome131",
+                headers=headers,
+                timeout=30,
+            )
+            if resp.status_code == 200:
+                try:
+                    return resp.json()
+                except Exception:
+                    errors.append(f"curl_cffi 200 non-JSON {(resp.text or '')[:120]!r}")
+            else:
+                errors.append(f"curl_cffi HTTP {resp.status_code}")
+        except Exception as e:  # noqa: BLE001 - any tier failure is just data
+            errors.append(f"curl_cffi {type(e).__name__}: {e}")
+
+        try:
+            from scrapling.fetchers import Fetcher
+
+            page = await asyncio.to_thread(
+                Fetcher.get, url, impersonate="chrome131", timeout=30
+            )
+            body = getattr(page, "body", b"") or b""
+            status = getattr(page, "status", 0) or 0
+            if status == 200 and body:
+                try:
+                    return json.loads(body)
+                except Exception:
+                    errors.append(f"scrapling 200 non-JSON {bytes(body)[:120]!r}")
+            else:
+                errors.append(f"scrapling HTTP {status} ({len(body)} bytes)")
+        except Exception as e:  # noqa: BLE001
+            errors.append(f"scrapling {type(e).__name__}: {e}")
+
+        logger.warning(
+            "Betfair SA impersonated fetch failed for %s: %s", url, "; ".join(errors)
+        )
+        return None
+
     async def _get_json(self, client, url: str, headers: dict) -> Optional[Any]:
         """Fetch JSON, falling back to browser impersonation on CF challenge."""
         if not self._prefer_impersonation:
@@ -308,35 +370,53 @@ class BetfairSA:
                         "Betfair SA: Cloudflare challenge (HTTP %s) on %s — switching to impersonated fetch",
                         resp.status_code, url,
                     )
+                else:
+                    logger.info(
+                        "Betfair SA plain fetch %s -> HTTP %s, impersonating",
+                        url, resp.status_code,
+                    )
+                    self._prefer_impersonation = True
             except Exception as e:
                 logger.debug("Betfair SA plain fetch failed for %s: %s", url, e)
-        # Fallback: browser impersonation (passes CF challenge that blocks
-        # datacenter httpx). scrapling is in the prod image; curl_cffi is the
-        # lighter fallback.
-        try:
-            from scrapling.fetchers import Fetcher
+                self._prefer_impersonation = True
+        return await self._impersonated_json(url, headers)
 
-            page = await asyncio.to_thread(
-                Fetcher.get, url, impersonate="chrome131", timeout=30
-            )
-            body = page.body if page and getattr(page, "body", None) else b""
-            status = getattr(page, "status", 0) or 0
-            if status == 200 and body:
-                return json.loads(body)
-            logger.debug("Betfair SA scrapling fetch %s -> HTTP %s (%s bytes)", url, status, len(body))
-        except Exception as e:
-            logger.debug("Betfair SA scrapling fetch failed for %s: %s", url, e)
-        try:
-            from curl_cffi.requests import AsyncSession
+    async def _edge_kv_events(self) -> Dict[str, Any]:
+        """Parsed events from the Worker's raw Betfair bridge, or ``{}``.
 
-            async with AsyncSession(impersonate="chrome131", timeout=30) as session:
-                resp = await session.get(url, headers=headers)
-                if resp.status_code == 200:
-                    return resp.json()
-                logger.debug("Betfair SA curl_cffi fetch %s -> HTTP %s", url, resp.status_code)
-        except Exception as e:
-            logger.debug("Betfair SA curl_cffi fetch failed for %s: %s", url, e)
-        return None
+        The bridge is deliberately dumb — it stores the untouched
+        ``/api/market/{id}`` payloads plus their fetch time. Everything the
+        merge cares about (gear tokens, days since run, owner, claim,
+        comments, rating, off-time epoch) is derived here.
+        """
+        try:
+            from core_agent.core import cf_kv
+        except Exception:  # pragma: no cover - partial installs
+            return {}
+        if not cf_kv.configured():
+            return {}
+        try:
+            blob = await cf_kv.kv_get_json(BETFAIR_FORM_KV_KEY)
+        except Exception as e:  # noqa: BLE001 - bridge is optional
+            logger.debug("Betfair SA edge KV read failed: %s", e)
+            return {}
+        if not isinstance(blob, dict):
+            return {}
+        markets = blob.get("markets")
+        if not isinstance(markets, dict) or not markets:
+            return {}
+        events: Dict[str, Any] = {}
+        for mid, raw in markets.items():
+            if not isinstance(raw, dict):
+                continue
+            try:
+                parsed = self._parse_market(str(mid), raw)
+            except Exception as e:  # noqa: BLE001 - one bad market must not kill the rest
+                logger.debug("Betfair SA bridge market %s unparsable: %s", mid, e)
+                continue
+            if parsed and parsed.get("runners"):
+                events[str(mid)] = parsed
+        return events
 
     async def get_form_format(self) -> Dict[str, Any]:
         """Return form data in the flat snapshot shape used by the merge.
@@ -356,6 +436,16 @@ class BetfairSA:
               "count": N
             }
         """
+        # 0. Edge bridge first. `exchange.betfairsa.co.za` answers Modal's
+        #    datacenter egress with a Cloudflare challenge, so the Worker parks
+        #    the *raw* market payloads in KV (see cloudflare_mcp_edge/
+        #    src/betfair-form.ts). Parsing stays here so there is one
+        #    implementation of gear/day normalisation.
+        bridge = await self._edge_kv_events()
+        if bridge:
+            logger.info("Betfair SA: %d market(s) from edge KV bridge", len(bridge))
+            return {"events": bridge, "count": len(bridge), "source": "edge-kv"}
+
         client = get_async_client(timeout=30.0, resolve_hosts={"exchange.betfairsa.co.za"})
         headers = {
             "accept": "application/json, text/plain, */*",
@@ -366,14 +456,19 @@ class BetfairSA:
         market_ids: List[str] = []
         market_info: Dict[str, Dict[str, str]] = {}
         seen: set = set()
+        groups_seen = 0
         for tr in self.time_ranges:
             try:
                 url = f"{BASE_URL}/api/horse-racing/7/all?timeRange={tr}"
                 raw = await self._get_json(client, url, headers)
                 if not isinstance(raw, list):
-                    logger.debug("Betfair SA timeRange=%s: no usable response, skipping", tr)
+                    logger.info(
+                        "Betfair SA timeRange=%s: no usable header list (%s)",
+                        tr, type(raw).__name__,
+                    )
                     continue
                 groups = raw
+                groups_seen += len(groups)
             except Exception as e:
                 logger.info("Betfair SA header fetch failed, trying next range (timeRange=%s): %s", tr, e)
                 continue
@@ -406,7 +501,10 @@ class BetfairSA:
                             }
 
         if not market_ids:
-            logger.info("Betfair SA: no markets found for country_filter=%s", self.country_filter)
+            logger.warning(
+                "Betfair SA: no markets found (groups=%d, country_filter=%s)",
+                groups_seen, self.country_filter,
+            )
             return {"events": {}, "count": 0}
 
         # Cap per run: impersonated fetches are heavier than plain httpx and

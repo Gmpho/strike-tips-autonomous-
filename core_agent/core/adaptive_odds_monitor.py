@@ -170,10 +170,9 @@ SOURCE_PHASE_TIMEOUT_SECS = 480
 # The edge cron parks SportyBet prices here; Modal cannot reach the Worker
 # itself (error 1010 from workers.dev) but can reach api.cloudflare.com.
 SPORTYBET_KV_KEY = "sportybet:prices:v1"
-# Betfair SA form (gear/age/owner/claims) — same edge-KV pattern. The
-# monitor also falls back to direct fetch with browser impersonation because
-# exchange.betfairsa.co.za returns a CF challenge to plain datacenter httpx.
-BETFAIR_FORM_KV_KEY = "betfair:form:v1"
+# Betfair SA form rides the same edge bridge, but it is read inside
+# BetfairSA.get_form_format (the raw payload is parsed there so the gear/day
+# normalisation lives in one place) — see betfair_sa.BETFAIR_FORM_KV_KEY.
 FALLBACK_SNAPSHOT_TTL_SECS = 120
 # A repeated failed refresh must not pin a stale price table to the card
 # forever: after this age the fallback reports "no prices" instead. Matches
@@ -1379,7 +1378,6 @@ def _drop_stale_card_entries(state: dict) -> dict:
         today_ids |= {
             eid for eid, day in days.items() if day is None or day == today_sast
         }
-    prune_all_numeric = False
     if not today_ids:
         if not days:
             try:
@@ -1395,13 +1393,20 @@ def _drop_stale_card_entries(state: dict) -> dict:
                 # whose UTC clock face had not passed yet stayed on the board.
                 return _prune_proven_stale(state, today_sast)
         else:
-            # A fresh card exists but every row starts on an earlier day:
-            # that is yesterday's card. Close it out rather than keep ghosts.
-            prune_all_numeric = True
+            # A card exists but every row starts on an earlier day. That used
+            # to close every Betway row outright — which is right when the card
+            # is genuinely today's GetDaily, and catastrophic when it is a
+            # restored/edge copy of yesterday's: 12 Dec 2026 07:02 SAST, the
+            # monitor fell back to the Worker KV card, that stale daily list
+            # was re-stamped "fresh", and its date gate deleted the whole
+            # board (including today's rows the card never listed).
+            # Evidence-only pruning keeps the ghost protection: the ids this
+            # card *does* list on an earlier day are still dropped.
             logger.info(
-                "GetDaily card has no race on %s — pruning every Betway row",
+                "GetDaily card has no race on %s — pruning only rows it proves are older",
                 today_sast,
             )
+            return _prune_proven_stale(state, today_sast, evidence=days)
 
     events = state.get("events") or {}
     kept: dict = {}
@@ -1428,9 +1433,6 @@ def _drop_stale_card_entries(state: dict) -> dict:
         except (TypeError, ValueError):
             kept[eid] = ev
             continue
-        if prune_all_numeric:
-            dropped += 1
-            continue
         if numeric in today_ids:
             kept[eid] = ev
         else:
@@ -1445,7 +1447,9 @@ def _drop_stale_card_entries(state: dict) -> dict:
     return _stamp_race_days(state, days)
 
 
-def _prune_proven_stale(state: dict, today_sast) -> dict:
+def _prune_proven_stale(
+    state: dict, today_sast, evidence: Optional[dict] = None
+) -> dict:
     """Drop only the rows the last known GetDaily card proves are from another day.
 
     Used when no *fresh* card exists, which used to mean "gate open, prune
@@ -1453,16 +1457,23 @@ def _prune_proven_stale(state: dict, today_sast) -> dict:
     listed, never the ids it did not (those can come from SportyBet, Betfair or
     the daily scan). This is the difference between "yesterday's meeting is
     still on the board" and "a Betway outage deleted the card".
+
+    ``evidence`` lets a caller pass a card it already holds (one that lists only
+    earlier days) instead of re-reading the disk copy — the same card is still
+    the authority for its own ids.
     """
+    merged: dict = dict(evidence or {})
     try:
         from core_agent.skills.parsers.betway_api import daily_event_days_any_age
 
-        evidence = daily_event_days_any_age()
+        for eid, day in daily_event_days_any_age().items():
+            merged.setdefault(eid, day)
     except Exception as exc:  # pragma: no cover - defensive
         logger.debug("Stale card evidence unavailable: %s", exc)
+    if not merged:
         return state
     stale_ids = {
-        eid for eid, day in evidence.items() if day is not None and day != today_sast
+        eid for eid, day in merged.items() if day is not None and day != today_sast
     }
     if not stale_ids:
         return state
@@ -1491,7 +1502,7 @@ def _prune_proven_stale(state: dict, today_sast) -> dict:
     if dropped:
         state["events"] = kept
         state["count"] = len(kept)
-    return _stamp_race_days(state, evidence)
+    return _stamp_race_days(state, merged)
 
 
 def _stamp_race_days(state: dict, days: dict) -> dict:
@@ -2220,31 +2231,8 @@ class AdaptiveOddsMonitor:
         3. Never raises — an empty snapshot makes the merge a no-op.
         """
         empty = {"events": {}, "count": 0}
-        # Prefer an edge-fetched form snapshot (Cloudflare egress) when present.
-        # The Betfair JSON API is CF-challenged on Modal datacenter egress.
-        if _cf_kv is not None and _cf_kv.configured():
-            try:
-                data = await _cf_kv.kv_get_json(BETFAIR_FORM_KV_KEY)
-            except Exception as exc:  # noqa: BLE001
-                logger.debug("Betfair SA KV read failed: %s", exc)
-                data = None
-            if isinstance(data, dict) and data.get("events"):
-                events = data["events"]
-                if isinstance(events, dict) and events:
-                    logger.info("Betfair SA: using edge-KV form (%d market(s))", len(events))
-                    # Still upsert into the local rolling cache so replay works
-                    # if KV goes stale later in the day.
-                    cache = self._load_bf_cache()
-                    now_ts = datetime.now().timestamp()
-                    fresh = {
-                        mid: {**ev, "_bf_cached_at": now_ts}
-                        for mid, ev in events.items()
-                        if isinstance(ev, dict)
-                    }
-                    cache.update(fresh)
-                    cache = self._prune_bf_events(cache)
-                    self._save_bf_cache(cache)
-                    return {"events": fresh, "count": len(fresh), "cached_count": len(cache), "source": "edge-kv"}
+        # BetfairSA checks the Worker's raw edge bridge before its own network
+        # call, so a Cloudflare-challenged egress still yields gear/age/owner.
         try:
             form = await self.betfair.get_form_format()
         except Exception as e:

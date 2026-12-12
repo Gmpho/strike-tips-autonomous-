@@ -245,23 +245,58 @@ def test_yesterdays_ids_in_state_are_not_trusted(monkeypatch):
     )
 
 
-def test_card_with_no_race_today_prunes_every_betway_row(monkeypatch):
-    """A fresh card holding only earlier-day races closes the card, not opens it."""
+def test_card_with_no_race_today_prunes_only_rows_it_proves_stale(monkeypatch):
+    """A card holding only earlier-day races condemns its own ids — nothing else.
+
+    It used to close *every* Betway row. That emptied the board on 12 Dec 2026:
+    the monitor fell back to the Worker KV card, re-stamped yesterday's list as
+    today's, and the id gate deleted today's races the stale card had never
+    listed. Provenance still holds — the ids this card *does* name on an
+    earlier day are dropped.
+    """
     today_sast = (datetime.now(timezone.utc) + timedelta(hours=2)).date()
     yesterday = today_sast - timedelta(days=1)
     monkeypatch.setattr(
         bw, "daily_event_days", lambda *a, **k: {501: yesterday, 502: yesterday}
     )
     monkeypatch.setattr(bw, "daily_event_ids", lambda *a, **k: set())
+    monkeypatch.setattr(
+        bw, "daily_event_days_any_age", lambda *a, **k: {501: yesterday, 502: yesterday}
+    )
     state = {
         "events": {
             "501": {"en": "South Africa: Fairview", "raceNumber": 1, "t": _future_t()},
             "502": {"en": "South Africa: Greyville", "raceNumber": 1, "t": _future_t()},
+            # A row the stale card never listed — today's Worker-KV race.
+            "503": {"en": "South Africa: Turffontein", "raceNumber": 1, "t": _future_t()},
         }
     }
     out = mon._drop_stale_card_entries(state)
-    assert out["events"] == {}
-    assert out["count"] == 0
+    assert set(out["events"]) == {"503"}
+    assert out["count"] == 1
+
+
+def test_restored_stale_daily_card_cannot_empty_the_board(monkeypatch):
+    """12 Dec 2026 regression: an old card must never delete unknown rows."""
+    today_sast = (datetime.now(timezone.utc) + timedelta(hours=2)).date()
+    yesterday = today_sast - timedelta(days=1)
+    monkeypatch.setattr(bw, "daily_event_days", lambda *a, **k: {900: yesterday})
+    monkeypatch.setattr(bw, "daily_event_ids", lambda *a, **k: set())
+    monkeypatch.setattr(bw, "daily_event_days_any_age", lambda *a, **k: {900: yesterday})
+    state = {
+        "daily_ids": [900],
+        "events": {
+            "900": {"en": "USA: Gulfstream", "raceNumber": 8, "t": _future_t()},
+            "17597307": {
+                "en": "South Africa: Turffontein",
+                "raceNumber": 1,
+                "t": _future_t(),
+            },
+        },
+    }
+    out = mon._drop_stale_card_entries(state)
+    assert "900" not in out["events"], "yesterday's id is proven stale"
+    assert "17597307" in out["events"], "today's race must survive the gate"
 
 
 def test_details_from_daily_skip_previous_day_races():

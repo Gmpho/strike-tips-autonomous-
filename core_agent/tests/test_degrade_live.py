@@ -6,6 +6,20 @@ from unittest.mock import MagicMock, patch
 from core_agent.skills.parsers.betfair_sa import BetfairSA
 
 
+@pytest.fixture(autouse=True)
+def _no_live_network(monkeypatch):
+    """Keep these tests hermetic.
+
+    A 4xx now falls through to the browser-impersonated tier (the CF challenge
+    that darked Betfair form in Dec-2026), which really does hit the network and
+    would make "unauthorized -> empty" depend on the live site answering.
+    """
+    async def _none(self, url, headers):
+        return None
+
+    monkeypatch.setattr(BetfairSA, "_impersonated_json", _none)
+
+
 def _resp(status: int, body=None, raise_status: bool = False):
     r = MagicMock()
     r.status_code = status
