@@ -6,12 +6,25 @@ import { z } from "zod";
 import { racingKnowledge, searchKnowledge, getKnowledge, getTrackKnowledge, listKnowledgePaths, listTrackPaths } from "./generated/racing-knowledge";
 import { cronFetchBetway, cronFetchSportyBet, RAW_CURSOR_KEY, RAW_SLOTS } from "./betway-cron";
 import { createTrafficFetcher } from "./betway-traffic";
+import { BETFAIR_FORM_KEY, cronFetchBetfairForm } from "./betfair-form";
 
 // The cron's colo is refused by Betway; HUD requests arrive at a colo that
 // answers 200. Refresh from that traffic instead, in the background.
 const triggerBetwayTrafficFetch = createTrafficFetcher({
   fetchBetway: (env) => cronFetchBetway(env),
   log: (line) => console.log(line),
+});
+
+// Betfair SA form (gear/age/owner/claims) is behind a Cloudflare challenge on
+// Modal datacenter egress. Fetch it from the request colo instead; the cron
+// enforces its own 55-minute gap, so this only decides *when* to try.
+const triggerBetfairFormFetch = createTrafficFetcher({
+  fetchBetway: async (env) => {
+    const r = await cronFetchBetfairForm(env);
+    return { ok: r.ok, daily: 0, fetched: r.fetched, failed: r.failed, slots: [], next: r.cursor };
+  },
+  log: (line) => console.log(line.replace("betway-traffic-fetch", "betfair-form-fetch")),
+  minGapMs: 5 * 60_000,
 });
 
 export interface Env {
@@ -506,16 +519,23 @@ async function handleGET(request: Request, url: URL, env: Env, ctx?: ExecutionCo
       // Modal (often blocked by Betway) and the home-network monitor (works).
       // Serve whichever card is actually newer, never a fixed priority.
       const full = await freshestSnapshot(env.ODDS_KV);
-      if (!full) return json({ note: "No snapshot available" });
       // Betway refuses the cron's colo but accepts this request's colo (JNB).
       // Piggyback a rate-limited raw fetch on HUD polling; it writes the same
       // betway:raw:* keys the Modal reader already consumes. Never awaited.
+      //
+      // This MUST run before the empty-card return. 12 Dec 2026: the Modal
+      // cycle published nothing, its 5-minute KV card expired, and every HUD
+      // poll took the early return below — so the one refresh that could have
+      // refilled the bridge never fired and the board stayed empty all
+      // morning. An empty KV is exactly when the fetch matters most.
       if (ctx) {
         const colo = String(
           (request as Request & { cf?: { colo?: string } }).cf?.colo || "",
         );
         triggerBetwayTrafficFetch(env, ctx, colo);
+        triggerBetfairFormFetch(env, ctx, colo);
       }
+      if (!full) return json({ note: "No snapshot available" });
       try {
         const parsed = JSON.parse(full) as Record<string, unknown>;
         const stamp = snapshotStamp(parsed as { timestamp?: unknown });
@@ -544,6 +564,15 @@ async function handleGET(request: Request, url: URL, env: Env, ctx?: ExecutionCo
         slots.push({ slot: i, ts: raw.ts || null, events: Object.keys(raw.events || {}).length });
       }
       return json({ cursor, slots });
+    }
+
+    if (path === "/api/betfair/form") {
+      // Raw bridge payload; Modal parses it with BetfairSA._parse_market.
+      const raw = await env.ODDS_KV.get(BETFAIR_FORM_KEY, "text");
+      if (!raw) return json({ note: "No Betfair form snapshot" });
+      return new Response(raw, {
+        headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
+      });
     }
 
     if (path === "/api/racing/odds-hash") {
@@ -988,6 +1017,12 @@ export default {
       cronFetchSportyBet(env)
         .then((r) => console.log("sportybet-cron", JSON.stringify(r)))
         .catch((e) => console.error("sportybet-cron failed", String(e))),
+    );
+    // Betfair SA form: same edge bridge, its own 55-minute throttle.
+    ctx.waitUntil(
+      cronFetchBetfairForm(env)
+        .then((r) => console.log("betfair-form-cron", JSON.stringify(r)))
+        .catch((e) => console.error("betfair-form-cron failed", String(e))),
     );
   },
 };
