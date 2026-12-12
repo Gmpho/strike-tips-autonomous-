@@ -215,13 +215,15 @@ export async function cronFetchRacingOdds(
     }
     const nowMinute =
       new Date(now).getUTCHours() * 60 + new Date(now).getUTCMinutes();
-    refs.sort((a, b) => {
-      const da =
-        a.minute == null ? Number.MAX_SAFE_INTEGER : Math.abs(a.minute - nowMinute);
-      const db =
-        b.minute == null ? Number.MAX_SAFE_INTEGER : Math.abs(b.minute - nowMinute);
-      return da - db;
-    });
+    // Prefer upcoming races (and those just off, within 10 min) over long-past
+    // ones. This mirrors the Python PRICE_WINDOW and keeps the batch on the
+    // races the card will actually show, not this morning's finished cards.
+    const rank = (minute: number | null): number => {
+      if (minute == null) return Number.MAX_SAFE_INTEGER;
+      const delta = minute - nowMinute;
+      return delta >= -10 ? delta : 100_000 + Math.abs(delta);
+    };
+    refs.sort((a, b) => rank(a.minute) - rank(b.minute));
     const batch = refs.slice(0, MAX_DETAILS);
 
     // Pairwise with a gap and one retry — concurrent details trip the limit.
