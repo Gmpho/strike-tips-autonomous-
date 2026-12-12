@@ -18,11 +18,30 @@ Integration:
 """
 
 import asyncio
+import json
 import logging
+import os
 import re
 import time as _time
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Dict, Any, List, Optional, Tuple
+
+# Worker-KV slot holding raw HTML fetched from the Cloudflare edge. The site
+# answers Modal datacenter egress with 403, so the Worker mirrors the pages
+# under the same paths this module asks for (see cloudflare_mcp_edge/
+# src/racing-odds.ts). Parsing stays here.
+RACING_ODDS_BRIDGE_KEY = "racingodds:pages:v1"
+
+try:  # pragma: no cover - import shape varies in tests
+    from core_agent.config.paths import DATA_DIR as _DATA_DIR
+except Exception:  # noqa: BLE001 - fall back to the repo's data dir
+    _DATA_DIR = Path(__file__).resolve().parents[3] / "data"
+
+# Persisted 403 back-off. The monitor is a fresh object every cycle, so an
+# in-memory timestamp made us retry a site that had already refused us ~288
+# times a day (5-minute cycles × 12 h).
+RACING_ODDS_BLOCK_PATH = Path(_DATA_DIR) / "racing_odds_block.json"
 
 try:
     from scrapling.fetchers import Fetcher
@@ -203,9 +222,65 @@ class RacingOddsAPI:
     DETAIL_CACHE_SECS = 10 * 60
 
     def __init__(self) -> None:
-        self._blocked_until = 0.0
+        self._blocked_until = self._load_blocked_until()
+        self._bridge: Dict[str, bytes] = {}
+        self._bridge_hits = 0
         self._detail_cache: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
         self._meeting_cache: Dict[Tuple[str, str], Dict[str, Any]] = {}
+
+    # ------------------------------------------------------------------
+    # Persisted block state (survives the per-cycle monitor rebuild)
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _load_blocked_until() -> float:
+        try:
+            raw = RACING_ODDS_BLOCK_PATH.read_text(encoding="utf-8")
+            until = float(json.loads(raw).get("blocked_until") or 0)
+        except Exception:  # noqa: BLE001 - missing/corrupt file means "not blocked"
+            return 0.0
+        return until if until > _time.time() else 0.0
+
+    @staticmethod
+    def _persist_block(until: float) -> None:
+        try:
+            RACING_ODDS_BLOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
+            tmp = RACING_ODDS_BLOCK_PATH.with_suffix(".tmp")
+            tmp.write_text(
+                json.dumps(
+                    {
+                        "blocked_until": until,
+                        "blocked_at": datetime.now(timezone.utc).isoformat(),
+                    }
+                ),
+                encoding="utf-8",
+            )
+            os.replace(tmp, RACING_ODDS_BLOCK_PATH)
+        except Exception as e:  # noqa: BLE001 - best effort, never fatal
+            logger.debug("Racing-odds block state not persisted: %s", e)
+
+    async def _load_bridge(self) -> None:
+        """Pull edge-fetched HTML into memory (``path`` → ``html``)."""
+        self._bridge = {}
+        self._bridge_hits = 0
+        try:
+            from core_agent.core import cf_kv
+        except Exception:  # pragma: no cover - partial installs
+            return
+        if not cf_kv.configured():
+            return
+        try:
+            blob = await cf_kv.kv_get_json(RACING_ODDS_BRIDGE_KEY)
+        except Exception as e:  # noqa: BLE001 - bridge is optional
+            logger.debug("Racing-odds edge bridge read failed: %s", e)
+            return
+        pages = (blob or {}).get("pages") if isinstance(blob, dict) else None
+        if not isinstance(pages, dict):
+            return
+        for path, html in pages.items():
+            if isinstance(path, str) and isinstance(html, str) and html:
+                self._bridge[path] = html.encode("utf-8", "ignore")
+        if self._bridge:
+            logger.info("Racing-odds: %d page(s) from edge KV bridge", len(self._bridge))
 
     @staticmethod
     def _is_block_page(body: bytes, status: int = 200) -> bool:
@@ -223,6 +298,13 @@ class RacingOddsAPI:
 
     def _fetch(self, path: str) -> Optional[bytes]:
         url = f"{self.BASE_URL}{path}"
+
+        # Edge bridge first — the Worker colo can read what this egress cannot.
+        cached = self._bridge.get(path)
+        if cached:
+            self._bridge_hits += 1
+            return cached
+
         if not _SCRAPLING_AVAILABLE:
             logger.warning("Racing-odds scrapling not installed — skipping %s", path)
             return None
@@ -247,8 +329,9 @@ class RacingOddsAPI:
             body = page.body if page and page.body else b""
             if self._is_block_page(body, status):
                 self._blocked_until = _time.time() + self._BLOCK_BACKOFF_SECS
+                self._persist_block(self._blocked_until)
                 logger.warning(
-                    "Racing-odds blocked (HTTP %s, %d bytes) — backing off %dh",
+                    "Racing-odds blocked (HTTP %s, %d bytes) — backing off %dh (persisted)",
                     status,
                     len(body),
                     self._BLOCK_BACKOFF_SECS // 3600,
@@ -489,6 +572,14 @@ class RacingOddsAPI:
         now = datetime.now(timezone.utc)
         limit = self.MAX_DETAILS_PER_PASS if max_details is None else max(0, int(max_details))
 
+        await self._load_bridge()
+        if _time.time() < self._blocked_until:
+            logger.info(
+                "Racing-odds standing down until %s UTC (persisted 403 backoff)",
+                datetime.fromtimestamp(self._blocked_until, timezone.utc).strftime("%H:%M"),
+            )
+            return {"races": [], "count": 0}
+
         # Resolve slugs.
         slugs: List[str] = []
         seen_slugs: set = set()
@@ -554,10 +645,12 @@ class RacingOddsAPI:
             )
 
         logger.info(
-            "Racing-odds: %d meeting page(s), %d race(s) in window, %d fetched, %d with prices",
+            "Racing-odds: %d meeting page(s), %d race(s) in window, %d fetched "
+            "(%d page(s) from edge bridge), %d with prices",
             len(slugs),
             len(windowed),
             fetched,
+            self._bridge_hits,
             len(races_out),
         )
         return {"races": races_out, "count": len(races_out)}

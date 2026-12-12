@@ -238,3 +238,95 @@ def test_merge_fills_missing_price_but_never_overwrites(monkeypatch):
     assert runners["Amur"]["odds"] == 4.0  # never overwritten
     assert runners["Amur"].get("price_source") != "racing-odds"
     assert runners["No Match"]["odds"] == 0
+
+
+@pytest.mark.asyncio
+async def test_block_state_persists_across_monitor_cycles(monkeypatch, tmp_path):
+    """A 403 back-off must survive the per-cycle monitor rebuild.
+
+    The monitor builds a fresh ``RacingOddsAPI`` every 5 minutes, so an
+    in-memory ``_blocked_until`` was thrown away and the parser retried a site
+    that had already refused it ~288 times a day.
+    """
+    import core_agent.skills.parsers.racing_odds_api as ro_mod
+
+    block_path = tmp_path / "racing_odds_block.json"
+    monkeypatch.setattr(ro_mod, "RACING_ODDS_BLOCK_PATH", block_path)
+
+    first = RacingOddsAPI()
+    assert first._blocked_until == 0.0
+
+    first._persist_block(ro_mod._time.time() + 3600)
+
+    second = RacingOddsAPI()
+    assert second._blocked_until > ro_mod._time.time()
+
+    # A blocked instance must not touch the network at all.
+    calls = []
+
+    class _Exploding:
+        @staticmethod
+        def get(url, **kwargs):
+            calls.append(url)
+            raise AssertionError("blocked parser must not fetch")
+
+    monkeypatch.setattr(ro_mod, "Fetcher", _Exploding)
+    monkeypatch.setattr(ro_mod, "_SCRAPLING_AVAILABLE", True)
+
+    assert second._fetch("/racecourse/gulfstream") is None
+    assert calls == []
+
+    # ...and scan_all stands down before any parsing work.
+    monkeypatch.setattr(ro_mod, "_time", ro_mod._time)
+    out = await second.scan_all(target_date="2026-12-11", meetings=["Gulfstream Park"])
+    assert out == {"races": [], "count": 0}
+    assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_expired_block_file_is_ignored(monkeypatch, tmp_path):
+    import core_agent.skills.parsers.racing_odds_api as ro_mod
+
+    block_path = tmp_path / "racing_odds_block.json"
+    block_path.write_text('{"blocked_until": 1000}', encoding="utf-8")
+    monkeypatch.setattr(ro_mod, "RACING_ODDS_BLOCK_PATH", block_path)
+    assert RacingOddsAPI()._blocked_until == 0.0
+
+
+@pytest.mark.asyncio
+async def test_edge_bridge_serves_html_without_network(monkeypatch):
+    """Worker-fetched HTML must be parsed locally, never re-fetched."""
+    import core_agent.skills.parsers.racing_odds_api as ro_mod
+
+    api = RacingOddsAPI()
+    api._bridge = {"/daily/gulfstream/2026-12-11/19-47": DETAIL_HTML}
+
+    class _Exploding:
+        @staticmethod
+        def get(url, **kwargs):
+            raise AssertionError("bridge hit must not hit the network")
+
+    monkeypatch.setattr(ro_mod, "Fetcher", _Exploding)
+    monkeypatch.setattr(ro_mod, "_SCRAPLING_AVAILABLE", True)
+
+    body = api._fetch("/daily/gulfstream/2026-12-11/19-47")
+    assert body == DETAIL_HTML
+    assert api._bridge_hits == 1
+    assert api._fetch("/daily/unknown/2026-12-11/19-47") is None
+
+
+@pytest.mark.asyncio
+async def test_load_bridge_populates_from_kv(monkeypatch):
+    import core_agent.core.cf_kv as cf_kv
+    import core_agent.skills.parsers.racing_odds_api as ro_mod
+
+    async def fake_kv(key):
+        assert key == ro_mod.RACING_ODDS_BRIDGE_KEY
+        return {"pages": {"/racecourse/gulfstream": "<html>ok</html>", "/bad": 5}}
+
+    monkeypatch.setattr(cf_kv, "configured", lambda: True)
+    monkeypatch.setattr(cf_kv, "kv_get_json", fake_kv)
+
+    api = RacingOddsAPI()
+    await api._load_bridge()
+    assert api._bridge == {"/racecourse/gulfstream": b"<html>ok</html>"}
