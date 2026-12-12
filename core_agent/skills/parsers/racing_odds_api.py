@@ -257,6 +257,15 @@ class RacingOddsAPI:
             os.replace(tmp, RACING_ODDS_BLOCK_PATH)
         except Exception as e:  # noqa: BLE001 - best effort, never fatal
             logger.debug("Racing-odds block state not persisted: %s", e)
+            return
+        # Modal volumes are last-write-wins per container: without a commit the
+        # next cycle's container never sees the file and would retry the block.
+        try:
+            from core_agent.core.volume_sync import commit_volume
+
+            commit_volume()
+        except Exception:  # noqa: BLE001 - host runs have no volume
+            pass
 
     async def _load_bridge(self) -> None:
         """Pull edge-fetched HTML into memory (``path`` → ``html``)."""
