@@ -25,6 +25,8 @@ const TTL_SECS = 30 * 60;
 const MAX_MEETINGS = 12;
 const MAX_DETAILS = 8;
 const MAX_PAGE_BYTES = 400_000;
+/** Meeting cards are re-read this often; detail runs fill the gap. */
+const MEETING_REFRESH_MS = 30 * 60_000;
 
 const BASE = "https://www.racing-odds.com";
 const HEADERS: Record<string, string> = {
@@ -62,6 +64,10 @@ export interface RacingOddsPayload {
   runs: number;
   /** Request path (leading slash) → raw HTML, exactly as Python asks for it. */
   pages: Record<string, string>;
+  /** The subset of `pages` that are `/racecourse/...` cards, kept separately
+   *  so a detail-only run still knows which courses to draw races from. */
+  meetingPages?: Record<string, string>;
+  meetingTs?: string;
   cursor: number;
   error?: string;
 }
@@ -151,64 +157,93 @@ export async function cronFetchRacingOdds(
     return { ...empty, ok: true, skipped: true, pages: Object.keys(prev?.pages || {}).length };
   }
 
-  // Rotate through the meeting list so later cards are not starved when a
-  // scan is capped; the parser tolerates a missing meeting page (it just
-  // yields no races for that course this cycle).
-  const start = Math.abs(Number(prev?.cursor) || 0) % US_CA_SLUGS.length;
-  const slugs: string[] = [];
-  for (let i = 0; i < Math.min(MAX_MEETINGS, US_CA_SLUGS.length); i += 1) {
-    slugs.push(US_CA_SLUGS[(start + i) % US_CA_SLUGS.length]);
-  }
-
-  const pages: Record<string, string> = {};
-  const refs: DetailRef[] = [];
+  // Meeting cards change only when meetings flip, so they are refreshed every
+  // MEETING_REFRESH_MS and *details* get the rest of the runs. Alternating is
+  // deliberate: 12 meeting pages + 8 detail pages in one request gets the
+  // detail pages rate-limited (only the first ever came back 200).
   const isoDay = new Date(now).toISOString().slice(0, 10);
+  const prevMeetingTs = prev?.meetingTs ? Date.parse(prev.meetingTs) : NaN;
+  const storedMeetings = prev?.meetingPages || {};
+  const needMeetings =
+    !Object.keys(storedMeetings).length ||
+    !Number.isFinite(prevMeetingTs) ||
+    now - prevMeetingTs >= MEETING_REFRESH_MS;
 
-  const meetingPages = await Promise.allSettled(
-    slugs.map(async (slug) => {
-      const path = `/racecourse/${slug}`;
-      const html = await getHtml(path);
-      return { path, html };
-    }),
-  );
-  for (const result of meetingPages) {
-    if (result.status !== "fulfilled" || !result.value.html) continue;
-    pages[result.value.path] = result.value.html;
-    refs.push(...detailRefs(result.value.html, isoDay));
-  }
-
-  // Nearest off-time first, relative to now (UTC), then cap the batch.
-  const nowMinute = (new Date(now).getUTCHours() * 60) + new Date(now).getUTCMinutes();
-  refs.sort((a, b) => {
-    const da = a.minute == null ? Number.MAX_SAFE_INTEGER : Math.abs(a.minute - nowMinute);
-    const db = b.minute == null ? Number.MAX_SAFE_INTEGER : Math.abs(b.minute - nowMinute);
-    return da - db;
-  });
-  const batch = refs.slice(0, MAX_DETAILS);
-
-  // Detail pages are served behind a strict rule: eight parallel requests got
-  // 403 while the meeting pages (fetched in parallel) were fine. Two at a
-  // time with a short gap, one retry, keeps us under it.
+  const meetingPages: Record<string, string> = { ...storedMeetings };
+  const pages: Record<string, string> = { ...storedMeetings };
+  let cursor = Math.abs(Number(prev?.cursor) || 0) % US_CA_SLUGS.length;
+  let meetingTs = prev?.meetingTs;
   let details = 0;
-  for (let i = 0; i < batch.length; i += 2) {
-    const slice = batch.slice(i, i + 2);
-    const results = await Promise.allSettled(
-      slice.map(async (ref) => {
-        let html = await getHtml(ref.path);
-        if (!html) {
-          await new Promise((resolve) => setTimeout(resolve, 400));
-          html = await getHtml(ref.path);
-        }
-        return { path: ref.path, html };
+
+  if (needMeetings) {
+    // Rotate through the slug list so every course is covered across runs.
+    const slugs: string[] = [];
+    for (let i = 0; i < Math.min(MAX_MEETINGS, US_CA_SLUGS.length); i += 1) {
+      slugs.push(US_CA_SLUGS[(cursor + i) % US_CA_SLUGS.length]);
+    }
+    const fetched = await Promise.allSettled(
+      slugs.map(async (slug) => {
+        const path = `/racecourse/${slug}`;
+        return { path, html: await getHtml(path) };
       }),
     );
-    for (const result of results) {
+    for (const result of fetched) {
       if (result.status !== "fulfilled" || !result.value.html) continue;
+      meetingPages[result.value.path] = result.value.html;
       pages[result.value.path] = result.value.html;
-      details += 1;
     }
-    if (i + 2 < batch.length) {
-      await new Promise((resolve) => setTimeout(resolve, 350));
+    cursor = (cursor + slugs.length) % US_CA_SLUGS.length;
+    meetingTs = new Date(now).toISOString();
+  } else {
+    // Draw detail links from the stored US/CA cards only — the cards carry
+    // navigation links to every meeting on the site, and spending the batch
+    // on Sydney/Saga races wastes it.
+    const refs: DetailRef[] = [];
+    const seen = new Set<string>();
+    for (const [path, html] of Object.entries(meetingPages)) {
+      const slug = path.replace("/racecourse/", "");
+      if (!US_CA_SLUGS.includes(slug)) continue;
+      for (const ref of detailRefs(html, isoDay)) {
+        // Cards link out to every meeting on the site; keep only US/CA races,
+        // which is all the Python side asks for.
+        const course = ref.path.split("/")[2];
+        if (!US_CA_SLUGS.includes(course)) continue;
+        if (seen.has(ref.path)) continue;
+        seen.add(ref.path);
+        refs.push(ref);
+      }
+    }
+    const nowMinute =
+      new Date(now).getUTCHours() * 60 + new Date(now).getUTCMinutes();
+    refs.sort((a, b) => {
+      const da =
+        a.minute == null ? Number.MAX_SAFE_INTEGER : Math.abs(a.minute - nowMinute);
+      const db =
+        b.minute == null ? Number.MAX_SAFE_INTEGER : Math.abs(b.minute - nowMinute);
+      return da - db;
+    });
+    const batch = refs.slice(0, MAX_DETAILS);
+
+    // Pairwise with a gap and one retry — concurrent details trip the limit.
+    for (let i = 0; i < batch.length; i += 2) {
+      const results = await Promise.allSettled(
+        batch.slice(i, i + 2).map(async (ref) => {
+          let html = await getHtml(ref.path);
+          if (!html) {
+            await new Promise((resolve) => setTimeout(resolve, 400));
+            html = await getHtml(ref.path);
+          }
+          return { path: ref.path, html };
+        }),
+      );
+      for (const result of results) {
+        if (result.status !== "fulfilled" || !result.value.html) continue;
+        pages[result.value.path] = result.value.html;
+        details += 1;
+      }
+      if (i + 2 < batch.length) {
+        await new Promise((resolve) => setTimeout(resolve, 350));
+      }
     }
   }
 
@@ -216,10 +251,12 @@ export async function cronFetchRacingOdds(
     ts: new Date(now).toISOString(),
     runs: (Number(prev?.runs) || 0) + 1,
     pages,
-    cursor: (start + slugs.length) % US_CA_SLUGS.length,
+    meetingPages,
+    meetingTs,
+    cursor,
   };
-  if (!details && Object.keys(pages).length) {
-    payload.error = "meeting pages only — no detail pages fetched";
+  if (!details && !needMeetings) {
+    payload.error = "no detail pages fetched this run";
   }
 
   try {
@@ -229,7 +266,7 @@ export async function cronFetchRacingOdds(
   } catch (err) {
     return {
       ...empty,
-      meetings: slugs.length,
+      meetings: Object.keys(meetingPages).length,
       details,
       pages: Object.keys(pages).length,
       error: `kv put failed: ${String(err)}`,
@@ -238,7 +275,7 @@ export async function cronFetchRacingOdds(
 
   return {
     ok: details > 0,
-    meetings: slugs.length,
+    meetings: Object.keys(meetingPages).length,
     details,
     pages: Object.keys(pages).length,
     cursor: payload.cursor,
