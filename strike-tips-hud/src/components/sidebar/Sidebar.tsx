@@ -3,7 +3,7 @@ import {
   LayoutDashboard, BrainCircuit, Wallet, Settings, Terminal, 
   BarChart3, ShieldCheck, Activity, Sparkles, ChevronLeft, ChevronRight,
   TrendingUp, Flag, Ticket, Newspaper, Radar, Radio, Zap, Trophy, Target,
-  User
+  User, FileText
 } from 'lucide-react';
 import { AgentStatus } from './AgentStatus';
 import { useSupabaseSession } from '../../hooks/useSupabaseSession';
@@ -79,6 +79,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
     { icon: Radio, label: 'Swarm Podcast', id: 'podcast' },
     { icon: Sparkles, label: 'Dreaming', id: 'dreaming' },
     { icon: Ticket, label: 'Exotics', id: 'exotics' },
+    { icon: FileText, label: 'Closer Box', id: 'closer-box' },
     { icon: Wallet, label: 'Bankroll', id: 'bankroll' },
     { icon: BarChart3, label: 'Analytics', id: 'analytics' },
     { icon: Terminal, label: 'Logs', id: 'logs' },

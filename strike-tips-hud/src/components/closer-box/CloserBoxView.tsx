@@ -1,0 +1,368 @@
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  FileText,
+  Download,
+  Loader2,
+  Check,
+  AlertTriangle,
+  Lock,
+  MapPin,
+  Clock,
+  Share2,
+  Sparkles,
+} from 'lucide-react';
+import { useHUD } from '../../hooks/useHUD';
+import type { RaceEvent } from '../../types';
+import { applyBetaUrlOverride, isBetaEnabled, BETA_DISCLAIMER } from '../../lib/beta';
+import {
+  buildCloserBoxData,
+  listCloserBoxMeetings,
+  type CloserBoxMeeting,
+} from '../../utils/closerBoxData.ts';
+// jsPDF (~450 kB) is imported on demand inside the click handler, not here:
+// the preview must open instantly on a phone, and most visits never download.
+import { closerBoxFilename } from '../../utils/closerBoxFilename.ts';
+import type { RacecardPdfData } from '../../types/closerBox.ts';
+
+type SaveState = 'idle' | 'working' | 'done' | 'error';
+
+function humanSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function dash(value: string | undefined | null): string {
+  const text = String(value ?? '').trim();
+  return text || '—';
+}
+
+/** One KPI cell in the on-screen preview — mirrors the PDF card. */
+const KpiCell: React.FC<{ label: string; value: string; sub: string }> = ({ label, value, sub }) => (
+  <div className="flex-1 min-w-0 px-3 first:pl-0">
+    <p className="text-[9px] font-black uppercase tracking-widest text-amber-500">{label}</p>
+    <p className="mt-1 text-sm font-black text-theme-primary truncate">{value}</p>
+    <p className="mt-0.5 text-[10px] text-theme-secondary truncate">{sub}</p>
+  </div>
+);
+
+export const CloserBoxView: React.FC = () => {
+  const { events } = useHUD();
+
+  // A `?beta=1` link from an invite email must survive the first render. The
+  // flag is read as state (not a memo) because a URL override only lands after
+  // the effect runs.
+  const [betaOn, setBetaOn] = useState<boolean>(() => isBetaEnabled('closerBox'));
+  useEffect(() => {
+    applyBetaUrlOverride();
+    setBetaOn(isBetaEnabled('closerBox'));
+  }, []);
+
+  const eventList = useMemo<RaceEvent[]>(() => Object.values(events ?? {}), [events]);
+  const meetings = useMemo<CloserBoxMeeting[]>(() => listCloserBoxMeetings(eventList), [eventList]);
+
+  const [selected, setSelected] = useState<string>('');
+  const [saveState, setSaveState] = useState<SaveState>('idle');
+  const [message, setMessage] = useState<string | null>(null);
+  const [fileSize, setFileSize] = useState<number | null>(null);
+
+  const activeMeeting = meetings.find((m) => m.key === selected) ?? meetings[0] ?? null;
+
+  const data = useMemo<RacecardPdfData | null>(() => {
+    if (!activeMeeting) return null;
+    return buildCloserBoxData(eventList, activeMeeting.key, { edition: 'single' });
+  }, [eventList, activeMeeting]);
+
+  const filename = data ? closerBoxFilename(data) : null;
+
+  const handleSave = async () => {
+    if (!data) return;
+    setSaveState('working');
+    setMessage(null);
+    try {
+      const { closerBoxBlob, downloadCloserBoxPdf } = await import(
+        '../../utils/closerBoxPdf.ts'
+      );
+      const blob = closerBoxBlob(data);
+      setFileSize(blob.size);
+
+      const outcome = await downloadCloserBoxPdf(data, { blob });
+      setSaveState('done');
+      setMessage(
+        outcome === 'shared'
+          ? 'Share sheet opened — pick "Save to Files" to keep the card.'
+          : outcome === 'cancelled'
+            ? 'Nothing saved. The card is still here when you want it.'
+            : 'Saved to your downloads folder.',
+      );
+    } catch (err) {
+      setSaveState('error');
+      setMessage(
+        err instanceof Error
+          ? `Could not build the PDF on this device: ${err.message}`
+          : 'Could not build the PDF on this device.',
+      );
+    }
+  };
+
+  const locked = !betaOn;
+
+  return (
+    <div className="w-full flex flex-col gap-5">
+      {/* ── Header ─────────────────────────────────────────────────────── */}
+      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3">
+        <div>
+          <div className="flex items-center gap-2">
+            <FileText className="w-5 h-5 text-amber-400" />
+            <h1 className="text-xl font-black tracking-tight text-theme-primary">Closer Box</h1>
+            <span className="px-2 py-0.5 rounded-full text-[9px] font-black uppercase tracking-widest bg-amber-500/15 text-amber-400 border border-amber-500/30">
+              Beta
+            </span>
+          </div>
+          <p className="mt-1 text-xs text-theme-secondary max-w-xl">
+            A printable racecard: late-race value, the danger, and the evidence behind every
+            number. Runners the model can&apos;t measure are printed as a dash — never estimated.
+          </p>
+        </div>
+
+        <div className="flex items-center gap-2">
+          <select
+            value={activeMeeting?.key ?? ''}
+            onChange={(e) => {
+              setSelected(e.target.value);
+              setSaveState('idle');
+              setMessage(null);
+            }}
+            disabled={meetings.length === 0}
+            aria-label="Select meeting"
+            className="max-w-[240px] px-3 py-2.5 rounded-xl bg-theme-secondary border border-theme text-xs font-bold text-theme-primary disabled:opacity-50"
+          >
+            {meetings.length === 0 && <option value="">No meetings on the board</option>}
+            {meetings.map((m) => (
+              <option key={m.key} value={m.key}>
+                {m.track} · {m.raceDay} · {m.races} race{m.races === 1 ? '' : 's'}
+              </option>
+            ))}
+          </select>
+        </div>
+      </div>
+
+      {/* ── The card ───────────────────────────────────────────────────── */}
+      <div className="relative rounded-2xl overflow-hidden border border-theme bg-theme-secondary">
+        {/* Dark banner — the same shape the PDF opens with. */}
+        <div className="bg-[#141a22] px-4 sm:px-5 py-4">
+          <div className="flex items-start justify-between gap-3">
+            <div className="min-w-0">
+              <p className="text-[9px] font-black uppercase tracking-[0.2em] text-amber-400">
+                Strike Tips
+              </p>
+              <p className="mt-1 text-lg sm:text-xl font-black text-white truncate">
+                {activeMeeting?.track ?? 'No meeting selected'}
+              </p>
+              <p className="mt-0.5 text-[11px] text-white/60 truncate">
+                {activeMeeting
+                  ? `${activeMeeting.raceDay} · ${activeMeeting.races} race${activeMeeting.races === 1 ? '' : 's'} · Single Card`
+                  : 'Waiting for the race board'}
+              </p>
+            </div>
+            <div className="text-right shrink-0">
+              <p className="text-[9px] font-black uppercase tracking-[0.2em] text-amber-400">
+                Closer Box
+              </p>
+              <p className="mt-1 text-[10px] text-white/50">A4 · print or save</p>
+            </div>
+          </div>
+        </div>
+
+        {/* KPI card */}
+        <div className="px-4 sm:px-5 py-3 border-b border-theme">
+          <div className="flex divide-x divide-theme">
+            <KpiCell
+              label="NAP"
+              value={dash(data?.headline?.nap)}
+              sub={data?.headline?.race_label ?? 'No race'}
+            />
+            <KpiCell
+              label="Next Best"
+              value={dash(data?.headline?.next_best)}
+              sub={
+                data?.summaryRows[0]?.edge_pct != null
+                  ? `Edge +${data.summaryRows[0].edge_pct.toFixed(1)}%`
+                  : 'Edge not measured'
+              }
+            />
+            <KpiCell
+              label="Best Exotic"
+              value={dash(data?.headline?.best_exotic)}
+              sub="From the exotics board"
+            />
+          </div>
+        </div>
+
+        {/* Overview preview */}
+        <div className="px-4 sm:px-5 py-3">
+          <p className="text-[9px] font-black uppercase tracking-widest text-theme-secondary mb-2">
+            Meeting overview
+          </p>
+
+          {data && data.summaryRows.length > 0 ? (
+            <div className="overflow-x-auto -mx-1 px-1">
+              <table className="w-full text-left border-collapse min-w-[520px]">
+                <thead>
+                  <tr className="bg-emerald-900/80 dark:bg-emerald-950">
+                    {['Race', 'Top selection', 'Value danger', 'Angle', 'Edge'].map((h) => (
+                      <th
+                        key={h}
+                        className="px-2 py-1.5 text-[9px] font-black uppercase tracking-wider text-emerald-50 first:rounded-l-md last:rounded-r-md"
+                      >
+                        {h}
+                      </th>
+                    ))}
+                  </tr>
+                </thead>
+                <tbody>
+                  {data.summaryRows.slice(0, 8).map((row) => (
+                    <tr key={row.race} className="border-b border-theme/60 last:border-0">
+                      <td className="px-2 py-1.5 text-[11px] font-black text-theme-primary">
+                        {row.race}
+                      </td>
+                      <td className="px-2 py-1.5 text-[11px] text-theme-primary font-bold">
+                        {dash(row.top_pick)}
+                      </td>
+                      <td className="px-2 py-1.5 text-[11px] text-theme-secondary">
+                        {dash(row.value_danger)}
+                      </td>
+                      <td className="px-2 py-1.5 text-[11px] text-theme-secondary line-clamp-2 max-w-[260px]">
+                        {dash(row.angle)}
+                      </td>
+                      <td
+                        className={`px-2 py-1.5 text-[11px] font-black tabular-nums ${
+                          row.edge_pct === null
+                            ? 'text-theme-secondary'
+                            : row.edge_pct > 0
+                              ? 'text-emerald-400'
+                              : 'text-rose-400'
+                        }`}
+                      >
+                        {row.edge_pct === null
+                          ? '—'
+                          : `${row.edge_pct > 0 ? '+' : ''}${row.edge_pct.toFixed(1)}%`}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          ) : (
+            <div className="rounded-xl border border-dashed border-theme px-4 py-8 text-center">
+              <MapPin className="w-5 h-5 mx-auto text-theme-secondary opacity-50" />
+              <p className="mt-2 text-xs font-bold text-theme-primary">No race board yet</p>
+              <p className="mt-1 text-[11px] text-theme-secondary">
+                The card builds from the live snapshot. It will appear as soon as the odds
+                monitor has published a meeting.
+              </p>
+            </div>
+          )}
+
+          {data && data.runnerRows.length > 0 && (
+            <p className="mt-2 text-[10px] text-theme-secondary">
+              {data.runnerRows.length} runner rows across {data.summaryRows.length} races ·{' '}
+              {data.runnerRows.filter((r) => r.odds !== null).length} with a captured price
+            </p>
+          )}
+        </div>
+
+        {/* Locked veil — only when the beta flag is off. */}
+        {locked && (
+          <div className="absolute inset-0 bg-theme-primary/80 backdrop-blur-[2px] flex items-center justify-center p-6">
+            <div className="max-w-sm text-center">
+              <Lock className="w-6 h-6 mx-auto text-amber-400" />
+              <p className="mt-3 text-sm font-black text-theme-primary">Closer Box is invite-only</p>
+              <p className="mt-1 text-[11px] text-theme-secondary">
+                The beta is full. Free dashboard access is unchanged — the full race board and
+                every existing view stay free.
+              </p>
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* ── Download row ───────────────────────────────────────────────── */}
+      <div className="flex flex-col sm:flex-row sm:items-center gap-3">
+        <button
+          type="button"
+          onClick={handleSave}
+          disabled={locked || !data || saveState === 'working'}
+          className="inline-flex items-center justify-center gap-2 px-5 py-3 rounded-xl bg-amber-500 hover:bg-amber-400 disabled:bg-theme-secondary disabled:text-theme-secondary disabled:cursor-not-allowed text-[#141a22] text-xs font-black uppercase tracking-wider transition-colors touch-manipulation"
+        >
+          {saveState === 'working' ? (
+            <Loader2 className="w-4 h-4 animate-spin" />
+          ) : locked ? (
+            <Lock className="w-4 h-4" />
+          ) : (
+            <Download className="w-4 h-4" />
+          )}
+          {saveState === 'working'
+            ? 'Building PDF…'
+            : saveState === 'done'
+              ? 'Save again'
+              : 'Download racecard PDF'}
+        </button>
+
+        {data && !locked && filename && (
+          <p className="text-[10px] text-theme-secondary break-all">
+            {fileSize !== null ? `${humanSize(fileSize)} · ` : ''}
+            {filename}
+          </p>
+        )}
+
+        {message && (
+          <p
+            className={`inline-flex items-center gap-1.5 text-[11px] font-bold ${
+              saveState === 'error' ? 'text-rose-400' : 'text-emerald-400'
+            }`}
+          >
+            {saveState === 'error' ? (
+              <AlertTriangle className="w-3.5 h-3.5" />
+            ) : (
+              <Check className="w-3.5 h-3.5" />
+            )}
+            {message}
+          </p>
+        )}
+      </div>
+
+      {/* ── How it saves, per device ───────────────────────────────────── */}
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+        {[
+          {
+            icon: Share2,
+            title: 'Phones & tablets',
+            body: 'Opens the native share sheet — choose “Save to Files” (iOS) or “Downloads” (Android).',
+          },
+          {
+            icon: Download,
+            title: 'Desktop',
+            body: 'Saves straight to your downloads folder as a print-ready A4 PDF.',
+          },
+          {
+            icon: Clock,
+            title: 'Same card, same numbers',
+            body: 'The file is built once from the captured snapshot, so what you save matches what you see.',
+          },
+        ].map((item) => (
+          <div key={item.title} className="rounded-xl border border-theme bg-theme-secondary p-3">
+            <item.icon className="w-4 h-4 text-amber-400" />
+            <p className="mt-2 text-[11px] font-black text-theme-primary">{item.title}</p>
+            <p className="mt-1 text-[10px] leading-relaxed text-theme-secondary">{item.body}</p>
+          </div>
+        ))}
+      </div>
+
+      <p className="inline-flex items-start gap-1.5 text-[10px] text-theme-secondary">
+        <Sparkles className="w-3.5 h-3.5 mt-px shrink-0 text-amber-400" />
+        <span>{BETA_DISCLAIMER}</span>
+      </p>
+    </div>
+  );
+};

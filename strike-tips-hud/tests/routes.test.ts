@@ -22,6 +22,14 @@ describe("viewFromPath", () => {
     assert.equal(viewFromPath("/engine-ops"), "telemetry");
   });
 
+  // The Closer Box is linked from the sidebar and from beta emails, so a
+  // saved /closer-box must keep resolving after any rename.
+  it("serves the Closer Box on its own path", () => {
+    assert.ok(VALID_VIEWS.includes("closer-box"));
+    assert.equal(viewFromPath("/closer-box"), "closer-box");
+    assert.equal(viewFromPath("/closer-box/"), "closer-box");
+  });
+
   it("treats a trailing slash as the same view", () => {
     assert.equal(viewFromPath("/logs/"), "logs");
     assert.equal(viewFromPath("engine-ops/"), "telemetry");

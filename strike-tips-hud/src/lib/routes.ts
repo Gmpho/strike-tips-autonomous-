@@ -26,7 +26,7 @@ export const VALID_VIEWS = [
   'dashboard', 'agents', 'chat', 'podcast', 'tts', 'exotics', 'bankroll',
   'analytics', 'logs', 'settings', 'healing', 'vitals', 'dreaming', 'news',
   'telemetry', 'market-movers', 'predictor', 'results', 'simulator',
-  'leaderboard', 'picks', 'profile',
+  'leaderboard', 'picks', 'profile', 'closer-box',
   ...LEGAL_VIEWS,
 ];
 
