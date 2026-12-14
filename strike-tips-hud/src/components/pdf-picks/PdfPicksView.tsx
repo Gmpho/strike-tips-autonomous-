@@ -63,6 +63,7 @@ export const PdfPicksView: React.FC = () => {
 
   const [selected, setSelected] = useState<string>('');
   const [saveState, setSaveState] = useState<SaveState>('idle');
+  const [shareState, setShareState] = useState<SaveState>('idle');
   const [message, setMessage] = useState<string | null>(null);
   const [fileSize, setFileSize] = useState<number | null>(null);
 
@@ -75,25 +76,28 @@ export const PdfPicksView: React.FC = () => {
 
   const filename = data ? racecardFilename(data) : null;
 
+  const buildBlob = async () => {
+    if (!data) throw new Error('No meeting selected.');
+    const { racecardBlob, downloadRacecardPdf } = await import('../../utils/racecardPdf.ts');
+    const blob = racecardBlob(data);
+    setFileSize(blob.size);
+    return { blob, downloadRacecardPdf };
+  };
+
   const handleSave = async () => {
     if (!data) return;
     setSaveState('working');
     setMessage(null);
     try {
-      const { racecardBlob, downloadRacecardPdf } = await import(
-        '../../utils/racecardPdf.ts'
-      );
-      const blob = racecardBlob(data);
-      setFileSize(blob.size);
-
-      const outcome = await downloadRacecardPdf(data, { blob });
+      const { blob, downloadRacecardPdf } = await buildBlob();
+      const outcome = await downloadRacecardPdf(data, { blob, preferShare: false });
       setSaveState('done');
       setMessage(
-        outcome === 'shared'
-          ? 'Share sheet opened — pick "Save to Files" to keep the card.'
+        outcome === 'downloaded'
+          ? 'PDF downloaded — check your browser Downloads.'
           : outcome === 'cancelled'
             ? 'Nothing saved. The card is still here when you want it.'
-            : 'Saved to your downloads folder.',
+            : 'Share sheet opened.',
       );
     } catch (err) {
       setSaveState('error');
@@ -101,6 +105,31 @@ export const PdfPicksView: React.FC = () => {
         err instanceof Error
           ? `Could not build the PDF on this device: ${err.message}`
           : 'Could not build the PDF on this device.',
+      );
+    }
+  };
+
+  const handleShare = async () => {
+    if (!data) return;
+    setShareState('working');
+    setMessage(null);
+    try {
+      const { blob, downloadRacecardPdf } = await buildBlob();
+      const outcome = await downloadRacecardPdf(data, { blob, preferShare: true });
+      setShareState('done');
+      setMessage(
+        outcome === 'shared'
+          ? 'Share sheet opened — pick an app or “Save to Files”.'
+          : outcome === 'cancelled'
+            ? 'Share cancelled. The card is still here.'
+            : 'PDF downloaded — sharing is not available on this browser.',
+      );
+    } catch (err) {
+      setShareState('error');
+      setMessage(
+        err instanceof Error
+          ? `Could not share the PDF: ${err.message}`
+          : 'Could not share the PDF on this device.',
       );
     }
   };
@@ -289,7 +318,7 @@ export const PdfPicksView: React.FC = () => {
         )}
       </div>
 
-      {/* ── Download row ───────────────────────────────────────────────── */}
+      {/* ── Download / share row ───────────────────────────────────────── */}
       <div className="flex flex-col sm:flex-row sm:items-center gap-3">
         <button
           type="button"
@@ -307,8 +336,23 @@ export const PdfPicksView: React.FC = () => {
           {saveState === 'working'
             ? 'Building PDF…'
             : saveState === 'done'
-              ? 'Save again'
+              ? 'Download again'
               : 'Download racecard PDF'}
+        </button>
+
+        <button
+          type="button"
+          onClick={handleShare}
+          disabled={locked || !data || shareState === 'working'}
+          className="inline-flex items-center justify-center gap-2 px-5 py-3 rounded-xl border border-theme bg-theme-secondary hover:bg-theme-primary/10 disabled:opacity-50 disabled:cursor-not-allowed text-theme-primary text-xs font-black uppercase tracking-wider transition-colors touch-manipulation"
+          title="Share the PDF to another app (WhatsApp, Drive, Files...)"
+        >
+          {shareState === 'working' ? (
+            <Loader2 className="w-4 h-4 animate-spin" />
+          ) : (
+            <Share2 className="w-4 h-4" />
+          )}
+          {shareState === 'working' ? 'Preparing…' : 'Share'}
         </button>
 
         {data && !locked && filename && (
@@ -321,10 +365,10 @@ export const PdfPicksView: React.FC = () => {
         {message && (
           <p
             className={`inline-flex items-center gap-1.5 text-[11px] font-bold ${
-              saveState === 'error' ? 'text-rose-400' : 'text-emerald-400'
+              saveState === 'error' || shareState === 'error' ? 'text-rose-400' : 'text-emerald-400'
             }`}
           >
-            {saveState === 'error' ? (
+            {saveState === 'error' || shareState === 'error' ? (
               <AlertTriangle className="w-3.5 h-3.5" />
             ) : (
               <Check className="w-3.5 h-3.5" />
@@ -338,9 +382,9 @@ export const PdfPicksView: React.FC = () => {
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
         {[
           {
-            icon: Share2,
+            icon: Download,
             title: 'Phones & tablets',
-            body: 'Opens the native share sheet — choose “Save to Files” (iOS) or “Downloads” (Android).',
+            body: 'Download saves the PDF to your browser Downloads. Use Share to send it to Drive, Notes, WhatsApp or another app.',
           },
           {
             icon: Download,

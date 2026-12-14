@@ -618,14 +618,15 @@ export function racecardBlob(data: RacecardPdfData): Blob {
 /**
  * Save the card on any device.
  *
- * Order of preference:
- *   1. Web Share sheet with the PDF attached — the native "Save to Files" /
- *      "Save to Downloads" path on phones and tablets (iOS 15+, Android 10+).
- *   2. A Blob URL + `<a download>` click — desktop browsers, and phones whose
- *      share sheet refuses file payloads.
+ * Default = a normal browser download (Blob URL + <a download>) so the PDF
+ * lands in the browser's Downloads and can be opened by Drive, Notes, etc.
  *
- * Both paths use the same bytes, so the file a user opens is always the file
- * we rendered; nothing is re-encoded per platform.
+ * Pass `preferShare: true` for the explicit Share action: that opens the native
+ * share sheet with the PDF attached (WhatsApp / Save to Files / Mail). A user
+ * who cancels the share sheet gets `cancelled` — we never follow a cancelled
+ * share with a surprise download.
+ *
+ * Both paths use the same bytes.
  */
 export async function downloadRacecardPdf(
   data: RacecardPdfData,
@@ -633,7 +634,7 @@ export async function downloadRacecardPdf(
 ): Promise<DownloadOutcome> {
   const filename = options?.filename || racecardFilename(data);
   const blob = options?.blob ?? racecardBlob(data);
-  const preferShare = options?.preferShare !== false;
+  const preferShare = options?.preferShare === true;
 
   const nav = typeof navigator !== 'undefined' ? navigator : undefined;
 
