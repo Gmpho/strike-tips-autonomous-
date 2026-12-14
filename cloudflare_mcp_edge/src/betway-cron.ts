@@ -17,7 +17,8 @@
 //   HUD     → reads /api/racing/odds as before
 //
 // KV budget (free tier 1,000 writes/day): a run writes 2 slots + 1 cursor,
-// and the daily index every third run → 3 × 288 + 96 = 960 writes.
+// and the daily index every third run → 3 × 288 + 96 = 960 writes. The extra
+// write when the SAST day rolls over is covered by the runs that write nothing.
 
 export interface CronEnv {
   ODDS_KV: KVNamespace;
@@ -63,6 +64,23 @@ const SLOT_SIZE = 15;
 // own direct fetches hit a WAF wave. 12h keeps the bridge alive across the gap.
 const RAW_TTL_SECS = 12 * 3600;
 const DAILY_REFRESH_EVERY = 3;
+
+/** SAST calendar day (YYYY-MM-DD). Betway cards are SAST-scoped, so the day
+ *  gate on the Python side compares against this, not the UTC day. */
+export function sastDay(now: number = Date.now()): string {
+  return new Date(now + 2 * 3600 * 1000).toISOString().slice(0, 10);
+}
+
+/** The daily index must land on the first successful run of a SAST day — the
+ *  every-third-run cadence alone skipped it on 13 Dec 2026 until run #3. */
+export function shouldWriteDaily(
+  runs: number,
+  dailyTs: unknown,
+  day: string,
+  every: number = DAILY_REFRESH_EVERY,
+): boolean {
+  return dailyTs !== day || runs % every === 0;
+}
 
 interface DailyEvent {
   eventId: number | string;
@@ -241,10 +259,18 @@ export async function cronFetchBetway(env: CronEnv): Promise<CronResult> {
     slotWrites++;
   }
 
-  if (daily && runs % DAILY_REFRESH_EVERY === 0) {
+  // The daily index is the day gate's only proof of which races exist today, so
+  // it must land on the *first* run of a SAST day, not merely every third run.
+  // 13 Dec 2026: the Worker had two good runs before 06:00Z, `runs % 3` skipped
+  // the index, the stale one failed the day gate, and the board served Sunday's
+  // 8-race card until run #3 at 06:53Z.
+  const day = sastDay();
+  let dailyWritten = false;
+  if (daily && shouldWriteDaily(runs, cursor?.daily_ts, day)) {
     await env.ODDS_KV.put(RAW_DAILY_KEY, JSON.stringify({ ts: new Date().toISOString(), daily }), {
       expirationTtl: RAW_TTL_SECS,
     });
+    dailyWritten = true;
   }
 
   await env.ODDS_KV.put(
@@ -255,6 +281,7 @@ export async function cronFetchBetway(env: CronEnv): Promise<CronResult> {
       fails: fetched > 0 ? 0 : fails + 1,
       runs,
       ts: new Date().toISOString(),
+      daily_ts: dailyWritten ? day : cursor?.daily_ts,
       daily_count: races.length,
       fetched,
       failed,
