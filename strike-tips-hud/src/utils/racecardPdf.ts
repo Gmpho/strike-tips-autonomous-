@@ -1,21 +1,23 @@
-// Closer Box racecard PDF — ZakaEats-style layout, racing data.
+// PDF Picks racecard — ZakaEats-style layout, racing data.
 //
 // Structure (top to bottom):
 //   1. dark full-width banner      — meeting, race day, going, edition
 //   2. rounded KPI card            — NAP / Next Best / Best Exotic
 //   3. colour-headed overview table— one row per race
-//   4. repeated-head detail tables — runners per race, section bars between
+//   4. repeated-head detail tables — runners per race, plus a Form Notes block
+//      carrying the published commentary as a verbatim extract
 //   5. evidence block              — every printed figure names its source
 //   6. "Page X of Y" footer        — stamped after all pages exist
 //
 // Honesty rules baked in here: a null number prints "—" (never a guess), a
-// runner without a real Form Insight prints "Form N/A", and no bookmaker name
-// ever appears. Confidence is only ever the model's own edge/probability.
+// form code that can't be decoded is printed exactly as published, insight text
+// is labelled with the source it really came from, and no bookmaker name ever
+// appears. Confidence is only ever the model's own edge/probability.
 
 import { jsPDF } from 'jspdf';
 import autoTable, { type RowInput } from 'jspdf-autotable';
-import { editionLabel, type RacecardPdfData } from '../types/closerBox.ts';
-import { closerBoxFilename } from './closerBoxFilename.ts';
+import { editionLabel, insightLabel, type RacecardPdfData, type RacecardRunnerRow } from '../types/racecard.ts';
+import { racecardFilename } from './racecardFilename.ts';
 
 // ---------------------------------------------------------------- palette
 type RGB = [number, number, number];
@@ -67,6 +69,11 @@ function fmtNum(n: number | null): string {
   return n === null || !Number.isFinite(n) ? DASH : String(n);
 }
 
+/** Days since the last run, or a dash — never "0d" for an unknown. */
+function fmtDays(n: number | null): string {
+  return n === null || !Number.isFinite(n) ? DASH : `${n}d`;
+}
+
 function sastDate(iso: string): string {
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return iso;
@@ -111,7 +118,7 @@ function drawBanner(doc: jsPDF, data: RacecardPdfData): number {
   doc.setFont('helvetica', 'bold');
   doc.setFontSize(8);
   doc.setTextColor(...GOLD);
-  doc.text('CLOSER BOX', PAGE_W - M - 7, y + 10, { align: 'right' });
+  doc.text('PDF PICKS', PAGE_W - M - 7, y + 10, { align: 'right' });
   doc.setFont('helvetica', 'normal');
   doc.setFontSize(7.5);
   doc.setTextColor(150, 160, 172);
@@ -220,26 +227,138 @@ function drawRunningHeader(doc: jsPDF, data: RacecardPdfData): void {
   doc.setFont('helvetica', 'bold');
   doc.setFontSize(7.5);
   doc.setTextColor(...WHITE);
-  doc.text(`STRIKE TIPS ${DOT} CLOSER BOX`, M, 7.8);
+  doc.text(`STRIKE TIPS ${DOT} PDF PICKS`, M, 7.8);
   doc.setFont('helvetica', 'normal');
   doc.setTextColor(178, 188, 200);
   doc.text(`${data.track} ${DOT} ${data.race_day}`, PAGE_W - M, 7.8, { align: 'right' });
 }
 
+// ------------------------------------------------------------- form notes
+/** Notes shown per race before the panel says "the rest is on the dashboard". */
+const MAX_NOTES_PER_RACE = 12;
+
+/** Wrap one runner's extract to the note column width. */
+function noteBodyLines(doc: jsPDF, note: RacecardRunnerRow): string[] {
+  doc.setFont('helvetica', 'normal');
+  doc.setFontSize(7);
+  return doc.splitTextToSize(String(note.insight ?? '').trim(), CONTENT_W - 10) as string[];
+}
+
+/**
+ * The published Form Insight, as a verbatim extract, under each race table.
+ *
+ * Full notes stay on the dashboard; the page carries whole sentences only, so an
+ * extract can never say something the source didn't. Every line names the
+ * source it came from (`Form Insight` vs `Swarm Insight` vs `Field note`), which
+ * is the difference between quoting a racecard and dressing up a generated
+ * blurb as form study.
+ */
+function drawFormNotes(
+  doc: jsPDF,
+  data: RacecardPdfData,
+  rows: RacecardRunnerRow[],
+  y: number,
+): number {
+  const noted = rows.filter((r) => String(r.insight ?? '').trim().length > 0);
+  if (noted.length === 0) return y;
+
+  const shown = noted.slice(0, MAX_NOTES_PER_RACE);
+  const hidden = noted.length - shown.length;
+  const bodies = shown.map((note) => noteBodyLines(doc, note));
+
+  // Keep the heading with at least its first note: a lone "FORM NOTES" at the
+  // foot of a page reads as a printing fault.
+  const firstBlock = bodies[0] ? 3.6 + bodies[0].length * 3.1 + 2.2 : 6;
+  if (y + 5 + firstBlock > BODY_BOTTOM) {
+    doc.addPage();
+    drawRunningHeader(doc, data);
+    y = 22;
+  }
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(6.6);
+  doc.setTextColor(...GOLD);
+  doc.text('FORM NOTES', M, y);
+
+  doc.setFont('helvetica', 'normal');
+  doc.setTextColor(...SLATE);
+  doc.text(
+    'verbatim extract · full note on the dashboard',
+    PAGE_W - M,
+    y,
+    { align: 'right' },
+  );
+
+  y += 4.4;
+
+  shown.forEach((note, index) => {
+    const body = bodies[index];
+    const blockH = 3.6 + body.length * 3.1;
+
+    if (y + blockH > BODY_BOTTOM) {
+      doc.addPage();
+      drawRunningHeader(doc, data);
+      y = 22;
+    }
+
+    // Green rule: a visual cue that this block belongs to the table above.
+    doc.setDrawColor(...GREEN);
+    doc.setLineWidth(0.5);
+    doc.line(M + 0.6, y - 2.4, M + 0.6, y + blockH - 1.4);
+
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(7.4);
+    doc.setTextColor(...INK);
+    const draw = note.draw === null ? '' : `${note.draw}. `;
+    const name = `${draw}${note.horse || DASH}`;
+    doc.text(name, M + 4, y);
+
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(6.2);
+    doc.setTextColor(...GOLD);
+    doc.text(
+      ` ${DOT} ${insightLabel(note.insight_kind)}`,
+      M + 5 + doc.getTextWidth(name) + 1.2,
+      y,
+    );
+
+    doc.setFont('helvetica', 'italic');
+    doc.setFontSize(7);
+    doc.setTextColor(...SLATE);
+    doc.text(body, M + 4, y + 3.4);
+
+    y += blockH + 1.8;
+  });
+
+  if (hidden > 0) {
+    doc.setFont('helvetica', 'italic');
+    doc.setFontSize(6.6);
+    doc.setTextColor(...SLATE);
+    doc.text(
+      `${hidden} further runner note${hidden === 1 ? '' : 's'} for this race are on the dashboard.`,
+      M + 4,
+      y + 1,
+    );
+    y += 3.4;
+  }
+
+  return y;
+}
+
 // ---------------------------------------------------------------- builders
 /**
- * Build the Closer Box PDF. Returns the jsPDF document so callers can either
+ * Build the PDF Picks card. Returns the jsPDF document so callers can either
  * save it directly or hand the blob to the share sheet.
  */
-export function buildCloserBoxPdf(data: RacecardPdfData): jsPDF {
+export function buildRacecardPdf(data: RacecardPdfData): jsPDF {
   const doc = new jsPDF({ unit: 'mm', format: 'a4', orientation: 'portrait' }) as AutoTableDoc;
 
   doc.setProperties({
-    title: `Strike Tips Closer Box ${DOT} ${data.track} ${DOT} ${data.race_day}`,
+    title: `Strike Tips PDF Picks ${DOT} ${data.track} ${DOT} ${data.race_day}`,
     subject: `${editionLabel(data.edition)} racecard`,
     author: 'Strike Tips HUD',
     creator: 'Strike Tips HUD',
-    keywords: 'horse racing, value, form, closer box, strike tips',
+    keywords: 'horse racing, value, form, pdf picks, strike tips',
   });
 
   let y = drawBanner(doc, data);
@@ -365,14 +484,17 @@ export function buildCloserBoxPdf(data: RacecardPdfData): jsPDF {
         startY: y,
         margin: { top: 20, left: M, right: M, bottom: 20 },
         tableWidth: CONTENT_W,
-        head: [['DRAW', 'RUNNER', 'JOCKEY / TRAINER', 'PRICE', 'RATING', 'FORM', 'VERDICT']],
+        head: [['DRAW', 'RUNNER', 'JOCKEY / TRAINER', 'PRICE', 'RATING', 'DAYS', 'FORM', 'VERDICT']],
         body: rows.map((r) => [
           fmtNum(r.draw),
           r.horse || DASH,
           r.jockey_trainer || DASH,
           fmtOdds(r.odds),
           fmtNum(r.speed_fig),
-          r.form || 'N/A',
+          fmtDays(r.days_since_run),
+          // Plain English first, published code in brackets for audit. The raw
+          // squashed code ("3121/30") stays on the dashboard.
+          r.form_plain || 'Not published',
           r.verdict || DASH,
         ]),
         theme: 'grid',
@@ -396,19 +518,22 @@ export function buildCloserBoxPdf(data: RacecardPdfData): jsPDF {
         },
         alternateRowStyles: { fillColor: [252, 252, 253] },
         columnStyles: {
-          0: { cellWidth: 12, halign: 'center' },
-          1: { cellWidth: 44, fontStyle: 'bold' },
-          2: { cellWidth: 44 },
-          3: { cellWidth: 16, halign: 'right' },
-          4: { cellWidth: 16, halign: 'right' },
-          5: { cellWidth: 18, halign: 'center', textColor: SLATE },
-          6: { cellWidth: 32 },
+          0: { cellWidth: 13, halign: 'center' },
+          1: { cellWidth: 36, fontStyle: 'bold' },
+          2: { cellWidth: 32 },
+          3: { cellWidth: 13, halign: 'right' },
+          4: { cellWidth: 15, halign: 'right' },
+          5: { cellWidth: 11, halign: 'right', textColor: SLATE },
+          6: { cellWidth: 33, fontSize: 6.2, textColor: SLATE },
+          7: { cellWidth: 29 },
         },
         rowPageBreak: 'avoid',
         didDrawPage: () => drawRunningHeader(doc, data),
       });
 
-      y = (doc.lastAutoTable?.finalY ?? y) + 8;
+      y = (doc.lastAutoTable?.finalY ?? y) + 4;
+      y = drawFormNotes(doc, data, rows, y);
+      y += 4;
     }
   }
 
@@ -486,8 +611,8 @@ function stampFooters(doc: jsPDF, data: RacecardPdfData): void {
 export type DownloadOutcome = 'shared' | 'downloaded' | 'cancelled';
 
 /** Render the card to a Blob once — reused by the file-size hint and the save. */
-export function closerBoxBlob(data: RacecardPdfData): Blob {
-  return buildCloserBoxPdf(data).output('blob');
+export function racecardBlob(data: RacecardPdfData): Blob {
+  return buildRacecardPdf(data).output('blob');
 }
 
 /**
@@ -502,12 +627,12 @@ export function closerBoxBlob(data: RacecardPdfData): Blob {
  * Both paths use the same bytes, so the file a user opens is always the file
  * we rendered; nothing is re-encoded per platform.
  */
-export async function downloadCloserBoxPdf(
+export async function downloadRacecardPdf(
   data: RacecardPdfData,
   options?: { filename?: string; preferShare?: boolean; blob?: Blob },
 ): Promise<DownloadOutcome> {
-  const filename = options?.filename || closerBoxFilename(data);
-  const blob = options?.blob ?? closerBoxBlob(data);
+  const filename = options?.filename || racecardFilename(data);
+  const blob = options?.blob ?? racecardBlob(data);
   const preferShare = options?.preferShare !== false;
 
   const nav = typeof navigator !== 'undefined' ? navigator : undefined;
@@ -518,7 +643,7 @@ export async function downloadCloserBoxPdf(
       if (nav.canShare?.({ files: [file] })) {
         await nav.share({
           files: [file],
-          title: `Strike Tips Closer Box ${DOT} ${data.track}`,
+          title: `Strike Tips PDF Picks ${DOT} ${data.track}`,
           text: `${editionLabel(data.edition)} ${DOT} ${data.race_day}`,
         });
         return 'shared';

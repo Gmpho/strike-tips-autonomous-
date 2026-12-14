@@ -46,7 +46,7 @@ const AIChat = React.lazy(() => import('./components/AIChat').then(m => ({ defau
 const RaceSimulatorView = React.lazy(() => import('./components/sidebar/RaceSimulatorView').then(m => ({ default: m.RaceSimulatorView })));
 const SwarmPodcastView = React.lazy(() => import('./components/SwarmPodcastView').then(m => ({ default: m.SwarmPodcastView })));
 const ExoticsView = React.lazy(() => import('./components/ExoticsView').then(m => ({ default: m.ExoticsView })));
-const CloserBoxView = React.lazy(() => import('./components/closer-box/CloserBoxView').then(m => ({ default: m.CloserBoxView })));
+const PdfPicksView = React.lazy(() => import('./components/pdf-picks/PdfPicksView').then(m => ({ default: m.PdfPicksView })));
 const HowToBetPage = React.lazy(() => import('./components/pages/HowToBetPage').then(m => ({ default: m.HowToBetPage })));
 const FAQPage = React.lazy(() => import('./components/pages/FAQPage').then(m => ({ default: m.FAQPage })));
 const BettingRulesPage = React.lazy(() => import('./components/pages/BettingRulesPage').then(m => ({ default: m.BettingRulesPage })));
@@ -262,8 +262,8 @@ export const App: React.FC = () => {
         return <Suspense key="podcast-view" fallback={<ViewFallback />}><SwarmPodcastView /></Suspense>;
       case 'exotics':
         return <Suspense key="exotics-view" fallback={<ViewFallback />}><ExoticsView /></Suspense>;
-      case 'closer-box':
-        return <Suspense key="closer-box-view" fallback={<ViewFallback />}><CloserBoxView /></Suspense>;
+      case 'pdf-picks':
+        return <Suspense key="pdf-picks-view" fallback={<ViewFallback />}><PdfPicksView /></Suspense>;
       case 'bankroll':
         return <Suspense key="bankroll-view" fallback={<ViewFallback />}><BankrollView /></Suspense>;
       case 'analytics':

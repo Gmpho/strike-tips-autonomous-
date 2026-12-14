@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
-"""Text-level verification of a rendered Closer Box PDF.
+"""Text-level verification of a rendered PDF Picks card.
 
-`tests/closer-box-pdf.test.ts` proves the renderer produces a valid, paginated
+`tests/pdf-picks.test.ts` proves the renderer produces a valid, paginated
 PDF. This script proves what a reader actually sees: the section headings, the
-"Page X of Y" footers, the honest gaps ("—" / "Form N/A"), and the absence of
+"Page X of Y" footers, the honest gaps ("—" / "Not published"), and the absence of
 anything the product promised never to print (bookmaker names, invented
 confidence percentages, guaranteed-winner claims).
 
 Usage:
-    ./venv_linux/bin/python strike-tips-hud/scripts/verify-closer-box-pdf.py \
-        /tmp/opencode/closer-box-fixture.pdf
+    ./venv_linux/bin/python strike-tips-hud/scripts/verify-pdf-picks.py \
+        /tmp/opencode/pdf-picks-fixture.pdf
 
 Exit code is non-zero on any failure so it can gate a build later.
 """
@@ -25,7 +25,7 @@ from pypdf import PdfReader
 # layout contract carried over from the ZakaEats reference document.
 REQUIRED = [
     "STRIKE TIPS",
-    "CLOSER BOX",
+    "PDF PICKS",
     "Kenilworth",
     "2026-12-16",
     "Going Good",
@@ -46,7 +46,10 @@ REQUIRED = [
     "PRICE",
     "RATING",
     "FORM",
+    "DAYS",
     "VERDICT",
+    "FORM NOTES",
+    "Form Insight (extract)",
     "Evidence",
     "Play responsibly",
 ]
@@ -79,7 +82,7 @@ def flatten(text: str) -> str:
 
 def main() -> int:
     if len(sys.argv) < 2:
-        print("usage: verify-closer-box-pdf.py <file.pdf>")
+        print("usage: verify-pdf-picks.py <file.pdf>")
         return 2
 
     path = sys.argv[1]
@@ -109,10 +112,17 @@ def main() -> int:
             failures.append(f"page {index}: footer {expected!r} not found")
 
     # Honest gaps must survive to the page.
-    if "N/A" not in full:
-        failures.append("no 'N/A' rendered — missing-data runners are being filled in")
+    if "Not published" not in full:
+        failures.append("no 'Not published' rendered — missing form is being filled in")
     if "\u2014" not in full:
         failures.append("no em dash rendered — null odds/ratings are being invented")
+
+    # Form codes must be readable prose, with the published code kept for audit.
+    if "Last 2: 4th, won (41)" not in full:
+        failures.append("decoded form line missing — a raw code reached the page alone")
+
+    if "closer box" in full.lower():
+        failures.append("retired name 'Closer Box' still printed")
 
     print(f"file      : {path}")
     print(f"pages     : {total}")

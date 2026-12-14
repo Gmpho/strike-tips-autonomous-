@@ -79,7 +79,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
     { icon: Radio, label: 'Swarm Podcast', id: 'podcast' },
     { icon: Sparkles, label: 'Dreaming', id: 'dreaming' },
     { icon: Ticket, label: 'Exotics', id: 'exotics' },
-    { icon: FileText, label: 'Closer Box', id: 'closer-box' },
+    { icon: FileText, label: 'PDF Picks', id: 'pdf-picks' },
     { icon: Wallet, label: 'Bankroll', id: 'bankroll' },
     { icon: BarChart3, label: 'Analytics', id: 'analytics' },
     { icon: Terminal, label: 'Logs', id: 'logs' },

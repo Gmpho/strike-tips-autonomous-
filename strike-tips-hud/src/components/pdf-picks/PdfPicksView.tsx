@@ -15,14 +15,14 @@ import { useHUD } from '../../hooks/useHUD';
 import type { RaceEvent } from '../../types';
 import { applyBetaUrlOverride, isBetaEnabled, BETA_DISCLAIMER } from '../../lib/beta';
 import {
-  buildCloserBoxData,
-  listCloserBoxMeetings,
-  type CloserBoxMeeting,
-} from '../../utils/closerBoxData.ts';
+  buildRacecardData,
+  listRacecardMeetings,
+  type RacecardMeeting,
+} from '../../utils/racecardData.ts';
 // jsPDF (~450 kB) is imported on demand inside the click handler, not here:
 // the preview must open instantly on a phone, and most visits never download.
-import { closerBoxFilename } from '../../utils/closerBoxFilename.ts';
-import type { RacecardPdfData } from '../../types/closerBox.ts';
+import { racecardFilename } from '../../utils/racecardFilename.ts';
+import type { RacecardPdfData } from '../../types/racecard.ts';
 
 type SaveState = 'idle' | 'working' | 'done' | 'error';
 
@@ -46,20 +46,20 @@ const KpiCell: React.FC<{ label: string; value: string; sub: string }> = ({ labe
   </div>
 );
 
-export const CloserBoxView: React.FC = () => {
+export const PdfPicksView: React.FC = () => {
   const { events } = useHUD();
 
   // A `?beta=1` link from an invite email must survive the first render. The
   // flag is read as state (not a memo) because a URL override only lands after
   // the effect runs.
-  const [betaOn, setBetaOn] = useState<boolean>(() => isBetaEnabled('closerBox'));
+  const [betaOn, setBetaOn] = useState<boolean>(() => isBetaEnabled('pdfPicks'));
   useEffect(() => {
     applyBetaUrlOverride();
-    setBetaOn(isBetaEnabled('closerBox'));
+    setBetaOn(isBetaEnabled('pdfPicks'));
   }, []);
 
   const eventList = useMemo<RaceEvent[]>(() => Object.values(events ?? {}), [events]);
-  const meetings = useMemo<CloserBoxMeeting[]>(() => listCloserBoxMeetings(eventList), [eventList]);
+  const meetings = useMemo<RacecardMeeting[]>(() => listRacecardMeetings(eventList), [eventList]);
 
   const [selected, setSelected] = useState<string>('');
   const [saveState, setSaveState] = useState<SaveState>('idle');
@@ -70,23 +70,23 @@ export const CloserBoxView: React.FC = () => {
 
   const data = useMemo<RacecardPdfData | null>(() => {
     if (!activeMeeting) return null;
-    return buildCloserBoxData(eventList, activeMeeting.key, { edition: 'single' });
+    return buildRacecardData(eventList, activeMeeting.key, { edition: 'single' });
   }, [eventList, activeMeeting]);
 
-  const filename = data ? closerBoxFilename(data) : null;
+  const filename = data ? racecardFilename(data) : null;
 
   const handleSave = async () => {
     if (!data) return;
     setSaveState('working');
     setMessage(null);
     try {
-      const { closerBoxBlob, downloadCloserBoxPdf } = await import(
-        '../../utils/closerBoxPdf.ts'
+      const { racecardBlob, downloadRacecardPdf } = await import(
+        '../../utils/racecardPdf.ts'
       );
-      const blob = closerBoxBlob(data);
+      const blob = racecardBlob(data);
       setFileSize(blob.size);
 
-      const outcome = await downloadCloserBoxPdf(data, { blob });
+      const outcome = await downloadRacecardPdf(data, { blob });
       setSaveState('done');
       setMessage(
         outcome === 'shared'
@@ -114,14 +114,15 @@ export const CloserBoxView: React.FC = () => {
         <div>
           <div className="flex items-center gap-2">
             <FileText className="w-5 h-5 text-amber-400" />
-            <h1 className="text-xl font-black tracking-tight text-theme-primary">Closer Box</h1>
+            <h1 className="text-xl font-black tracking-tight text-theme-primary">PDF Picks</h1>
             <span className="px-2 py-0.5 rounded-full text-[9px] font-black uppercase tracking-widest bg-amber-500/15 text-amber-400 border border-amber-500/30">
               Beta
             </span>
           </div>
           <p className="mt-1 text-xs text-theme-secondary max-w-xl">
-            A printable racecard: late-race value, the danger, and the evidence behind every
-            number. Runners the model can&apos;t measure are printed as a dash — never estimated.
+            An A4 racecard with a readable form note for every runner: the published insight as
+            a verbatim extract, form codes in plain English, and the evidence behind every
+            number. What the board can&apos;t measure prints as a dash — never an estimate.
           </p>
         </div>
 
@@ -167,7 +168,7 @@ export const CloserBoxView: React.FC = () => {
             </div>
             <div className="text-right shrink-0">
               <p className="text-[9px] font-black uppercase tracking-[0.2em] text-amber-400">
-                Closer Box
+                PDF Picks
               </p>
               <p className="mt-1 text-[10px] text-white/50">A4 · print or save</p>
             </div>
@@ -267,7 +268,8 @@ export const CloserBoxView: React.FC = () => {
           {data && data.runnerRows.length > 0 && (
             <p className="mt-2 text-[10px] text-theme-secondary">
               {data.runnerRows.length} runner rows across {data.summaryRows.length} races ·{' '}
-              {data.runnerRows.filter((r) => r.odds !== null).length} with a captured price
+              {data.runnerRows.filter((r) => r.odds !== null).length} with a captured price ·{' '}
+              {data.runnerRows.filter((r) => Boolean(r.insight)).length} form notes
             </p>
           )}
         </div>
@@ -277,7 +279,7 @@ export const CloserBoxView: React.FC = () => {
           <div className="absolute inset-0 bg-theme-primary/80 backdrop-blur-[2px] flex items-center justify-center p-6">
             <div className="max-w-sm text-center">
               <Lock className="w-6 h-6 mx-auto text-amber-400" />
-              <p className="mt-3 text-sm font-black text-theme-primary">Closer Box is invite-only</p>
+              <p className="mt-3 text-sm font-black text-theme-primary">PDF Picks is invite-only</p>
               <p className="mt-1 text-[11px] text-theme-secondary">
                 The beta is full. Free dashboard access is unchanged — the full race board and
                 every existing view stay free.

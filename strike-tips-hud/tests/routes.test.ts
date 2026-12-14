@@ -22,12 +22,19 @@ describe("viewFromPath", () => {
     assert.equal(viewFromPath("/engine-ops"), "telemetry");
   });
 
-  // The Closer Box is linked from the sidebar and from beta emails, so a
-  // saved /closer-box must keep resolving after any rename.
-  it("serves the Closer Box on its own path", () => {
-    assert.ok(VALID_VIEWS.includes("closer-box"));
-    assert.equal(viewFromPath("/closer-box"), "closer-box");
-    assert.equal(viewFromPath("/closer-box/"), "closer-box");
+  // PDF Picks is linked from the sidebar and from beta emails, so a saved
+  // /pdf-picks must keep resolving after any rename.
+  it("serves PDF Picks on its own path", () => {
+    assert.ok(VALID_VIEWS.includes("pdf-picks"));
+    assert.equal(viewFromPath("/pdf-picks"), "pdf-picks");
+    assert.equal(viewFromPath("/pdf-picks/"), "pdf-picks");
+  });
+
+  // It shipped as "Closer Box" for a few days during beta — a bookmark from
+  // that window must not land on the dashboard instead.
+  it("keeps the retired Closer Box link working", () => {
+    assert.equal(viewFromPath("/closer-box"), "pdf-picks");
+    assert.ok(!VALID_VIEWS.includes("closer-box"), "the old id must not be a view again");
   });
 
   it("treats a trailing slash as the same view", () => {
