@@ -210,3 +210,199 @@ async def get_latest_exotics():
         with open(path, "r") as f:
             return json.load(f)
     return []
+
+
+def _normalize_enrichment_track(track: str) -> str:
+    """Normalize track name for Computaform cache lookup & harvesting."""
+    import re
+
+    raw = (track or "").strip()
+    if not raw or ".." in raw or "/" in raw or "\\" in raw:
+        raise HTTPException(status_code=400, detail=f"Invalid track: {track}")
+    cleaned = raw.lower()
+    cleaned = re.sub(r"\((uk|ire|fra|usa|aus|sa|ex)\)", "", cleaned)
+    for prefix in ("hollywoodbets ",):
+        if cleaned.startswith(prefix):
+            cleaned = cleaned[len(prefix):]
+    for suffix in (" polytrack", " standside", " inside", " summer", " winter", " park"):
+        if cleaned.endswith(suffix) and cleaned not in ("flamingo park", "flamingopark", "kempton park"):
+            cleaned = cleaned[: -len(suffix)]
+    cleaned = re.sub(r"[^a-z0-9_ -]", "", cleaned).strip()
+    if not cleaned:
+        raise HTTPException(status_code=400, detail=f"Invalid track: {track}")
+    return cleaned
+
+
+def _format_enrichment_payload(payload: dict, fallback_date: str) -> dict:
+    """Format a PDFHarvester payload into the /api/racing/pdf-enrichment contract."""
+    races_out = {}
+    for rn, rdata in (payload.get("races") or {}).items():
+        if not isinstance(rdata, dict):
+            continue
+        races_out[str(rn)] = {
+            "top_speed_horse": rdata.get("top_speed_horse"),
+            "top_cform": rdata.get("top_cform") or [],
+            "cform_ratings": rdata.get("cform_ratings") or [],
+            "cf_speed_ratings": rdata.get("cf_speed_ratings") or [],
+            "top_1st3_this_dc": rdata.get("top_1st3_this_dc") or [],
+            "top_1st3_at_track": rdata.get("top_1st3_at_track") or [],
+            "best_vs_ave_this_dc": rdata.get("best_vs_ave_this_dc") or [],
+            "best_weighted": rdata.get("best_weighted") or [],
+            "tipster": rdata.get("tipster"),
+            "draw_bias": rdata.get("draw_bias"),
+            "wins_runs_from_draw": rdata.get("wins_runs_from_draw") or [],
+            "collateral_formlines": rdata.get("collateral_formlines") or [],
+            "down_in_class": rdata.get("down_in_class"),
+            "betting": rdata.get("betting"),
+        }
+
+    runners_out = {}
+    for runner in payload.get("runners") or []:
+        if not isinstance(runner, dict):
+            continue
+        rn = runner.get("race_number")
+        name = str(runner.get("name") or "").strip()
+        if rn is None or not name:
+            continue
+        key = f"{rn}::{name.upper()}"
+        runners_out[key] = {
+            "speed_rating": runner.get("speed_rating"),
+            "cf_rating": runner.get("cf_rating"),
+            "hr": runner.get("hr"),
+            "jockey_win_pct": runner.get("jockey_win_pct"),
+            "trainer_win_pct": runner.get("trainer_win_pct"),
+            "jt_stat": runner.get("jt_stat"),
+            "jockey_stats": runner.get("jockey_stats"),
+            "trainer_stats": runner.get("trainer_stats"),
+            "pdf_comment": runner.get("pdf_comment"),
+        }
+
+    return {
+        "available": True,
+        "source_pdf": payload.get("source") or "Computaform SA",
+        "meeting_date": payload.get("meeting_date") or payload.get("date") or fallback_date,
+        "races": races_out,
+        "runners": runners_out,
+        "meeting_stats": payload.get("meeting_stats")
+        or {"top_jockeys": [], "whos_hot": [], "top_trainers": []},
+    }
+
+
+def _find_cached_enrichment(
+    cache_dir: str, track_norm: str, race_day: str, harvester
+) -> Optional[dict]:
+    """Find and optionally upgrade a cached Computaform payload for track + race_day."""
+    if not os.path.isdir(cache_dir):
+        return None
+    slug_variants = {
+        track_norm.replace(" ", "_"),
+        track_norm.replace(" ", ""),
+    }
+    exact_meeting_match: Optional[dict] = None
+    date_match: Optional[dict] = None
+
+    for fname in sorted(os.listdir(cache_dir)):
+        if not fname.endswith(".json") or fname.startswith("any_daily_tips"):
+            continue
+        if "computaform" not in fname.lower():
+            continue
+        fpath = os.path.join(cache_dir, fname)
+        try:
+            with open(fpath, "r") as f:
+                data = json.load(f)
+        except Exception:
+            continue
+        if not isinstance(data, dict) or data.get("source") == "stub":
+            continue
+
+        file_track = str(data.get("track") or "").lower().strip()
+        file_slugs = {file_track.replace(" ", "_"), file_track.replace(" ", "")}
+        fname_prefix = fname.lower().split("_computaform_")[0]
+        if not (
+            slug_variants & file_slugs
+            or any(s in fname_prefix or fname_prefix in s for s in slug_variants if s)
+        ):
+            continue
+
+        m_date = data.get("meeting_date")
+        c_date = data.get("date")
+        if m_date != race_day and c_date != race_day:
+            continue
+
+        if harvester._needs_enrichment_upgrade(data):
+            data = harvester._apply_enrichment(
+                data,
+                data.get("raw_text") or "",
+                data.get("track") or track_norm,
+                data.get("source") or "Computaform SA",
+            )
+            try:
+                with open(fpath, "w") as wf:
+                    json.dump(data, wf, indent=2)
+            except OSError:
+                pass
+
+        if m_date == race_day:
+            exact_meeting_match = data
+            break
+        date_match = data
+
+    return exact_meeting_match or date_match
+
+
+@router.get("/racing/pdf-enrichment")
+async def get_pdf_enrichment(
+    track: str = Query(..., description="Track name (e.g. Kenilworth, Wolverhampton)"),
+    race_day: Optional[str] = Query(
+        default=None, description="Meeting date in YYYY-MM-DD (default SAST today)"
+    ),
+):
+    """Return Computaform SA/UK PDF enrichment for a track and race_day."""
+    from core_agent.skills.parsers.pdf_harvester import PDFHarvester
+
+    track_norm = _normalize_enrichment_track(track)
+    if race_day is None:
+        sa_tz = pytz.timezone("Africa/Johannesburg")
+        target_day = datetime.now(sa_tz).date().isoformat()
+    else:
+        try:
+            target_day = date.fromisoformat(race_day.strip()).isoformat()
+        except ValueError:
+            raise HTTPException(
+                status_code=400, detail=f"Invalid race_day (expected YYYY-MM-DD): {race_day}"
+            )
+
+    cache_dir = str(DATA_DIR / "pdf_cache")
+    harvester = PDFHarvester(cache_dir=cache_dir)
+
+    cached = _find_cached_enrichment(cache_dir, track_norm, target_day, harvester)
+    if cached and (cached.get("races") or cached.get("runners")):
+        return _format_enrichment_payload(cached, target_day)
+
+    track_compact = track_norm.replace(" ", "").replace("_", "")
+    is_sa = track_compact in ALLOWED_TRACKS
+    intel_type = "Computaform SA" if is_sa else "Computaform UK"
+
+    payload = await harvester.get_latest_racing_intelligence(
+        track=track_norm,
+        intelligence_type=intel_type,
+        specific_date=target_day,
+    )
+    if is_sa and (not payload or payload.get("source") == "stub"):
+        # SA cards can be published under an earlier harvest date with meeting_date == target_day
+        ahead_payload = await harvester.get_latest_racing_intelligence(
+            track=track_norm,
+            intelligence_type="Computaform SA",
+        )
+        if ahead_payload and ahead_payload.get("source") != "stub":
+            if ahead_payload.get("meeting_date") in (target_day, None):
+                payload = ahead_payload
+
+    if (
+        not payload
+        or payload.get("source") == "stub"
+        or (not payload.get("races") and not payload.get("runners"))
+    ):
+        return {"available": False}
+
+    return _format_enrichment_payload(payload, target_day)

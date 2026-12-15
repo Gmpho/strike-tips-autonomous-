@@ -22,7 +22,7 @@ import {
 // jsPDF (~450 kB) is imported on demand inside the click handler, not here:
 // the preview must open instantly on a phone, and most visits never download.
 import { racecardFilename } from '../../utils/racecardFilename.ts';
-import type { RacecardPdfData } from '../../types/racecard.ts';
+import type { PdfEnrichmentData, RacecardPdfData } from '../../types/racecard.ts';
 
 type SaveState = 'idle' | 'working' | 'done' | 'error';
 
@@ -66,22 +66,87 @@ export const PdfPicksView: React.FC = () => {
   const [shareState, setShareState] = useState<SaveState>('idle');
   const [message, setMessage] = useState<string | null>(null);
   const [fileSize, setFileSize] = useState<number | null>(null);
+  const [enrichment, setEnrichment] = useState<PdfEnrichmentData | null>(null);
+  const [enrichmentLoading, setEnrichmentLoading] = useState<boolean>(false);
+  const [logoDataUrl, setLogoDataUrl] = useState<string | null>(null);
 
   const activeMeeting = meetings.find((m) => m.key === selected) ?? meetings[0] ?? null;
 
+  useEffect(() => {
+    let cancelled = false;
+    fetch('/logo-128.png')
+      .then((res) => (res.ok ? res.arrayBuffer() : null))
+      .then((buf) => {
+        if (!buf || cancelled) return;
+        const bytes = new Uint8Array(buf);
+        let binary = '';
+        for (let i = 0; i < bytes.length; i += 1) {
+          binary += String.fromCharCode(bytes[i]);
+        }
+        setLogoDataUrl(`data:image/png;base64,${btoa(binary)}`);
+      })
+      .catch(() => {
+        // Logo is optional; PDF banner falls back cleanly without it.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!activeMeeting || !activeMeeting.track || activeMeeting.raceDay === 'Unknown') {
+      setEnrichment(null);
+      setEnrichmentLoading(false);
+      return;
+    }
+
+    const controller = new AbortController();
+    setEnrichmentLoading(true);
+    const params = new URLSearchParams({
+      track: activeMeeting.track,
+      race_day: activeMeeting.raceDay,
+    });
+
+    fetch(`/api/racing/pdf-enrichment?${params.toString()}`, { signal: controller.signal })
+      .then((res) => (res.ok ? (res.json() as Promise<PdfEnrichmentData>) : null))
+      .then((payload) => {
+        if (!controller.signal.aborted) {
+          setEnrichment(payload && payload.available ? payload : null);
+          setEnrichmentLoading(false);
+        }
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) {
+          setEnrichment(null);
+          setEnrichmentLoading(false);
+        }
+      });
+
+    return () => {
+      controller.abort();
+    };
+  }, [activeMeeting?.track, activeMeeting?.raceDay]);
+
   const data = useMemo<RacecardPdfData | null>(() => {
     if (!activeMeeting) return null;
-    return buildRacecardData(eventList, activeMeeting.key, { edition: 'single' });
-  }, [eventList, activeMeeting]);
+    return buildRacecardData(eventList, activeMeeting.key, {
+      edition: 'single',
+      enrichment,
+      logoDataUrl,
+    });
+  }, [eventList, activeMeeting, enrichment, logoDataUrl]);
 
   const filename = data ? racecardFilename(data) : null;
 
   const buildBlob = async () => {
     if (!data) throw new Error('No meeting selected.');
-    const { racecardBlob, downloadRacecardPdf } = await import('../../utils/racecardPdf.ts');
-    const blob = racecardBlob(data);
+    const { racecardBlob, downloadRacecardPdf, loadStrikeTipsLogoDataUrl } = await import(
+      '../../utils/racecardPdf.ts'
+    );
+    const resolvedLogo = logoDataUrl ?? (await loadStrikeTipsLogoDataUrl());
+    const blob = racecardBlob(data, { logoDataUrl: resolvedLogo });
     setFileSize(blob.size);
-    return { blob, downloadRacecardPdf };
+    return { blob, downloadRacecardPdf, resolvedLogo };
   };
 
   const handleSave = async () => {
@@ -147,6 +212,21 @@ export const PdfPicksView: React.FC = () => {
             <span className="px-2 py-0.5 rounded-full text-[9px] font-black uppercase tracking-widest bg-amber-500/15 text-amber-400 border border-amber-500/30">
               Beta
             </span>
+            {activeMeeting && (
+              <span
+                className={`px-2 py-0.5 rounded-full text-[9px] font-black uppercase tracking-wider border ${
+                  enrichment?.available
+                    ? 'bg-emerald-500/15 text-emerald-400 border-emerald-500/30'
+                    : 'bg-theme-secondary text-theme-secondary border-theme'
+                }`}
+              >
+                {enrichmentLoading
+                  ? 'Checking Computaform…'
+                  : enrichment?.available
+                    ? 'Computaform SA/UK enriched'
+                    : 'Board snapshot only'}
+              </span>
+            )}
           </div>
           <p className="mt-1 text-xs text-theme-secondary max-w-xl">
             An A4 racecard with a readable form note for every runner: the published insight as

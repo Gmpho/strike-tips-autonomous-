@@ -6,8 +6,9 @@ import time
 import httpx
 import io
 import fitz
-from datetime import date
-from typing import Dict, List, Optional
+from datetime import date, datetime, timedelta
+from typing import Dict, List, Optional, Tuple
+from zoneinfo import ZoneInfo
 from bs4 import BeautifulSoup
 from core_agent.skills.parsers.pdf_discovery import PDFDiscoveryService
 from core_agent.skills.parsers.race_dates import meeting_date_from_text as _meeting_date_from_text
@@ -16,6 +17,26 @@ logger = logging.getLogger("pdf-harvester")
 
 # How long a "no PDF today" answer is trusted (see get_latest_racing_intelligence).
 _MISS_TTL_SECS = 90 * 60
+_SA_LOOKAHEAD_DAYS = 3
+
+
+def _sast_today() -> date:
+    """Return today's date in SAST (Africa/Johannesburg)."""
+    return datetime.now(ZoneInfo("Africa/Johannesburg")).date()
+
+
+def _clean_text(s: str) -> str:
+    """Strip PDF control artifacts like backspace (\\x08) and collapse spaces."""
+    if not s:
+        return ""
+    return re.sub(r"\s+", " ", s.replace("\x08", "")).strip()
+
+
+def _norm_horse_name(name: str) -> str:
+    """Normalize horse name for cross-section matching."""
+    n = _clean_text(name).replace("\u2019", "'").replace("\u2018", "'")
+    n = re.sub(r"\s*\([A-Z]{2,3}\)\s*$", "", n)
+    return n.upper()
 
 
 class PDFHarvester:
@@ -23,6 +44,7 @@ class PDFHarvester:
 
     INTELLIGENCE_URLS = {
         "Computaform SA": f"{CDN_BASE}/ComputaformSA/{{track}}@{{date}}.pdf",
+        "Computaform UK": f"{CDN_BASE}/ComputaformUK/{{track}}(UK)@{{date}}.pdf",
         "Daily Tips": f"{CDN_BASE}/Tips/TIPPINGSHEET@{{date}}.pdf",
     }
 
@@ -41,6 +63,43 @@ class PDFHarvester:
             return self.SPONSORED_TRACKS[lowered]
         return track.upper()
 
+    def _candidate_urls(
+        self,
+        track: str,
+        intelligence_type: str,
+        cand_date: str,
+        precomputed_url: Optional[str],
+    ) -> List[str]:
+        if precomputed_url:
+            return [precomputed_url]
+        formatted_date = cand_date.replace("-", ".")
+        code = self._get_track_code(track)
+        if intelligence_type == "Computaform UK":
+            return [
+                f"{self.CDN_BASE}/ComputaformUK/{code}(UK)@{formatted_date}.pdf",
+                f"{self.CDN_BASE}/ComputaformUK/{code}@{formatted_date}.pdf",
+            ]
+        url_template = self.INTELLIGENCE_URLS.get(intelligence_type, "")
+        if not url_template:
+            return []
+        return [url_template.format(track=code, date=formatted_date)]
+
+    def _needs_enrichment_upgrade(self, cached: Dict) -> bool:
+        """True when a cached Computaform payload predates the enriched schema."""
+        if not cached.get("raw_text"):
+            return False
+        source = (cached.get("source") or "").lower()
+        if "daily tips" in source or source == "stub":
+            return False
+        if "meeting_stats" not in cached:
+            return True
+        races = cached.get("races") or {}
+        if isinstance(races, dict) and races:
+            first_race = next(iter(races.values()))
+            if isinstance(first_race, dict) and "top_cform" not in first_race:
+                return True
+        return False
+
     async def get_latest_racing_intelligence(
         self,
         track: str,
@@ -48,87 +107,133 @@ class PDFHarvester:
         specific_date: Optional[str] = None,
         precomputed_url: Optional[str] = None,
     ) -> Dict:
-        today = specific_date or date.today().isoformat()
-        cache_key = f"{track}_{intelligence_type}_{today}".replace(" ", "_").lower()
-        cache_file = os.path.join(self.cache_dir, f"{cache_key}.json")
+        base_today = _sast_today()
+        if specific_date:
+            candidate_dates = [specific_date]
+        elif intelligence_type == "Computaform SA":
+            candidate_dates = [
+                (base_today + timedelta(days=offset)).isoformat()
+                for offset in range(_SA_LOOKAHEAD_DAYS + 1)
+            ]
+        else:
+            candidate_dates = [base_today.isoformat()]
 
-        if os.path.exists(cache_file):
-            with open(cache_file) as f:
-                cached = json.load(f)
-            if not cached.get("meeting_date"):
-                # Cached before the meeting date was captured (or from an
-                # older build): recover it from the card text we already
-                # hold instead of re-fetching the PDF (Nov-2026: the cache
-                # outlives the deploy, so the Saturday cards were still
-                # dated "today").
-                cached["meeting_date"] = _meeting_date_from_text(
-                    cached.get("raw_text") or ""
-                )
-            return {**cached, "cached": True}
+        all_missing_cached = True
+        for cand_date in candidate_dates:
+            cache_key = f"{track}_{intelligence_type}_{cand_date}".replace(" ", "_").lower()
+            cache_file = os.path.join(self.cache_dir, f"{cache_key}.json")
 
-        # Negative cache: tracks with no meeting today (Vaal / Scottsville /
-        # Durbanville on 2026-11-04) 404 on every probe, and the 15-min
-        # continuous scan re-probed them all day. Remember "no PDF" briefly —
-        # long enough to stop the hammering, short enough that a late upload
-        # still gets picked up.
-        miss_file = os.path.join(self.cache_dir, f"{cache_key}.missing")
-        try:
-            if os.path.exists(miss_file) and (
-                time.time() - os.path.getmtime(miss_file) < _MISS_TTL_SECS
-            ):
-                logger.debug(f"[PDF] {track}: known missing today (cached)")
-                return {**self._stub_intelligence(track, today), "missing_cached": True}
-        except OSError:
-            pass
-
-        # Check ChromaDB before hitting Azure
-        memory_result = await self._check_memory_cache(track, today, intelligence_type)
-        if memory_result:
-            with open(cache_file, "w") as f:
-                json.dump(memory_result, f, indent=2)
-            memory_result["cached"] = True
-            return memory_result
-
-        url = precomputed_url
-        if not url:
-            url_template = self.INTELLIGENCE_URLS.get(intelligence_type, "")
-            formatted_date = today.replace("-", ".")
-            url = url_template.format(
-                track=self._get_track_code(track), date=formatted_date
-            )
-
-        from core_agent.core.http_client import get_async_client
-        client = get_async_client(timeout=15)
-        try:
-            response = await client.get(url, allow_redirects=True)
-
-            if response.status_code == 404:
-                logger.info(
-                    f"[PDF] 404 for {url}. Discovering dynamic URL for {track}..."
-                )
-                discovered_url = await PDFDiscoveryService.get_live_pdf_url(track, today)
-                if discovered_url:
-                    logger.info(f"[PDF] Discovery successful: {discovered_url}")
-                    response = await client.get(
-                        discovered_url, allow_redirects=True
+            if os.path.exists(cache_file):
+                with open(cache_file) as f:
+                    cached = json.load(f)
+                if not cached.get("meeting_date"):
+                    cached["meeting_date"] = _meeting_date_from_text(
+                        cached.get("raw_text") or ""
                     )
+                if self._needs_enrichment_upgrade(cached):
+                    cached = self._apply_enrichment(
+                        cached,
+                        cached.get("raw_text") or "",
+                        track,
+                        intelligence_type,
+                    )
+                    try:
+                        with open(cache_file, "w") as f:
+                            json.dump(cached, f, indent=2)
+                    except OSError:
+                        pass
+                return {**cached, "cached": True}
 
-            if response.status_code == 200:
-                return await self._parse_pdf_bytes(
-                    response.content, track, today, intelligence_type, cache_file
-                )
-        except Exception as e:
-            logger.error(f"Download failed for {track}: {e}")
+            miss_file = os.path.join(self.cache_dir, f"{cache_key}.missing")
+            miss_fresh = False
+            try:
+                if os.path.exists(miss_file) and (
+                    time.time() - os.path.getmtime(miss_file) < _MISS_TTL_SECS
+                ):
+                    miss_fresh = True
+            except OSError:
+                pass
+            if miss_fresh:
+                logger.debug(f"[PDF] {track} ({cand_date}): known missing (cached)")
+                continue
+            all_missing_cached = False
 
-        # Remember the miss so the 15-min scan stops re-probing an
-        # uploading-nothing track (see the negative-cache read at the top).
-        try:
-            os.makedirs(self.cache_dir, exist_ok=True)
-            with open(miss_file, "w") as f:
-                f.write(today)
-        except OSError:
-            pass
-        return self._stub_intelligence(track, today)
+            # Check ChromaDB before hitting Azure
+            memory_result = await self._check_memory_cache(
+                track, cand_date, intelligence_type
+            )
+            if memory_result:
+                with open(cache_file, "w") as f:
+                    json.dump(memory_result, f, indent=2)
+                memory_result["cached"] = True
+                return memory_result
+
+            from core_agent.core.http_client import get_async_client
+
+            client = get_async_client(timeout=15)
+            urls = self._candidate_urls(track, intelligence_type, cand_date, precomputed_url)
+            try:
+                response = None
+                for url in urls:
+                    resp = await client.get(url, allow_redirects=True)
+                    if resp.status_code == 200:
+                        response = resp
+                        break
+                    response = resp
+
+                if (response is None or response.status_code == 404) and not precomputed_url:
+                    discovered_url = None
+                    if intelligence_type == "Computaform SA":
+                        discovered_url = await PDFDiscoveryService.get_live_pdf_url(
+                            track, cand_date
+                        )
+                    if not discovered_url:
+                        try:
+                            from core_agent.skills.parsers.tab_content import (
+                                find_computaform_entry,
+                            )
+
+                            region = "UK" if intelligence_type == "Computaform UK" else "SA"
+                            entry = await find_computaform_entry(
+                                track,
+                                region=region,
+                                day=cand_date,
+                                days_ahead=0,
+                            )
+                            if entry and entry.get("path"):
+                                discovered_url = entry["path"]
+                        except Exception as disc_err:
+                            logger.debug(f"[PDF] tab_content discovery failed: {disc_err}")
+                    if discovered_url:
+                        logger.info(f"[PDF] Discovery successful: {discovered_url}")
+                        response = await client.get(
+                            discovered_url, allow_redirects=True
+                        )
+
+                if response is not None and response.status_code == 200:
+                    parsed = await self._parse_pdf_bytes(
+                        response.content,
+                        track,
+                        cand_date,
+                        intelligence_type,
+                        cache_file,
+                    )
+                    if parsed.get("source") != "stub":
+                        return parsed
+            except Exception as e:
+                logger.error(f"Download failed for {track} ({cand_date}): {e}")
+
+            try:
+                os.makedirs(self.cache_dir, exist_ok=True)
+                with open(miss_file, "w") as f:
+                    f.write(cand_date)
+            except OSError:
+                pass
+
+        stub = self._stub_intelligence(track, candidate_dates[0])
+        if all_missing_cached:
+            stub["missing_cached"] = True
+        return stub
 
     async def _parse_pdf_bytes(
         self,
@@ -149,6 +254,45 @@ class PDFHarvester:
         except Exception as e:
             logger.error(f"Failed to parse PDF for {track}: {e}")
             return self._stub_intelligence(track, today)
+
+        if self._is_uk_computaform(raw_text, intelligence_type):
+            uk_parsed = self._parse_uk_computaform(raw_text)
+            runners = uk_parsed["runners"]
+            races = uk_parsed["races"]
+            meeting_stats = uk_parsed["meeting_stats"]
+            effective_source = (
+                "Computaform UK"
+                if intelligence_type in ("Computaform UK", "Computaform SA", "")
+                else intelligence_type
+            )
+            self_check = {
+                "pages": num_pages,
+                "races_found": len(races),
+                "tables_detected": len(races),
+                "runners_parsed": len(runners),
+                "parser_ok": (len(runners) > 0 or len(races) == 0),
+            }
+            result = {
+                "source": effective_source,
+                "track": track,
+                "date": today,
+                "meeting_date": _meeting_date_from_text(raw_text),
+                "runners": runners,
+                "races": races,
+                "meeting_stats": meeting_stats,
+                "parsed_tips": [
+                    {"race_number": r["race_number"], "selections": r["name"]}
+                    for r in runners
+                ],
+                "raw_text": raw_text,
+                "cached": False,
+                "self_check": self_check,
+            }
+            with open(cache_file, "w") as f:
+                json.dump(result, f, indent=2)
+            if self.memory and hasattr(self.memory, "store_pdf_racecard"):
+                self.memory.store_pdf_racecard(result)
+            return result
 
         runners = []
         current_race = None
@@ -335,6 +479,10 @@ class PDFHarvester:
         # Parse expanded "No L3 Name R-1-2-3" section for trainer/jockey/ratings
         self._parse_expanded_section(raw_text, runners)
 
+        meeting_stats = {"top_jockeys": [], "whos_hot": [], "top_trainers": []}
+        if "daily tips" not in intelligence_type.lower():
+            meeting_stats = self._enrich_sa_data(raw_text, races, runners, track)
+
         self_check = {
             "pages": num_pages,
             "races_found": race_header_count,
@@ -374,6 +522,7 @@ class PDFHarvester:
             "meeting_date": _meeting_date_from_text(raw_text),
             "runners": runners,
             "races": races,
+            "meeting_stats": meeting_stats,
             "parsed_tips": [
                 {"race_number": r["race_number"], "selections": r["name"]}
                 for r in runners
@@ -650,4 +799,900 @@ class PDFHarvester:
             "parsed_tips": [],
             "raw_text": "",
             "cached": False,
+        }
+
+    # ─── Computaform SA & UK Enrichment ─────────────────────────────────────
+
+    @staticmethod
+    def _is_uk_computaform(raw_text: str, intelligence_type: str = "") -> bool:
+        """Detect Computaform OnLine UK format from intelligence_type or text."""
+        if intelligence_type == "Computaform UK":
+            return True
+        if not raw_text:
+            return False
+        has_top3 = "Top 3 Computer Ratings" in raw_text
+        has_uk_marker = (
+            "OnLine UK" in raw_text
+            or "RUNNERS COMMENTS:" in raw_text
+            or "END RUNNERS (" in raw_text
+        )
+        return has_top3 and has_uk_marker
+
+    def _apply_enrichment(
+        self,
+        payload: Dict,
+        raw_text: str,
+        track: str,
+        intelligence_type: str = "Computaform SA",
+    ) -> Dict:
+        """Re-apply SA or UK Computaform enrichment onto an existing payload."""
+        if not raw_text:
+            return payload
+        if self._is_uk_computaform(raw_text, intelligence_type):
+            uk = self._parse_uk_computaform(raw_text)
+            payload["races"] = uk["races"]
+            payload["runners"] = uk["runners"]
+            payload["meeting_stats"] = uk["meeting_stats"]
+            if payload.get("source") in (None, "", "Computaform SA"):
+                payload["source"] = "Computaform UK"
+            return payload
+
+        races = payload.get("races") or {}
+        runners = payload.get("runners") or []
+        meeting_stats = self._enrich_sa_data(raw_text, races, runners, track)
+        payload["races"] = races
+        payload["runners"] = runners
+        payload["meeting_stats"] = meeting_stats
+        return payload
+
+    def enrich_from_raw_text(
+        self,
+        raw_text: str,
+        track: str = "",
+        intelligence_type: str = "Computaform SA",
+    ) -> Dict:
+        """Parse enrichment fields directly from raw PDF text (helper & testing)."""
+        if self._is_uk_computaform(raw_text, intelligence_type):
+            uk = self._parse_uk_computaform(raw_text)
+            return {
+                "source": "Computaform UK",
+                "meeting_date": _meeting_date_from_text(raw_text),
+                "races": uk["races"],
+                "runners": uk["runners"],
+                "meeting_stats": uk["meeting_stats"],
+            }
+        races: Dict = {}
+        runners: List[Dict] = []
+        meeting_stats = self._enrich_sa_data(raw_text, races, runners, track)
+        return {
+            "source": intelligence_type or "Computaform SA",
+            "meeting_date": _meeting_date_from_text(raw_text),
+            "races": races,
+            "runners": runners,
+            "meeting_stats": meeting_stats,
+        }
+
+    # ── SA Computaform Parsers ──────────────────────────────────────────────
+
+    @staticmethod
+    def _ensure_race_slot(races: Dict, rn: int) -> Dict:
+        """Return race dict for rn regardless of int vs str keys."""
+        if rn in races:
+            return races[rn]
+        if str(rn) in races:
+            return races[str(rn)]
+        races[rn] = {}
+        return races[rn]
+
+    @staticmethod
+    def _parse_int_safe(val: str) -> Optional[int]:
+        v = _clean_text(val).replace("%", "")
+        if not v or v in ("--", "-", "X", "x", "N/A"):
+            return None
+        try:
+            return int(float(v))
+        except ValueError:
+            return None
+
+    @staticmethod
+    def _parse_float_safe(val: str) -> Optional[float]:
+        v = _clean_text(val).replace("%", "")
+        if not v or v in ("--", "-", "X", "x", "N/A"):
+            return None
+        try:
+            return float(v)
+        except ValueError:
+            return None
+
+    def _parse_fast_form_block(self, block: str) -> Optional[Dict]:
+        """Parse SA Computaform 6-column FAST FORM block."""
+        hdr_idx = block.find("BEST WEIGHTED")
+        if hdr_idx == -1:
+            return None
+        body = block[hdr_idx + len("BEST WEIGHTED"):]
+        raw_lines = body.split("\n")
+        cells: List[Tuple[str, str, str]] = []
+        i = 0
+        while i < len(raw_lines):
+            line = raw_lines[i]
+            if "\t" in line:
+                parts = line.split("\t", 1)
+                num_part = _clean_text(parts[0])
+                rest = parts[1].replace("\x08", "\x00")
+                if "\x00" in rest:
+                    name_part, val_part = rest.split("\x00", 1)
+                    name_part = _clean_text(name_part)
+                    val_part = _clean_text(val_part)
+                else:
+                    name_part = _clean_text(rest)
+                    val_part = ""
+                if not val_part and i + 1 < len(raw_lines) and "\t" not in raw_lines[i + 1]:
+                    val_part = _clean_text(raw_lines[i + 1])
+                    i += 1
+                cells.append((num_part, name_part, val_part))
+            i += 1
+
+        if not cells:
+            return None
+
+        cols: List[List[Tuple[int, str, str]]] = [[] for _ in range(6)]
+        for idx, (num_s, name_s, val_s) in enumerate(cells):
+            if not num_s or not name_s:
+                continue
+            try:
+                hn = int(num_s)
+            except ValueError:
+                continue
+            cols[idx % 6].append((hn, name_s, val_s))
+
+        cform_ratings = [
+            {"horse_number": hn, "name": nm, "rating": self._parse_int_safe(val)}
+            for hn, nm, val in cols[0]
+        ]
+        cf_speed_ratings = [
+            {"horse_number": hn, "name": nm, "rating": self._parse_int_safe(val)}
+            for hn, nm, val in cols[1]
+        ]
+        top_1st3_this_dc = [
+            {"horse_number": hn, "name": nm, "pct": self._parse_int_safe(val)}
+            for hn, nm, val in cols[2]
+        ]
+        top_1st3_at_track = [
+            {"horse_number": hn, "name": nm, "pct": self._parse_int_safe(val)}
+            for hn, nm, val in cols[3]
+        ]
+        best_vs_ave_this_dc = [
+            {"horse_number": hn, "name": nm, "value": self._parse_float_safe(val)}
+            for hn, nm, val in cols[4]
+        ]
+        best_weighted = [
+            {"horse_number": hn, "name": nm, "rating": self._parse_int_safe(val)}
+            for hn, nm, val in cols[5]
+        ]
+
+        return {
+            "cform_ratings": cform_ratings,
+            "top_cform": [e["name"] for e in cform_ratings[:3]],
+            "cf_speed_ratings": cf_speed_ratings,
+            "top_speed_horse": cf_speed_ratings[0]["name"] if cf_speed_ratings else None,
+            "top_1st3_this_dc": top_1st3_this_dc,
+            "top_1st3_at_track": top_1st3_at_track,
+            "best_vs_ave_this_dc": best_vs_ave_this_dc,
+            "best_weighted": best_weighted,
+        }
+
+    def _parse_sa_collateral_formlines(
+        self, block_text: str, race_number: int
+    ) -> List[Dict]:
+        """Parse COLLATERAL FORMLINES ... END COLLATERAL FORMLINES RACE N."""
+        hdr = block_text.find("Fin/Lth")
+        body = block_text[hdr + len("Fin/Lth"):] if hdr != -1 else block_text
+        lines = [_clean_text(l) for l in body.split("\n") if _clean_text(l)]
+        date_re = re.compile(r"^(\d{1,2}[A-Z][a-z]{2}\d{2})\s+([A-Z]{2,5})$")
+        date_idxs = [i for i, l in enumerate(lines) if date_re.match(l)]
+        entries: List[Dict] = []
+        prev_horse = ""
+
+        for k, di in enumerate(date_idxs):
+            horse_cand = lines[di - 1] if di > 0 else ""
+            if not horse_cand or re.match(r"^[\d.\s+\-/]+$", horse_cand):
+                horse = prev_horse
+            else:
+                horse = horse_cand
+                prev_horse = horse
+
+            end = date_idxs[k + 1] - 1 if k + 1 < len(date_idxs) else len(lines)
+            chunk = lines[di:end]
+            dm = date_re.match(chunk[0])
+            if not dm:
+                continue
+            date_s, crs_s = dm.group(1), dm.group(2)
+            going = chunk[1] if len(chunk) > 1 else ""
+            race_cls = chunk[2] if len(chunk) > 2 else ""
+            dist_sh = chunk[3] if len(chunk) > 3 else ""
+            dist_m = re.match(r"^(\d+)", dist_sh)
+            dist_str = f"{dist_m.group(1)}m" if dist_m else dist_sh
+
+            dr_idx = None
+            for idx in range(4, len(chunk)):
+                if re.match(r"^\d+-\d+$", chunk[idx]):
+                    dr_idx = idx
+                    break
+
+            jockey = ""
+            wgt = ""
+            draw_s = chunk[dr_idx] if dr_idx is not None else ""
+            if dr_idx is not None and dr_idx >= 5:
+                wgt = chunk[dr_idx - 1]
+                if dr_idx - 2 >= 4 and not re.match(r"^\d+$", chunk[dr_idx - 2]):
+                    jockey = chunk[dr_idx - 2]
+
+            sp = ""
+            fin = ""
+            lth = ""
+            winner = ""
+            w_time = ""
+            if dr_idx is not None:
+                rest = chunk[dr_idx + 1:]
+                odds_tokens = [t.split()[0] for t in rest[:4] if "/" in t]
+                if odds_tokens:
+                    sp = odds_tokens[-1]
+                for wi, tok in enumerate(rest):
+                    if re.match(r"^\*?[A-Za-z].*\s+\d+(?:\.\d+)?$", tok) and not re.match(
+                        r"^\d", tok
+                    ):
+                        winner = tok
+                        if wi >= 1 and " " in rest[wi - 1]:
+                            parts = rest[wi - 1].split()
+                            if len(parts) == 2:
+                                fin, lth = parts[0], parts[1]
+                        elif wi >= 2:
+                            fin, lth = rest[wi - 2], rest[wi - 1]
+                        if wi + 1 < len(rest):
+                            wt_m = re.match(r"^(\d+\.\d+)", rest[wi + 1])
+                            if wt_m:
+                                w_time = wt_m.group(1)
+                        break
+
+            margin = f"{fin} ({lth}L)" if fin and lth else fin
+            entries.append(
+                {
+                    "race": str(race_number),
+                    "horse": horse,
+                    "runner": horse,
+                    "date": date_s,
+                    "course": crs_s,
+                    "track": crs_s,
+                    "going": going,
+                    "race_class": race_cls,
+                    "distance": dist_str,
+                    "jockey": jockey,
+                    "weight": f"{wgt}kg" if wgt else "",
+                    "draw": draw_s,
+                    "sp": sp,
+                    "fin": fin,
+                    "lengths": lth,
+                    "winner_or_second": winner,
+                    "winner": winner,
+                    "margin": margin,
+                    "w_time": w_time,
+                    "text": (
+                        f"SP {sp}" + (f" · W/T {w_time}" if w_time else "")
+                        if sp
+                        else ""
+                    ),
+                }
+            )
+        return entries
+
+    def _parse_sa_stat_table(
+        self, raw_text: str, heading_pattern: str, has_dlw: bool = False, track: str = ""
+    ) -> List[Dict]:
+        """Parse an SA Computaform statistics table (Top Jockeys, Who's Hot, Top Trainers)."""
+        matches = list(re.finditer(heading_pattern, raw_text, re.IGNORECASE))
+        if not matches:
+            return []
+
+        track_clean = re.sub(r"[^a-z0-9]", "", (track or "").lower())
+        regional_tokens = (
+            "SOUTH AFRICA",
+            "WESTERN CAPE",
+            "EASTERN CAPE",
+            "HIGHVELD",
+            "KWAZULU",
+            "GAUTENG",
+            "NORTHERN CAPE",
+        )
+
+        def _score_match(m: re.Match) -> Tuple[int, int]:
+            hdr = m.group(0).upper()
+            hdr_clean = re.sub(r"[^a-z0-9]", "", hdr.lower())
+            if track_clean and track_clean in hdr_clean:
+                return (3, -m.start())
+            if not any(rt in hdr for rt in regional_tokens):
+                return (2, -m.start())
+            if "SOUTH AFRICA" not in hdr:
+                return (1, -m.start())
+            return (0, -m.start())
+
+        best_match = max(matches, key=_score_match)
+        tail = raw_text[best_match.end():best_match.end() + 5000]
+        stakes_hdr = tail.find("\nSTAKES")
+        if stakes_hdr == -1:
+            return []
+        body = tail[stakes_hdr + len("\nSTAKES"):]
+        lines = [_clean_text(l) for l in body.split("\n") if _clean_text(l)]
+
+        step = 12 if has_dlw else 11
+        rows: List[Dict] = []
+        i = 0
+        while i + step - 1 < len(lines):
+            if not re.match(r"^\d+$", lines[i]):
+                break
+            rank = int(lines[i])
+            if rank != len(rows) + 1 and rank > 50:
+                break
+            name = lines[i + 1]
+            if re.match(r"^\d+$", name) or name.startswith("STATISTICS"):
+                break
+            runs_or_rides = self._parse_int_safe(lines[i + 2])
+            wins = self._parse_int_safe(lines[i + 3])
+            win_pct = self._parse_float_safe(lines[i + 4])
+            if has_dlw:
+                dlw = self._parse_int_safe(lines[i + 5])
+                seconds = self._parse_int_safe(lines[i + 6]) or 0
+                thirds = self._parse_int_safe(lines[i + 7]) or 0
+                fourths = self._parse_int_safe(lines[i + 8]) or 0
+                first3_pct = self._parse_float_safe(lines[i + 9])
+                r1_win = self._parse_float_safe(lines[i + 10])
+                stakes = lines[i + 11]
+            else:
+                dlw = None
+                seconds = self._parse_int_safe(lines[i + 5]) or 0
+                thirds = self._parse_int_safe(lines[i + 6]) or 0
+                fourths = self._parse_int_safe(lines[i + 7]) or 0
+                first3_pct = self._parse_float_safe(lines[i + 8])
+                r1_win = self._parse_float_safe(lines[i + 9])
+                stakes = lines[i + 10]
+
+            entry: Dict = {
+                "rank": rank,
+                "name": name,
+                "runs": runs_or_rides,
+                "rides": runs_or_rides,
+                "wins": wins,
+                "win_pct": win_pct,
+                "seconds": seconds,
+                "thirds": thirds,
+                "fourths": fourths,
+                "places": (wins or 0) + seconds + thirds,
+                "first3_pct": first3_pct,
+                "r1_win": r1_win,
+                "stakes": stakes,
+            }
+            if has_dlw:
+                entry["dlw"] = dlw
+            rows.append(entry)
+            i += step
+        return rows
+
+    def _enrich_sa_runner_details(
+        self, section_text: str, race_number: int, runners_by_key: Dict[Tuple[int, str], Dict],
+        runners_by_num: Dict[Tuple[int, int], Dict], runners_list: List[Dict]
+    ) -> None:
+        """Extract speed_rating, cf_rating, and jt_stat from SA horse detail blocks."""
+        # Locate each horse detail block up to Collaterals / end of race
+        end_coll = section_text.find("COLLATERAL FORMLINES")
+        detail_area = section_text[:end_coll] if end_coll != -1 else section_text
+
+        # Find each Shoes..Sp Rate..RR block and look back for horse header & J+T
+        for m in re.finditer(
+            r"Shoes\s*\nCF Rate Headgear\s*\nJockey\s*\nKGs\s*\nMR\s*\nDraw\s*\n"
+            r"([\s\S]{1,220}?)"
+            r"Sp Rate\s*\nRR\s*\n([^\n]+)\s*\n([^\n]+)",
+            detail_area,
+        ):
+            lookback = detail_area[max(0, m.start() - 1200):m.start()]
+
+            # J+T stat
+            jt_matches = list(re.finditer(r"J\+T:\s*([^\n]+)", lookback))
+            jt_stat = _clean_text(jt_matches[-1].group(1)) if jt_matches else None
+
+            # Horse number + name from lookback
+            # Format: "\n1 FLYING SKITT \n3 B g ..." or "\n1\nFLYING SKITT\n..."
+            hdr_matches = list(
+                re.finditer(
+                    r"(?:^|\n)(\d{1,2})\s+([A-Z][A-Z0-9\s\'’\-\.\(\)/]+?)\s*\n"
+                    r"(?=\d\s+[A-Za-z]|Foaled:|FIRST RUN)",
+                    lookback,
+                )
+            )
+            horse_num = None
+            horse_name = ""
+            if hdr_matches:
+                horse_num = int(hdr_matches[-1].group(1))
+                horse_name = _clean_text(hdr_matches[-1].group(2))
+
+            # CF Rate: first integer line in middle block (after optional single-letter shoe)
+            mid_lines = [_clean_text(l) for l in m.group(1).split("\n") if _clean_text(l)]
+            cf_rating: Optional[int] = None
+            for ml in mid_lines:
+                if re.match(r"^[A-Za-z]$", ml):
+                    continue
+                if re.match(r"^\d+$", ml):
+                    cf_rating = int(ml)
+                    break
+
+            # Sp Rate: integer or 'X' (first run)
+            sp_tok = _clean_text(m.group(2))
+            speed_rating = int(sp_tok) if re.match(r"^\d+$", sp_tok) else None
+
+            runner = None
+            if horse_name:
+                runner = runners_by_key.get((race_number, _norm_horse_name(horse_name)))
+            if runner is None and horse_num is not None:
+                runner = runners_by_num.get((race_number, horse_num))
+            if runner is None and horse_name:
+                runner = {
+                    "race_number": race_number,
+                    "horse_number": horse_num,
+                    "name": horse_name,
+                }
+                runners_list.append(runner)
+                runners_by_key[(race_number, _norm_horse_name(horse_name))] = runner
+                if horse_num is not None:
+                    runners_by_num[(race_number, horse_num)] = runner
+
+            if runner is not None:
+                if speed_rating is not None:
+                    runner["speed_rating"] = speed_rating
+                elif "speed_rating" not in runner:
+                    runner["speed_rating"] = None
+                if cf_rating is not None:
+                    runner["cf_rating"] = cf_rating
+                if jt_stat:
+                    runner["jt_stat"] = jt_stat
+
+    def _enrich_sa_data(
+        self, raw_text: str, races: Dict, runners: List[Dict], track: str = ""
+    ) -> Dict:
+        """Enrich SA Computaform races, runners, and meeting_stats from raw_text."""
+        # Strip legend page ("COMPUTAFORM IS PACKED WITH INFO...") so it is never parsed as a race
+        legend_idx = raw_text.find("COMPUTAFORM IS PACKED")
+        card_text = raw_text[:legend_idx] if legend_idx != -1 else raw_text
+
+        meeting_stats = {
+            "top_jockeys": self._parse_sa_stat_table(
+                card_text, r"[^\n]*TOP JOCKEYS BY WINS", has_dlw=False, track=track
+            ),
+            "whos_hot": self._parse_sa_stat_table(
+                card_text,
+                r"[^\n]*WHO[’']S HOT - TOP JOCKEYS BY 1ST3% LAST 28 DAYS",
+                has_dlw=True,
+                track=track,
+            ),
+            "top_trainers": self._parse_sa_stat_table(
+                card_text, r"[^\n]*TOP TRAINERS BY STAKES[^\n]*", has_dlw=False, track=track
+            ),
+        }
+
+        # Index existing runners for fast matching
+        runners_by_key: Dict[Tuple[int, str], Dict] = {}
+        runners_by_num: Dict[Tuple[int, int], Dict] = {}
+        for r in runners:
+            rn = r.get("race_number")
+            if rn is None:
+                continue
+            rn_int = int(rn)
+            if r.get("name"):
+                runners_by_key[(rn_int, _norm_horse_name(r["name"]))] = r
+            if r.get("horse_number") is not None:
+                runners_by_num[(rn_int, int(r["horse_number"]))] = r
+
+        # Locate each race's detailed section via "<rn>\nDC:"
+        dc_markers = list(re.finditer(r"(?:^|\n)(\d{1,2})\s*\nDC:", card_text))
+        sections: List[Tuple[int, int, int]] = []
+        if dc_markers:
+            for idx, m in enumerate(dc_markers):
+                rn = int(m.group(1))
+                start = m.start()
+                end = dc_markers[idx + 1].start() if idx + 1 < len(dc_markers) else len(card_text)
+                sections.append((rn, start, end))
+        else:
+            # Fallback if a fixture only has FAST FORM / COLLATERAL FORMLINES
+            ff_markers = list(re.finditer(r"FAST FORM", card_text))
+            for idx, m in enumerate(ff_markers):
+                end = ff_markers[idx + 1].start() if idx + 1 < len(ff_markers) else len(card_text)
+                end_coll = re.search(
+                    r"END COLLATERAL FORMLINES RACE (\d+)", card_text[m.start():end]
+                )
+                rn = int(end_coll.group(1)) if end_coll else idx + 1
+                sections.append((rn, m.start(), end))
+
+        for rn, start, end in sections:
+            sec = card_text[start:end]
+            # Skip the "HOW TO READ COMPUTAFORM" legend page if it appears before
+            # the "COMPUTAFORM IS PACKED" footer.
+            if (
+                "Se Agabor" in sec
+                or "LONDON CALL" in sec
+                or "HOW TO READ IT" in sec
+                or "COMPUTAFORM IS PACKED" in sec
+            ):
+                continue
+            race_slot = self._ensure_race_slot(races, rn)
+
+            # 0. Multi-line "No L3 Name ... Fcst" fallback for trainer/jockey win%
+            nl3_idx = sec.find("No L3")
+            ff_idx = sec.find("FAST FORM")
+            if nl3_idx != -1:
+                exp_end = ff_idx if ff_idx != -1 else len(sec)
+                exp_block = sec[nl3_idx:exp_end]
+                exp_lines = [_clean_text(l) for l in exp_block.split("\n") if _clean_text(l)]
+                exp_blob = " ".join(exp_lines)
+                norm_blob = exp_blob.replace("\u2019", "'").replace("\u2018", "'")
+                race_runners = [r for r in runners if r.get("race_number") == rn and r.get("name")]
+                # Find start offset of each runner name in norm_blob so slices never overlap
+                positions: List[Tuple[int, Dict]] = []
+                search_from = 0
+                for rr in race_runners:
+                    n_name = _norm_horse_name(rr["name"])
+                    pos = norm_blob.upper().find(n_name, search_from)
+                    if pos == -1:
+                        pos = norm_blob.upper().find(n_name)
+                    if pos != -1:
+                        positions.append((pos, rr))
+                        search_from = pos + len(n_name)
+                positions.sort(key=lambda x: x[0])
+                for p_idx, (pos, rr) in enumerate(positions):
+                    if rr.get("jockey_win_pct") is not None and rr.get("trainer_win_pct") is not None:
+                        continue
+                    end_pos = positions[p_idx + 1][0] if p_idx + 1 < len(positions) else len(norm_blob)
+                    slice_str = norm_blob[pos:end_pos]
+                    # Trim trailing next-horse number/form tokens before next horse name
+                    slice_str = re.sub(r"\s+\d{1,2}(?:\s+[0-9X]+)?(?:\s+[a-z])?\s*$", "", slice_str)
+                    self._parse_expanded_row(slice_str, [rr])
+            if ff_idx != -1:
+                ff_end = sec.find("TIPSTER", ff_idx)
+                if ff_end == -1:
+                    ff_end = sec.find("WINS/RUNS FROM DRAW", ff_idx)
+                if ff_end == -1:
+                    ff_end = sec.find("PREVIEW:", ff_idx)
+                if ff_end == -1:
+                    ff_end = min(len(sec), ff_idx + 1500)
+                parsed_ff = self._parse_fast_form_block(sec[ff_idx:ff_end])
+                if parsed_ff:
+                    race_slot.update(parsed_ff)
+
+            # 2. TIPSTER
+            tip_m = re.search(
+                r"TIPSTER\s+([^\n]+?)(?=\n(?:Pick\s|Bipot|Jackpot|Double|Place|WINS/RUNS|PREVIEW:|Same Trainer|$))",
+                sec,
+                re.IGNORECASE,
+            )
+            if tip_m:
+                race_slot["tipster"] = _clean_text(tip_m.group(1))
+
+            # 3. WINS/RUNS FROM DRAW
+            draw_m = re.search(
+                r"WINS/RUNS FROM DRAW:\s*([\s\S]+?)(?=\n(?:PREVIEW:|Same Trainer|\d+\s+[A-Z]{2,}|\Z))",
+                sec,
+            )
+            if draw_m:
+                draw_str = _clean_text(draw_m.group(1))
+                race_slot["draw_bias"] = draw_str
+                draw_entries = []
+                for dm in re.finditer(
+                    r"(\d+)\s*-\s*(\d+)/(\d+)\s*\((\d+(?:\.\d+)?)%\)", draw_str
+                ):
+                    draw_entries.append(
+                        {
+                            "draw": int(dm.group(1)),
+                            "wins": int(dm.group(2)),
+                            "runs": int(dm.group(3)),
+                            "win_pct": float(dm.group(4)),
+                        }
+                    )
+                race_slot["wins_runs_from_draw"] = draw_entries
+
+            # 4. COLLATERAL FORMLINES
+            coll_m = re.search(
+                r"COLLATERAL FORMLINES\s*\n([\s\S]*?)END COLLATERAL FORMLINES RACE (\d+)",
+                sec,
+            )
+            if coll_m:
+                race_slot["collateral_formlines"] = self._parse_sa_collateral_formlines(
+                    coll_m.group(1), int(coll_m.group(2))
+                )
+            elif "collateral_formlines" not in race_slot:
+                race_slot["collateral_formlines"] = []
+
+            # 5. Per-runner detailed stats (speed_rating, cf_rating, jt_stat)
+            self._enrich_sa_runner_details(
+                sec, rn, runners_by_key, runners_by_num, runners
+            )
+
+            # Fallback fill runner cf_rating / speed_rating from FAST FORM if missing
+            for item in race_slot.get("cform_ratings") or []:
+                r_match = runners_by_num.get((rn, item["horse_number"])) or runners_by_key.get(
+                    (rn, _norm_horse_name(item["name"]))
+                )
+                if r_match and r_match.get("cf_rating") is None and item.get("rating") is not None:
+                    r_match["cf_rating"] = item["rating"]
+
+            for item in race_slot.get("cf_speed_ratings") or []:
+                r_match = runners_by_num.get((rn, item["horse_number"])) or runners_by_key.get(
+                    (rn, _norm_horse_name(item["name"]))
+                )
+                if r_match and r_match.get("speed_rating") is None and item.get("rating") is not None:
+                    r_match["speed_rating"] = item["rating"]
+
+            # Fallback top_speed_horse from highest runner speed_rating if FAST FORM missed it
+            if not race_slot.get("top_speed_horse"):
+                race_runners = [
+                    r for r in runners
+                    if r.get("race_number") == rn and isinstance(r.get("speed_rating"), int)
+                ]
+                if race_runners:
+                    best_r = max(race_runners, key=lambda r: r["speed_rating"])
+                    race_slot["top_speed_horse"] = best_r["name"]
+
+        return meeting_stats
+
+    # ── UK Computaform OnLine Parser ────────────────────────────────────────
+
+    def _parse_uk_computaform(self, raw_text: str) -> Dict:
+        """Parse Computaform OnLine UK PDF text into races, runners, and meeting_stats."""
+        races: Dict[int, Dict] = {}
+        runners: List[Dict] = []
+
+        # Meeting-level draw comment from page 1 if available
+        page_draw = None
+        dm = re.search(r"DRAW:\s*([^\n]+)", raw_text[:4000])
+        if dm:
+            page_draw = _clean_text(dm.group(1))
+
+        # Locate each race block via "Top 3 Computer Ratings"
+        top3_matches = list(re.finditer(r"Top 3 Computer Ratings", raw_text))
+        for idx, tm in enumerate(top3_matches):
+            # Look backwards to "WIN • PLACE" (or "WIN - PLACE") for race header
+            hdr_start = raw_text.rfind("WIN", max(0, tm.start() - 1200), tm.start())
+            if hdr_start != -1:
+                line_start = raw_text.rfind("\n", max(0, hdr_start - 30), hdr_start)
+                block_start = line_start + 1 if line_start != -1 else hdr_start
+            else:
+                block_start = max(0, tm.start() - 600)
+
+            block_end = (
+                top3_matches[idx + 1].start() - 600
+                if idx + 1 < len(top3_matches)
+                else len(raw_text)
+            )
+            # Tightly bound by END RUNNERS (...) RACE N if present
+            end_run_m = re.search(
+                r"END RUNNERS\s*\(\d+\)\s*RACE\s*(\d+)[^\n]*",
+                raw_text[tm.start():],
+            )
+            if end_run_m:
+                block_end = tm.start() + end_run_m.end()
+
+            hdr_text = raw_text[block_start:tm.start()]
+            hdr_lines = [_clean_text(l) for l in hdr_text.split("\n") if _clean_text(l)]
+
+            rn: Optional[int] = int(end_run_m.group(1)) if end_run_m else None
+            if rn is None and hdr_lines and re.match(r"^\d{1,2}$", hdr_lines[0]):
+                rn = int(hdr_lines[0])
+            if rn is None:
+                rn = idx + 1
+
+            surface = ""
+            distance_m = 0
+            race_name_parts: List[str] = []
+            for hl in hdr_lines:
+                if re.match(r"^\d{1,2}$", hl) or "WIN • PLACE" in hl or "WIN - PLACE" in hl:
+                    continue
+                if hl in ("AW", "Turf", "TURF", "POLY", "Poly", "Sand", "Fibresand", "Tapeta"):
+                    surface = hl
+                    continue
+                dist_m = re.match(r"^(\d{3,4})m$", hl, re.IGNORECASE)
+                if dist_m:
+                    distance_m = int(dist_m.group(1))
+                    continue
+                if (
+                    "Hand Turn" in hl
+                    or "Straight" in hl
+                    or hl.startswith("Course Record")
+                    or hl.startswith("Class ")
+                    or hl in ("Flat", "No", "Yes", "Hurdle", "Chase", "NH Flat")
+                    or hl.startswith("(")
+                ):
+                    continue
+                race_name_parts.append(hl)
+
+            race_block = raw_text[tm.start():block_end]
+
+            # Parse Top 3 Computer Ratings + time + TIPSTER
+            after_top3 = race_block[len("Top 3 Computer Ratings"):]
+            top3_lines = [_clean_text(l) for l in after_top3.split("\n") if _clean_text(l)]
+            top_cform: List[str] = []
+            race_time = ""
+            ti = 0
+            while ti < len(top3_lines) and len(top_cform) < 3:
+                if re.match(r"^\d{1,2}:\d{2}$", top3_lines[ti]):
+                    race_time = top3_lines[ti]
+                    break
+                if re.match(r"^\d{1,2}$", top3_lines[ti]) and ti + 1 < len(top3_lines):
+                    top_cform.append(top3_lines[ti + 1])
+                    ti += 2
+                    continue
+                ti += 1
+            if not race_time:
+                tm_m = re.search(r"\n(\d{1,2}:\d{2})\s*\nGross Stake:", race_block)
+                if tm_m:
+                    race_time = tm_m.group(1)
+
+            tipster = None
+            tip_m = re.search(
+                r"TIPSTER:\s*\n?([\s\S]+?)(?=\n\d+\s*\n)",
+                race_block,
+            )
+            if tip_m:
+                tipster = _clean_text(tip_m.group(1))
+
+            down_in_class = None
+            dic_m = re.search(
+                r"DOWN IN CLASS:\s*([\s\S]+?)(?=\n(?:BETTING:|RUNNERS COMMENTS:|END RUNNERS))",
+                race_block,
+            )
+            if dic_m:
+                down_in_class = _clean_text(dic_m.group(1))
+
+            betting = None
+            bet_m = re.search(
+                r"BETTING:\s*([\s\S]+?)(?=\n(?:RUNNERS COMMENTS:|END RUNNERS))",
+                race_block,
+            )
+            if bet_m:
+                betting = _clean_text(bet_m.group(1))
+
+            # Parse RUNNERS COMMENTS: {horse_num -> comment}
+            comments_by_num: Dict[int, str] = {}
+            rc_m = re.search(
+                r"RUNNERS COMMENTS:\s*\n([\s\S]+?)(?=\n\s*END RUNNERS|\Z)",
+                race_block,
+            )
+            if rc_m:
+                rc_lines = [_clean_text(l) for l in rc_m.group(1).split("\n") if _clean_text(l)]
+                cur_num: Optional[int] = None
+                buf: List[str] = []
+                for rl in rc_lines:
+                    if re.match(r"^\d{1,2}$", rl):
+                        if cur_num is not None and buf:
+                            comments_by_num[cur_num] = " ".join(buf)
+                        cur_num = int(rl)
+                        buf = []
+                    else:
+                        buf.append(rl)
+                if cur_num is not None and buf:
+                    comments_by_num[cur_num] = " ".join(buf)
+
+            # Parse individual UK runners in race_block
+            # Anchored on trainer stats line: "<TRAINER> <runs>-<wins>(<pct>%)-<places>"
+            race_runners: List[Dict] = []
+            rb_lines = [_clean_text(l) for l in race_block.split("\n")]
+            trainer_re = re.compile(
+                r"^(.+?)\s+(\d+-\d+\((\d+(?:\.\d+)?)%\)-\d+)$"
+            )
+            jockey_re = re.compile(
+                r"^(?:(\d+|[Xx\-]+)\s+)?(.+?)\s+(\d+-\d+\((\d+(?:\.\d+)?)%\)-\d+)$"
+            )
+
+            li = 0
+            while li < len(rb_lines):
+                tm_tr = trainer_re.match(rb_lines[li])
+                if tm_tr and li >= 2 and re.match(r"^\d{1,2}$", rb_lines[li - 2]):
+                    h_num = int(rb_lines[li - 2])
+                    h_name = rb_lines[li - 1]
+                    # Skip if this accidentally matched inside Top 3 or non-runner text
+                    if not h_name or h_name.startswith("Gross Stake") or h_name.startswith("TIPSTER"):
+                        li += 1
+                        continue
+                    trainer = _clean_text(tm_tr.group(1))
+                    trainer_stats = tm_tr.group(2)
+                    trainer_win_pct = float(tm_tr.group(3))
+
+                    # Find "Drw" header after trainer line
+                    drw_idx = None
+                    for scan in range(li + 1, min(len(rb_lines), li + 15)):
+                        if rb_lines[scan] == "Drw":
+                            drw_idx = scan
+                            break
+
+                    sr_val: Optional[int] = None
+                    jockey = ""
+                    jockey_stats = ""
+                    jockey_win_pct: Optional[float] = None
+                    weight_kg: Optional[float] = None
+                    hr_val: Optional[int] = None
+                    draw_val: Optional[int] = None
+
+                    if drw_idx is not None:
+                        for jscan in range(drw_idx + 1, min(len(rb_lines), drw_idx + 6)):
+                            jm = jockey_re.match(rb_lines[jscan])
+                            if jm:
+                                if jm.group(1) and re.match(r"^\d+$", jm.group(1)):
+                                    sr_val = int(jm.group(1))
+                                elif jscan > drw_idx + 1 and re.match(r"^\d+$", rb_lines[jscan - 1]):
+                                    sr_val = int(rb_lines[jscan - 1])
+                                jockey = _clean_text(jm.group(2))
+                                jockey_stats = jm.group(3)
+                                jockey_win_pct = float(jm.group(4))
+                                # Following 3 non-empty lines: Wght, HR, Drw
+                                rem = [
+                                    rb_lines[k]
+                                    for k in range(jscan + 1, min(len(rb_lines), jscan + 5))
+                                    if rb_lines[k]
+                                ]
+                                if len(rem) >= 1:
+                                    wm = re.match(r"^(\d+(?:\.\d+)?)", rem[0])
+                                    if wm:
+                                        weight_kg = float(wm.group(1))
+                                if len(rem) >= 2:
+                                    hr_val = self._parse_int_safe(rem[1])
+                                if len(rem) >= 3:
+                                    draw_val = self._parse_int_safe(rem[2])
+                                break
+
+                    raw_comment = comments_by_num.get(h_num, "")
+                    if raw_comment and raw_comment.upper().startswith(h_name.upper()):
+                        pdf_comment = raw_comment[len(h_name):].strip()
+                    else:
+                        pdf_comment = raw_comment or None
+
+                    runner_obj = {
+                        "race_number": rn,
+                        "horse_number": h_num,
+                        "draw": draw_val,
+                        "name": h_name,
+                        "weight_kg": weight_kg,
+                        "speed_rating": sr_val,
+                        "cf_rating": None,
+                        "hr": hr_val,
+                        "trainer": trainer,
+                        "trainer_stats": trainer_stats,
+                        "trainer_win_pct": trainer_win_pct,
+                        "jockey": jockey,
+                        "jockey_stats": jockey_stats,
+                        "jockey_win_pct": jockey_win_pct,
+                        "pdf_comment": pdf_comment,
+                    }
+                    race_runners.append(runner_obj)
+                    runners.append(runner_obj)
+                    li = (drw_idx + 5) if drw_idx is not None else (li + 1)
+                    continue
+                li += 1
+
+            top_speed_horse = None
+            sr_candidates = [r for r in race_runners if isinstance(r.get("speed_rating"), int)]
+            if sr_candidates:
+                top_speed_horse = max(sr_candidates, key=lambda r: r["speed_rating"])["name"]
+
+            races[rn] = {
+                "time": race_time,
+                "race_name": " ".join(race_name_parts).strip(),
+                "distance_m": distance_m,
+                "surface": surface,
+                "top_cform": top_cform,
+                "top_speed_horse": top_speed_horse,
+                "tipster": tipster,
+                "down_in_class": down_in_class,
+                "betting": betting,
+                "draw_bias": page_draw,
+                "collateral_formlines": [],
+            }
+
+        return {
+            "races": races,
+            "runners": runners,
+            "meeting_stats": {"top_jockeys": [], "whos_hot": [], "top_trainers": []},
         }

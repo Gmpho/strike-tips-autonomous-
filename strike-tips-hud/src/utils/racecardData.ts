@@ -17,6 +17,11 @@ import type { RaceEvent, Runner } from '../types/index.ts';
 import type {
   EvidenceRef,
   InsightKind,
+  PdfEnrichmentCollateralFormline,
+  PdfEnrichmentData,
+  PdfEnrichmentMeetingStats,
+  PdfEnrichmentRace,
+  PdfEnrichmentRunner,
   RacecardEdition,
   RacecardPdfData,
   RacecardRunnerRow,
@@ -41,6 +46,29 @@ function realOdds(value: Runner['odds'] | null | undefined): number | null {
   if (typeof value === 'number') return Number.isFinite(value) && value > 0 ? value : null;
   const parsed = Number.parseFloat(String(value ?? ''));
   return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+}
+
+/**
+ * Fold a horse name for comparison against Computaform data.
+ *
+ * Computaform typesets names with curly apostrophes and accents (`CAPTAIN’S
+ * ELECT`, `OBJET D’ ART`, `SHE’S CHOSEN`) and sometimes drops the apostrophe
+ * entirely, while the board carries one ASCII spelling. An exact-character
+ * lookup silently drops the ratings for ~4% of SA runners (55 of 1244 cached
+ * names, measured 15 Dec 2026), so fold case, quotes, dashes and diacritics on
+ * both sides — a name is still matched exactly, just spelled the way both
+ * publishers meant it.
+ */
+export function normalizeHorseName(name: string | null | undefined): string {
+  return String(name ?? '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[\u2018\u2019\u02bc\u2032\u00b4`]/g, "'")
+    .replace(/'/g, '')
+    .replace(/[\u2010-\u2015]/g, '-')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toUpperCase();
 }
 
 /** A form string is only printable when it is a form string, not a placeholder. */
@@ -170,10 +198,93 @@ export function listRacecardMeetings(events: RaceEvent[]): RacecardMeeting[] {
   );
 }
 
+function finiteNumOrNull(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
+function findRaceEnrichment(
+  enrichment: PdfEnrichmentData | null | undefined,
+  raceNo: number,
+): PdfEnrichmentRace | undefined {
+  if (!enrichment?.available || !enrichment.races) return undefined;
+  return (
+    enrichment.races[String(raceNo)] ??
+    enrichment.races[`R${raceNo}`] ??
+    enrichment.races[`Race ${raceNo}`]
+  );
+}
+
+function findRunnerEnrichment(
+  enrichment: PdfEnrichmentData | null | undefined,
+  raceNo: number,
+  horseName: string,
+): PdfEnrichmentRunner | undefined {
+  if (!enrichment?.available || !enrichment.runners) return undefined;
+  const runners = enrichment.runners;
+  const clean = String(horseName ?? '').trim();
+  if (!clean) return undefined;
+
+  const upper = clean.toUpperCase();
+  const direct =
+    runners[`${raceNo}::${clean}`] ??
+    runners[`${raceNo}::${upper}`] ??
+    runners[clean] ??
+    runners[upper];
+  if (direct) return direct;
+
+  // Second pass: same name, different typesetting (curly quotes, accents).
+  // Keys are `${raceNo}::${NAME}`; the race number is preferred but a bare or
+  // differently-numbered key still matches, because a wrong-race rating is
+  // only ever used where the name itself is identical.
+  const target = normalizeHorseName(clean);
+  if (!target) return undefined;
+
+  const targetRace = String(raceNo);
+  let otherRace: PdfEnrichmentRunner | undefined;
+  for (const [key, val] of Object.entries(runners)) {
+    const sep = key.indexOf('::');
+    const keyRace = sep === -1 ? null : key.slice(0, sep).trim();
+    const keyName = sep === -1 ? key : key.slice(sep + 2);
+    if (normalizeHorseName(keyName) !== target) continue;
+    if (keyRace === null || keyRace === targetRace) return val;
+    if (!otherRace) otherRace = val;
+  }
+  return otherRace;
+}
+
+function normalizeFormlines(
+  items: Array<PdfEnrichmentCollateralFormline | string> | undefined,
+): PdfEnrichmentCollateralFormline[] {
+  if (!Array.isArray(items) || items.length === 0) return [];
+  return items
+    .map((entry): PdfEnrichmentCollateralFormline | null => {
+      if (typeof entry === 'string') {
+        const text = entry.trim();
+        return text ? { text } : null;
+      }
+      if (entry && typeof entry === 'object') return entry;
+      return null;
+    })
+    .filter((x): x is PdfEnrichmentCollateralFormline => x !== null);
+}
+
+function hasMeetingStats(stats: PdfEnrichmentMeetingStats | null | undefined): boolean {
+  if (!stats) return false;
+  return Boolean(
+    (stats.top_jockeys && stats.top_jockeys.length > 0) ||
+      (stats.whos_hot && stats.whos_hot.length > 0) ||
+      (stats.top_trainers && stats.top_trainers.length > 0),
+  );
+}
+
 export interface BuildRacecardOptions {
   edition?: RacecardEdition;
   /** ISO timestamp; defaults to now so the PDF reports its real generation time. */
   generatedAt?: string;
+  /** Optional Computaform SA/UK PDF enrichment from /api/racing/pdf-enrichment. */
+  enrichment?: PdfEnrichmentData | null;
+  /** Optional preloaded Strike Tips logo data URL for the PDF banner. */
+  logoDataUrl?: string | null;
 }
 
 /**
@@ -203,12 +314,26 @@ export function buildRacecardData(
 
   const generatedAt = options.generatedAt ?? new Date().toISOString();
   const edition = options.edition ?? 'single';
+  const enrichment = options.enrichment?.available ? options.enrichment : null;
+
+  const collateralByRace: Record<number, PdfEnrichmentCollateralFormline[]> = {};
 
   const summaryRows: RacecardSummaryRow[] = races.map((event) => {
+    const raceNo = raceNumber(event);
     const pick = pickRunner(event);
     const danger = dangerRunner(event);
+    const raceEnrich = findRaceEnrichment(enrichment, raceNo);
+    const formlines = normalizeFormlines(raceEnrich?.collateral_formlines);
+    if (formlines.length > 0) {
+      collateralByRace[raceNo] = formlines;
+    }
+
+    const topCform = Array.isArray(raceEnrich?.top_cform)
+      ? raceEnrich.top_cform.map((s) => String(s).trim()).filter(Boolean)
+      : [];
+
     return {
-      race: raceNumber(event),
+      race: raceNo,
       top_pick: pick?.name ?? '',
       value_danger: danger?.name ?? '',
       // Exotic construction lives in the exotics board, not the race board.
@@ -217,6 +342,10 @@ export function buildRacecardData(
       angle: angleFor(pick),
       edge_pct: edgeOf(pick),
       probability: probabilityOf(pick),
+      top_speed_horse: raceEnrich?.top_speed_horse?.trim() || null,
+      top_cform: topCform.length > 0 ? topCform : null,
+      tipster: raceEnrich?.tipster?.trim() || null,
+      draw_bias: raceEnrich?.draw_bias?.trim() || null,
     };
   });
 
@@ -228,6 +357,7 @@ export function buildRacecardData(
     return (event.runners ?? []).map((runner) => {
       const rawForm = realForm(runner.form);
       const insight = insightFor(runner);
+      const runnerEnrich = findRunnerEnrichment(enrichment, raceNo, runner.name);
 
       return {
         race_no: raceNo,
@@ -238,6 +368,10 @@ export function buildRacecardData(
           .join(' / '),
         odds: realOdds(runner.odds),
         speed_fig: typeof runner.official_rating === 'number' ? runner.official_rating : null,
+        speed_rating: finiteNumOrNull(runnerEnrich?.speed_rating),
+        cf_rating: finiteNumOrNull(runnerEnrich?.cf_rating ?? runnerEnrich?.hr),
+        jockey_win_pct: finiteNumOrNull(runnerEnrich?.jockey_win_pct),
+        trainer_win_pct: finiteNumOrNull(runnerEnrich?.trainer_win_pct),
         days_since_run:
           typeof runner.daysSinceRun === 'number' ? runner.daysSinceRun : null,
         form_raw: rawForm,
@@ -286,6 +420,16 @@ export function buildRacecardData(
     evidence.push({ source: 'Betfair SA extended form feed', as_of: generatedAt });
   }
 
+  if (enrichment) {
+    const pdfSource = enrichment.source_pdf
+      ? `Computaform SA/UK PDF (${enrichment.source_pdf})`
+      : 'Computaform SA/UK PDF';
+    evidence.push({
+      source: pdfSource,
+      as_of: enrichment.meeting_date || generatedAt,
+    });
+  }
+
   const notes: string[] = [
     'Form notes are extracts of published commentary, kept verbatim. The full note is on the dashboard.',
     'Prices are the last captured snapshot, not a live quote. Verify before acting.',
@@ -295,6 +439,10 @@ export function buildRacecardData(
   if (runnerRows.some((r) => r.odds === null)) {
     notes.push('Runners without a captured price show a dash and carry no price-based angle.');
   }
+
+  const meetingStats = hasMeetingStats(enrichment?.meeting_stats)
+    ? enrichment?.meeting_stats ?? null
+    : null;
 
   return {
     id: `${meeting.key}-${edition}`,
@@ -317,5 +465,11 @@ export function buildRacecardData(
     summaryRows,
     runnerRows,
     notes,
+    ...(options.logoDataUrl ? { logoDataUrl: options.logoDataUrl } : {}),
+    ...(Object.keys(collateralByRace).length > 0
+      ? { collateral_formlines_by_race: collateralByRace }
+      : {}),
+    ...(meetingStats ? { meeting_stats: meetingStats } : {}),
+    ...(enrichment?.source_pdf ? { enrichment_source: enrichment.source_pdf } : {}),
   };
 }

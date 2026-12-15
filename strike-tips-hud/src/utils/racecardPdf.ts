@@ -16,7 +16,15 @@
 
 import { jsPDF } from 'jspdf';
 import autoTable, { type RowInput } from 'jspdf-autotable';
-import { editionLabel, insightLabel, type RacecardPdfData, type RacecardRunnerRow } from '../types/racecard.ts';
+import {
+  editionLabel,
+  insightLabel,
+  type PdfEnrichmentCollateralFormline,
+  type PdfEnrichmentStatEntry,
+  type RacecardPdfData,
+  type RacecardRunnerRow,
+  type RacecardSummaryRow,
+} from '../types/racecard.ts';
 import { racecardFilename } from './racecardFilename.ts';
 
 // ---------------------------------------------------------------- palette
@@ -82,8 +90,65 @@ function sastDate(iso: string): string {
   return shifted.toISOString().slice(0, 10);
 }
 
+let cachedLogoDataUrl: string | null | undefined;
+
+/**
+ * Load and cache `/logo-128.png` as a PNG data URL for the PDF banner.
+ * Gracefully returns null in Node tests or when fetch/DOM is unavailable.
+ */
+export async function loadStrikeTipsLogoDataUrl(): Promise<string | null> {
+  if (cachedLogoDataUrl !== undefined) return cachedLogoDataUrl;
+  if (typeof window === 'undefined' || typeof fetch !== 'function') {
+    cachedLogoDataUrl = null;
+    return null;
+  }
+  try {
+    const res = await fetch('/logo-128.png');
+    if (!res.ok) {
+      cachedLogoDataUrl = null;
+      return null;
+    }
+    const buf = await res.arrayBuffer();
+    const bytes = new Uint8Array(buf);
+    let binary = '';
+    for (let i = 0; i < bytes.length; i += 1) {
+      binary += String.fromCharCode(bytes[i]);
+    }
+    cachedLogoDataUrl = `data:image/png;base64,${btoa(binary)}`;
+    return cachedLogoDataUrl;
+  } catch {
+    cachedLogoDataUrl = null;
+    return null;
+  }
+}
+
+function fmtTopSpeedCf(row: RacecardSummaryRow): string {
+  const parts: string[] = [];
+  if (row.top_speed_horse) parts.push(`SP: ${row.top_speed_horse}`);
+  if (row.top_cform && row.top_cform.length > 0) {
+    parts.push(`CF: ${row.top_cform.slice(0, 3).join(', ')}`);
+  }
+  return parts.length > 0 ? parts.join('\n') : DASH;
+}
+
+function fmtRunnerSpCf(r: RacecardRunnerRow): string {
+  const hasSp = r.speed_rating !== undefined && r.speed_rating !== null && Number.isFinite(r.speed_rating);
+  const hasCf = r.cf_rating !== undefined && r.cf_rating !== null && Number.isFinite(r.cf_rating);
+  if (hasSp || hasCf) {
+    return `${fmtNum(r.speed_rating ?? null)} / ${fmtNum(r.cf_rating ?? null)}`;
+  }
+  return r.speed_fig !== null && Number.isFinite(r.speed_fig) ? String(r.speed_fig) : DASH;
+}
+
+function fmtRunnerJtWinPct(r: RacecardRunnerRow): string {
+  const hasJ = r.jockey_win_pct !== undefined && r.jockey_win_pct !== null && Number.isFinite(r.jockey_win_pct);
+  const hasT = r.trainer_win_pct !== undefined && r.trainer_win_pct !== null && Number.isFinite(r.trainer_win_pct);
+  if (!hasJ && !hasT) return DASH;
+  return `${fmtPct(r.jockey_win_pct ?? null)} / ${fmtPct(r.trainer_win_pct ?? null)}`;
+}
+
 // ---------------------------------------------------------------- drawing
-function drawBanner(doc: jsPDF, data: RacecardPdfData): number {
+function drawBanner(doc: jsPDF, data: RacecardPdfData, logoOverride?: string | null): number {
   const y = M;
   const h = 36;
 
@@ -94,18 +159,31 @@ function drawBanner(doc: jsPDF, data: RacecardPdfData): number {
   doc.setFillColor(...GOLD);
   doc.rect(M, y + 4, 1.6, h - 8, 'F');
 
+  const logo = logoOverride ?? data.logoDataUrl ?? (typeof cachedLogoDataUrl === 'string' ? cachedLogoDataUrl : null);
+  let logoRendered = false;
+  if (logo) {
+    try {
+      doc.addImage(logo, 'PNG', M + 5.5, y + 7, 11, 11);
+      logoRendered = true;
+    } catch {
+      logoRendered = false;
+    }
+  }
+
+  const textX = logoRendered ? M + 19.5 : M + 7;
+
   doc.setFont('helvetica', 'bold');
   doc.setFontSize(7.5);
   doc.setTextColor(...GOLD);
-  doc.text('STRIKE TIPS', M + 7, y + 10);
+  doc.text('STRIKE TIPS', textX, y + 10);
 
   doc.setFontSize(7.5);
   doc.setTextColor(150, 160, 172);
-  doc.text(BETA_TAG, M + 7 + doc.getTextWidth('STRIKE TIPS') + 4, y + 10);
+  doc.text(BETA_TAG, textX + doc.getTextWidth('STRIKE TIPS') + 4, y + 10);
 
   doc.setFontSize(21);
   doc.setTextColor(...WHITE);
-  doc.text(String(data.track || DASH), M + 7, y + 21);
+  doc.text(String(data.track || DASH), textX, y + 21);
 
   const meta: string[] = [data.race_day];
   if (data.going) meta.push(`Going ${data.going}`);
@@ -113,7 +191,7 @@ function drawBanner(doc: jsPDF, data: RacecardPdfData): number {
   doc.setFont('helvetica', 'normal');
   doc.setFontSize(8.5);
   doc.setTextColor(178, 188, 200);
-  doc.text(meta.join(`  ${DOT}  `), M + 7, y + 28.5);
+  doc.text(meta.join(`  ${DOT}  `), textX, y + 28.5);
 
   doc.setFont('helvetica', 'bold');
   doc.setFontSize(8);
@@ -345,12 +423,227 @@ function drawFormNotes(
   return y;
 }
 
+const MAX_FORMLINES_PER_RACE = 8;
+
+function formatFormlineRow(item: PdfEnrichmentCollateralFormline): [string, string, string, string] {
+  if (typeof item.text === 'string' && item.text.trim() && !item.runner && !item.winner) {
+    return [DASH, DASH, DASH, item.text.trim()];
+  }
+  const raceDate = [item.race ? `R${item.race}` : '', item.date ?? ''].filter(Boolean).join(' · ') || DASH;
+  const trackDist = [item.track ?? '', item.distance ?? '', item.going ?? ''].filter(Boolean).join(' · ') || DASH;
+  const horses = [item.runner ?? '', item.winner ? `vs ${item.winner}` : ''].filter(Boolean).join(' ') || DASH;
+  const note = [item.margin ?? '', item.weight ?? '', item.text ?? ''].filter(Boolean).join(' · ') || DASH;
+  return [raceDate, trackDist, horses, note];
+}
+
+function drawCollateralFormlines(
+  doc: jsPDF,
+  data: RacecardPdfData,
+  raceNo: number,
+  y: number,
+): number {
+  const raw = data.collateral_formlines_by_race?.[raceNo];
+  if (!raw || raw.length === 0) return y;
+
+  const shown = raw.slice(0, MAX_FORMLINES_PER_RACE);
+
+  if (y + 20 > BODY_BOTTOM) {
+    doc.addPage();
+    drawRunningHeader(doc, data);
+    y = 22;
+  }
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(6.6);
+  doc.setTextColor(...GOLD);
+  doc.text('COLLATERAL FORMLINES', M, y);
+
+  doc.setFont('helvetica', 'normal');
+  doc.setTextColor(...SLATE);
+  doc.text(
+    `showing ${shown.length}${raw.length > MAX_FORMLINES_PER_RACE ? ` of ${raw.length}` : ''} · max ${MAX_FORMLINES_PER_RACE}`,
+    PAGE_W - M,
+    y,
+    { align: 'right' },
+  );
+
+  y += 2.2;
+
+  autoTable(doc, {
+    startY: y,
+    margin: { top: 20, left: M, right: M, bottom: 20 },
+    tableWidth: CONTENT_W,
+    head: [['RACE / DATE', 'TRACK / DIST', 'RUNNER / WINNER', 'FORMLINE']],
+    body: shown.map(formatFormlineRow),
+    theme: 'grid',
+    styles: {
+      font: 'helvetica',
+      fontSize: 6.4,
+      cellPadding: 1.5,
+      textColor: INK,
+      lineColor: BORDER,
+      lineWidth: 0.1,
+      valign: 'middle',
+      overflow: 'linebreak',
+    },
+    headStyles: {
+      fillColor: HEAD_LIGHT,
+      textColor: GREEN,
+      fontStyle: 'bold',
+      fontSize: 6.2,
+      lineColor: BORDER,
+      lineWidth: 0.1,
+    },
+    alternateRowStyles: { fillColor: LIGHT },
+    columnStyles: {
+      0: { cellWidth: 28 },
+      1: { cellWidth: 34 },
+      2: { cellWidth: 46, fontStyle: 'bold' },
+      3: { cellWidth: 74, textColor: SLATE },
+    },
+    rowPageBreak: 'avoid',
+    didDrawPage: () => drawRunningHeader(doc, data),
+  });
+
+  return ((doc as AutoTableDoc).lastAutoTable?.finalY ?? y) + 4;
+}
+
+function drawStatTable(
+  doc: jsPDF,
+  data: RacecardPdfData,
+  y: number,
+  subtitle: string,
+  head: string[],
+  rows: RowInput[],
+): number {
+  if (y + 22 > BODY_BOTTOM) {
+    doc.addPage();
+    drawRunningHeader(doc, data);
+    y = 22;
+  }
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(7.2);
+  doc.setTextColor(...GREEN);
+  doc.text(subtitle, M, y);
+  y += 2;
+
+  autoTable(doc, {
+    startY: y,
+    margin: { top: 20, left: M, right: M, bottom: 20 },
+    tableWidth: CONTENT_W,
+    head: [head],
+    body: rows,
+    theme: 'grid',
+    styles: {
+      font: 'helvetica',
+      fontSize: 6.8,
+      cellPadding: 1.7,
+      textColor: INK,
+      lineColor: BORDER,
+      lineWidth: 0.1,
+      valign: 'middle',
+    },
+    headStyles: {
+      fillColor: HEAD_LIGHT,
+      textColor: GREEN,
+      fontStyle: 'bold',
+      fontSize: 6.4,
+      lineColor: BORDER,
+      lineWidth: 0.1,
+    },
+    alternateRowStyles: { fillColor: LIGHT },
+    columnStyles: {
+      0: { cellWidth: 82, fontStyle: 'bold' },
+      1: { cellWidth: 32, halign: 'right' },
+      2: { cellWidth: 32, halign: 'right' },
+      3: { cellWidth: 36, halign: 'right' },
+    },
+    rowPageBreak: 'avoid',
+    didDrawPage: () => drawRunningHeader(doc, data),
+  });
+
+  return ((doc as AutoTableDoc).lastAutoTable?.finalY ?? y) + 5;
+}
+
+function drawMeetingStatistics(doc: jsPDF, data: RacecardPdfData, y: number): number {
+  const stats = data.meeting_stats;
+  if (!stats) return y;
+  const jockeys = stats.top_jockeys ?? [];
+  const hot = stats.whos_hot ?? [];
+  const trainers = stats.top_trainers ?? [];
+  if (jockeys.length === 0 && hot.length === 0 && trainers.length === 0) return y;
+
+  if (y + 28 > BODY_BOTTOM) {
+    doc.addPage();
+    drawRunningHeader(doc, data);
+    y = 22;
+  }
+
+  y = drawSectionTitle(doc, y, 'Meeting Statistics', 'Computaform SA/UK');
+
+  if (jockeys.length > 0) {
+    y = drawStatTable(
+      doc,
+      data,
+      y,
+      'TOP JOCKEYS',
+      ['JOCKEY', 'WINS', 'RUNS', 'WIN%'],
+      jockeys.slice(0, 8).map((e: PdfEnrichmentStatEntry) => [
+        e.name || DASH,
+        fmtNum(e.wins ?? null),
+        fmtNum(e.runs ?? null),
+        fmtPct(e.win_pct ?? null),
+      ]),
+    );
+  }
+
+  if (hot.length > 0) {
+    y = drawStatTable(
+      doc,
+      data,
+      y,
+      "WHO'S HOT (28D 1ST3%)",
+      ['JOCKEY', 'RUNS', 'PLACES', '1ST3%'],
+      hot.slice(0, 8).map((e: PdfEnrichmentStatEntry) => [
+        e.name || DASH,
+        fmtNum(e.runs ?? null),
+        fmtNum(e.places ?? null),
+        fmtPct(e.first3_pct ?? e.win_pct ?? null),
+      ]),
+    );
+  }
+
+  if (trainers.length > 0) {
+    y = drawStatTable(
+      doc,
+      data,
+      y,
+      'TOP TRAINERS',
+      ['TRAINER', 'WINS', 'RUNS', 'STAKES / WIN%'],
+      trainers.slice(0, 8).map((e: PdfEnrichmentStatEntry) => [
+        e.name || DASH,
+        fmtNum(e.wins ?? null),
+        fmtNum(e.runs ?? null),
+        e.stakes !== undefined && e.stakes !== null
+          ? String(e.stakes)
+          : fmtPct(e.win_pct ?? null),
+      ]),
+    );
+  }
+
+  return y + 2;
+}
+
 // ---------------------------------------------------------------- builders
 /**
  * Build the PDF Picks card. Returns the jsPDF document so callers can either
  * save it directly or hand the blob to the share sheet.
  */
-export function buildRacecardPdf(data: RacecardPdfData): jsPDF {
+export function buildRacecardPdf(
+  data: RacecardPdfData,
+  options?: { logoDataUrl?: string | null },
+): jsPDF {
   const doc = new jsPDF({ unit: 'mm', format: 'a4', orientation: 'portrait' }) as AutoTableDoc;
 
   doc.setProperties({
@@ -361,7 +654,7 @@ export function buildRacecardPdf(data: RacecardPdfData): jsPDF {
     keywords: 'horse racing, value, form, pdf picks, strike tips',
   });
 
-  let y = drawBanner(doc, data);
+  let y = drawBanner(doc, data, options?.logoDataUrl);
   y = drawKpiCard(doc, data, y);
   y = drawSectionTitle(
     doc,
@@ -377,6 +670,7 @@ export function buildRacecardPdf(data: RacecardPdfData): jsPDF {
           r.top_pick || DASH,
           r.value_danger || DASH,
           r.exotic_play || DASH,
+          fmtTopSpeedCf(r),
           r.angle || DASH,
           fmtPct(r.edge_pct, true),
           fmtProb(r.probability),
@@ -385,7 +679,7 @@ export function buildRacecardPdf(data: RacecardPdfData): jsPDF {
           [
             {
               content: 'No races published for this meeting yet.',
-              colSpan: 7,
+              colSpan: 8,
               styles: { halign: 'center' as const, textColor: SLATE, fontStyle: 'italic' as const },
             },
           ],
@@ -395,13 +689,13 @@ export function buildRacecardPdf(data: RacecardPdfData): jsPDF {
     startY: y,
     margin: { top: 20, left: M, right: M, bottom: 20 },
     tableWidth: CONTENT_W,
-    head: [['RACE', 'TOP SELECTION', 'VALUE DANGER', 'EXOTIC PLAY', 'ANGLE', 'EDGE', 'WIN%']],
+    head: [['RACE', 'TOP SELECTION', 'VALUE DANGER', 'EXOTIC PLAY', 'TOP SPEED / CF', 'ANGLE', 'EDGE', 'WIN%']],
     body: overviewBody,
     theme: 'grid',
     styles: {
       font: 'helvetica',
-      fontSize: 7.2,
-      cellPadding: 2.2,
+      fontSize: 7.0,
+      cellPadding: 2.0,
       textColor: INK,
       lineColor: BORDER,
       lineWidth: 0.1,
@@ -412,21 +706,22 @@ export function buildRacecardPdf(data: RacecardPdfData): jsPDF {
       fillColor: GREEN,
       textColor: WHITE,
       fontStyle: 'bold',
-      fontSize: 7,
-      cellPadding: { top: 2.6, bottom: 2.6, left: 2, right: 2 },
+      fontSize: 6.8,
+      cellPadding: { top: 2.5, bottom: 2.5, left: 1.8, right: 1.8 },
     },
     alternateRowStyles: { fillColor: LIGHT },
     columnStyles: {
-      0: { cellWidth: 14, halign: 'center', fontStyle: 'bold' },
-      1: { cellWidth: 38 },
-      2: { cellWidth: 30 },
-      3: { cellWidth: 30 },
-      4: { cellWidth: 44 },
-      5: { cellWidth: 13, halign: 'right' },
-      6: { cellWidth: 13, halign: 'right' },
+      0: { cellWidth: 11, halign: 'center', fontStyle: 'bold' },
+      1: { cellWidth: 31 },
+      2: { cellWidth: 26 },
+      3: { cellWidth: 24 },
+      4: { cellWidth: 30, fontSize: 6.4 },
+      5: { cellWidth: 36 },
+      6: { cellWidth: 12, halign: 'right' },
+      7: { cellWidth: 12, halign: 'right' },
     },
     didParseCell: (hook) => {
-      if (hook.section !== 'body' || hook.column.index !== 5) return;
+      if (hook.section !== 'body' || hook.column.index !== 6) return;
       const raw = String(hook.cell.raw ?? '');
       if (raw === DASH) {
         hook.cell.styles.textColor = SLATE;
@@ -484,13 +779,14 @@ export function buildRacecardPdf(data: RacecardPdfData): jsPDF {
         startY: y,
         margin: { top: 20, left: M, right: M, bottom: 20 },
         tableWidth: CONTENT_W,
-        head: [['DRAW', 'RUNNER', 'JOCKEY / TRAINER', 'PRICE', 'RATING', 'DAYS', 'FORM', 'VERDICT']],
+        head: [['DRAW', 'RUNNER', 'JOCKEY / TRAINER', 'J/T WIN%', 'PRICE', 'SP / CF', 'DAYS', 'FORM', 'VERDICT']],
         body: rows.map((r) => [
           fmtNum(r.draw),
           r.horse || DASH,
           r.jockey_trainer || DASH,
+          fmtRunnerJtWinPct(r),
           fmtOdds(r.odds),
-          fmtNum(r.speed_fig),
+          fmtRunnerSpCf(r),
           fmtDays(r.days_since_run),
           // Plain English first, published code in brackets for audit. The raw
           // squashed code ("3121/30") stays on the dashboard.
@@ -500,8 +796,8 @@ export function buildRacecardPdf(data: RacecardPdfData): jsPDF {
         theme: 'grid',
         styles: {
           font: 'helvetica',
-          fontSize: 7.2,
-          cellPadding: 2,
+          fontSize: 6.9,
+          cellPadding: 1.8,
           textColor: INK,
           lineColor: BORDER,
           lineWidth: 0.1,
@@ -512,20 +808,21 @@ export function buildRacecardPdf(data: RacecardPdfData): jsPDF {
           fillColor: HEAD_LIGHT,
           textColor: GREEN,
           fontStyle: 'bold',
-          fontSize: 6.6,
+          fontSize: 6.3,
           lineColor: BORDER,
           lineWidth: 0.1,
         },
         alternateRowStyles: { fillColor: [252, 252, 253] },
         columnStyles: {
-          0: { cellWidth: 13, halign: 'center' },
-          1: { cellWidth: 36, fontStyle: 'bold' },
-          2: { cellWidth: 32 },
-          3: { cellWidth: 13, halign: 'right' },
-          4: { cellWidth: 15, halign: 'right' },
-          5: { cellWidth: 11, halign: 'right', textColor: SLATE },
-          6: { cellWidth: 33, fontSize: 6.2, textColor: SLATE },
-          7: { cellWidth: 29 },
+          0: { cellWidth: 10, halign: 'center' },
+          1: { cellWidth: 32, fontStyle: 'bold' },
+          2: { cellWidth: 28 },
+          3: { cellWidth: 18, halign: 'right', fontSize: 6.3 },
+          4: { cellWidth: 12, halign: 'right' },
+          5: { cellWidth: 16, halign: 'right' },
+          6: { cellWidth: 10, halign: 'right', textColor: SLATE },
+          7: { cellWidth: 29, fontSize: 6.0, textColor: SLATE },
+          8: { cellWidth: 27 },
         },
         rowPageBreak: 'avoid',
         didDrawPage: () => drawRunningHeader(doc, data),
@@ -533,9 +830,13 @@ export function buildRacecardPdf(data: RacecardPdfData): jsPDF {
 
       y = (doc.lastAutoTable?.finalY ?? y) + 4;
       y = drawFormNotes(doc, data, rows, y);
+      y = drawCollateralFormlines(doc, data, raceNo, y);
       y += 4;
     }
   }
+
+  // --------------------------------------------------- meeting statistics
+  y = drawMeetingStatistics(doc, data, y);
 
   // ------------------------------------------------------------- evidence
   const evidenceLines = data.evidence.filter((e) => e.source);
@@ -611,8 +912,11 @@ function stampFooters(doc: jsPDF, data: RacecardPdfData): void {
 export type DownloadOutcome = 'shared' | 'downloaded' | 'cancelled';
 
 /** Render the card to a Blob once — reused by the file-size hint and the save. */
-export function racecardBlob(data: RacecardPdfData): Blob {
-  return buildRacecardPdf(data).output('blob');
+export function racecardBlob(
+  data: RacecardPdfData,
+  options?: { logoDataUrl?: string | null },
+): Blob {
+  return buildRacecardPdf(data, options).output('blob');
 }
 
 /**
@@ -630,10 +934,10 @@ export function racecardBlob(data: RacecardPdfData): Blob {
  */
 export async function downloadRacecardPdf(
   data: RacecardPdfData,
-  options?: { filename?: string; preferShare?: boolean; blob?: Blob },
+  options?: { filename?: string; preferShare?: boolean; blob?: Blob; logoDataUrl?: string | null },
 ): Promise<DownloadOutcome> {
   const filename = options?.filename || racecardFilename(data);
-  const blob = options?.blob ?? racecardBlob(data);
+  const blob = options?.blob ?? racecardBlob(data, { logoDataUrl: options?.logoDataUrl });
   const preferShare = options?.preferShare === true;
 
   const nav = typeof navigator !== 'undefined' ? navigator : undefined;

@@ -27,6 +27,14 @@ export interface RacecardSummaryRow {
   edge_pct: number | null;
   /** Model win probability 0..1. null when unknown. */
   probability: number | null;
+  /** Computaform top speed horse for this race, when available. */
+  top_speed_horse?: string | null;
+  /** Computaform top 3 CFORM ratings horses, when available. */
+  top_cform?: string[] | null;
+  /** Published tipster selection for this race, when available. */
+  tipster?: string | null;
+  /** Published draw bias summary for this race, when available. */
+  draw_bias?: string | null;
 }
 
 /** Which source a runner's insight text came from. */
@@ -42,6 +50,14 @@ export interface RacecardRunnerRow {
   odds: number | null;
   /** Official rating / speed figure when a real one exists. */
   speed_fig: number | null;
+  /** Computaform speed rating (SA/UK), null when unavailable. */
+  speed_rating?: number | null;
+  /** Computaform CF / HR rating, null when unavailable. */
+  cf_rating?: number | null;
+  /** Jockey win percentage from Computaform stats, null when unavailable. */
+  jockey_win_pct?: number | null;
+  /** Trainer win percentage from Computaform stats, null when unavailable. */
+  trainer_win_pct?: number | null;
   days_since_run: number | null;
   /** Raw published form code, e.g. "3121/30". Empty when not published. */
   form_raw: string;
@@ -54,6 +70,74 @@ export interface RacecardRunnerRow {
   verdict: string;
   pedigree: string | null;
   owner: string | null;
+}
+
+/** One entry in meeting-level jockey/trainer statistics. */
+export interface PdfEnrichmentStatEntry {
+  name: string;
+  wins?: number | null;
+  runs?: number | null;
+  win_pct?: number | null;
+  places?: number | null;
+  first3_pct?: number | null;
+  stakes?: string | number | null;
+  detail?: string | null;
+}
+
+/** Meeting-level statistics from Computaform SA/UK PDFs. */
+export interface PdfEnrichmentMeetingStats {
+  top_jockeys?: PdfEnrichmentStatEntry[];
+  whos_hot?: PdfEnrichmentStatEntry[];
+  top_trainers?: PdfEnrichmentStatEntry[];
+}
+
+/** One collateral formline entry for a race. */
+export interface PdfEnrichmentCollateralFormline {
+  race?: string | number | null;
+  date?: string | null;
+  track?: string | null;
+  distance?: string | null;
+  going?: string | null;
+  winner?: string | null;
+  runner?: string | null;
+  margin?: string | null;
+  weight?: string | null;
+  text?: string | null;
+  [key: string]: unknown;
+}
+
+/** Per-race enrichment payload from GET /api/racing/pdf-enrichment. */
+export interface PdfEnrichmentRace {
+  top_speed_horse?: string | null;
+  top_cform?: string[];
+  tipster?: string | null;
+  draw_bias?: string | null;
+  collateral_formlines?: Array<PdfEnrichmentCollateralFormline | string>;
+  down_in_class?: string | null;
+  betting?: string | null;
+}
+
+/** Per-runner enrichment payload from GET /api/racing/pdf-enrichment. */
+export interface PdfEnrichmentRunner {
+  speed_rating?: number | null;
+  cf_rating?: number | null;
+  hr?: number | null;
+  jockey_win_pct?: number | null;
+  trainer_win_pct?: number | null;
+  jt_stat?: string | null;
+  jockey_stats?: string | null;
+  trainer_stats?: string | null;
+  pdf_comment?: string | null;
+}
+
+/** Response contract for GET /api/racing/pdf-enrichment?track=...&race_day=... */
+export interface PdfEnrichmentData {
+  available: boolean;
+  source_pdf?: string | null;
+  meeting_date?: string | null;
+  races?: Record<string, PdfEnrichmentRace>;
+  runners?: Record<string, PdfEnrichmentRunner>;
+  meeting_stats?: PdfEnrichmentMeetingStats | null;
 }
 
 /** Header KPI strip. Any field may be absent; the renderer prints "—". */
@@ -83,6 +167,14 @@ export interface RacecardPdfData {
   runnerRows: RacecardRunnerRow[];
   /** Optional operator notes printed as footnotes. */
   notes?: string[];
+  /** Optional cached Strike Tips logo data URL for the PDF banner. */
+  logoDataUrl?: string | null;
+  /** Optional collateral formlines keyed by race number (capped at 8 rows in PDF). */
+  collateral_formlines_by_race?: Record<number, PdfEnrichmentCollateralFormline[]>;
+  /** Optional meeting-level jockey/trainer statistics from Computaform SA/UK. */
+  meeting_stats?: PdfEnrichmentMeetingStats | null;
+  /** Optional Computaform SA/UK PDF source identifier. */
+  enrichment_source?: string | null;
 }
 
 /** Human label used in the banner and the filename. */

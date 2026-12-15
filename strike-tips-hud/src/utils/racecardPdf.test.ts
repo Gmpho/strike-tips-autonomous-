@@ -1,0 +1,239 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+
+import { buildRacecardData } from './racecardData.ts';
+import { buildRacecardPdf, loadStrikeTipsLogoDataUrl } from './racecardPdf.ts';
+import type { PdfEnrichmentData } from '../types/racecard.ts';
+import type { RaceEvent } from '../types/index.ts';
+
+function makeEvent(): RaceEvent {
+  return {
+    id: 'kenilworth-r1',
+    course: 'Kenilworth',
+    t: '12:15',
+    raceNumber: '1',
+    race_day: '2026-12-16',
+    distance_m: 1600,
+    runners: [
+      {
+        name: 'Uomo Valeroso',
+        odds: 3.25,
+        form: '41',
+        edge: 6.2,
+        winProbability: 0.31,
+        jockeyName: 'R Fourie',
+        trainerName: 'J S Snaith',
+        draw: 3,
+        official_rating: 81,
+        daysSinceRun: 20,
+      },
+      {
+        name: 'Copper Ridge',
+        odds: 'SP',
+        form: 'N/A',
+        edge: -1.4,
+        jockeyName: 'G van Niekerk',
+        trainerName: 'G Kotzen',
+        draw: 6,
+      },
+    ],
+  };
+}
+
+function makeEnrichment(): PdfEnrichmentData {
+  return {
+    available: true,
+    source_pdf: 'kenilworth_computaform_sa_2026-12-16.pdf',
+    meeting_date: '2026-12-16',
+    races: {
+      '1': {
+        top_speed_horse: 'Uomo Valeroso',
+        top_cform: ['Uomo Valeroso', 'Copper Ridge', 'Third Runner'],
+        tipster: 'Uomo Valeroso (NAP)',
+        draw_bias: 'Draws 1-4 won 6/10',
+        collateral_formlines: Array.from({ length: 12 }, (_, idx) => ({
+          race: `R${idx + 1}`,
+          date: '2026-11-20',
+          track: 'Kenilworth',
+          distance: '1400m',
+          runner: 'Uomo Valeroso',
+          winner: `Rival ${idx + 1}`,
+          margin: `${(idx * 0.25 + 0.5).toFixed(2)}L`,
+        })),
+      },
+    },
+    runners: {
+      '1::Uomo Valeroso': {
+        speed_rating: 92,
+        cf_rating: 88,
+        jockey_win_pct: 21.4,
+        trainer_win_pct: 18.2,
+      },
+      '1::Copper Ridge': {
+        speed_rating: null,
+        cf_rating: null,
+        jockey_win_pct: null,
+        trainer_win_pct: 11.0,
+      },
+    },
+    meeting_stats: {
+      top_jockeys: [{ name: 'R Fourie', wins: 45, runs: 190, win_pct: 23.7 }],
+      whos_hot: [{ name: 'G van Niekerk', runs: 32, places: 18, first3_pct: 56.3 }],
+      top_trainers: [{ name: 'J S Snaith', wins: 38, runs: 210, stakes: 'R4.2m', win_pct: 18.1 }],
+    },
+  };
+}
+
+describe('PDF enrichment contract & renderer', () => {
+  it('maps Computaform SA/UK enrichment onto RacecardPdfData and preserves nulls', () => {
+    const data = buildRacecardData([makeEvent()], 'Kenilworth::2026-12-16', {
+      generatedAt: '2026-12-16T06:00:00+02:00',
+      enrichment: makeEnrichment(),
+    });
+
+    assert.ok(data);
+    assert.equal(data.summaryRows[0].top_speed_horse, 'Uomo Valeroso');
+    assert.deepEqual(data.summaryRows[0].top_cform, ['Uomo Valeroso', 'Copper Ridge', 'Third Runner']);
+    assert.equal(data.summaryRows[0].tipster, 'Uomo Valeroso (NAP)');
+    assert.equal(data.summaryRows[0].draw_bias, 'Draws 1-4 won 6/10');
+
+    const r1 = data.runnerRows[0];
+    assert.equal(r1.speed_rating, 92);
+    assert.equal(r1.cf_rating, 88);
+    assert.equal(r1.jockey_win_pct, 21.4);
+    assert.equal(r1.trainer_win_pct, 18.2);
+
+    // Honesty rule: missing numbers stay null (never 0)
+    const r2 = data.runnerRows[1];
+    assert.equal(r2.speed_rating, null);
+    assert.equal(r2.cf_rating, null);
+    assert.equal(r2.jockey_win_pct, null);
+    assert.equal(r2.trainer_win_pct, 11.0);
+
+    assert.equal(data.collateral_formlines_by_race?.[1]?.length, 12);
+    assert.equal(data.meeting_stats?.top_jockeys?.[0]?.name, 'R Fourie');
+    assert.ok(
+      data.evidence.some((e) => e.source.includes('Computaform SA/UK PDF')),
+      'expected Computaform SA/UK PDF source in evidence[]',
+    );
+  });
+
+  it('omits Computaform evidence when enrichment is unavailable', () => {
+    const data = buildRacecardData([makeEvent()], 'Kenilworth::2026-12-16', {
+      enrichment: { available: false },
+    });
+
+    assert.ok(data);
+    assert.equal(data.summaryRows[0].top_speed_horse, null);
+    assert.equal(data.runnerRows[0].speed_rating, null);
+    assert.equal(data.meeting_stats, undefined);
+    assert.equal(
+      data.evidence.some((e) => e.source.includes('Computaform')),
+      false,
+    );
+  });
+
+  it('matches Computaform names typeset with curly quotes, dropped apostrophes and accents', () => {
+    const event: RaceEvent = {
+      ...makeEvent(),
+      runners: [
+        { name: "Captain's Elect", odds: 3.5, form: '12', jockeyName: 'A Domeyer', trainerName: 'C Bass-Robinson' },
+        { name: 'Objet D Art', odds: 8, form: '3', jockeyName: 'R Fourie', trainerName: 'J S Snaith' },
+        { name: 'Sirene Royale', odds: 12, form: '5', jockeyName: 'G van Niekerk', trainerName: 'G Kotzen' },
+      ],
+    };
+
+    // Spelled exactly as the real Computaform SA cache stores them.
+    const enrichment: PdfEnrichmentData = {
+      available: true,
+      source_pdf: 'kenilworth_computaform_sa_2026-12-16.pdf',
+      meeting_date: '2026-12-16',
+      runners: {
+        '1::CAPTAIN’S ELECT': {
+          speed_rating: 30,
+          cf_rating: 29,
+          jockey_win_pct: 11.9,
+          trainer_win_pct: 13.6,
+        },
+        '1::OBJET D’ ART': {
+          speed_rating: 41,
+          cf_rating: 44,
+          jockey_win_pct: 21.4,
+          trainer_win_pct: 16.4,
+        },
+        '1::SIRÈNE ROYALE': {
+          speed_rating: 37,
+          cf_rating: 35,
+          jockey_win_pct: 4.8,
+          trainer_win_pct: 6.8,
+        },
+      },
+    };
+
+    const data = buildRacecardData([event], 'Kenilworth::2026-12-16', {
+      generatedAt: '2026-12-16T06:00:00+02:00',
+      enrichment,
+    });
+
+    assert.ok(data);
+    // Curly apostrophe vs straight quote.
+    assert.equal(data.runnerRows[0].speed_rating, 30);
+    assert.equal(data.runnerRows[0].cf_rating, 29);
+    assert.equal(data.runnerRows[0].jockey_win_pct, 11.9);
+    // Apostrophe the publisher dropped entirely.
+    assert.equal(data.runnerRows[1].speed_rating, 41);
+    assert.equal(data.runnerRows[1].trainer_win_pct, 16.4);
+    // Accented vowel.
+    assert.equal(data.runnerRows[2].speed_rating, 37);
+    assert.equal(data.runnerRows[2].cf_rating, 35);
+  });
+
+  it('never invents a rating for a horse the enrichment does not list', () => {
+    const data = buildRacecardData([makeEvent()], 'Kenilworth::2026-12-16', {
+      generatedAt: '2026-12-16T06:00:00+02:00',
+      enrichment: {
+        available: true,
+        runners: { '1::SOME OTHER HORSE': { speed_rating: 99, cf_rating: 99 } },
+      },
+    });
+
+    assert.ok(data);
+    for (const row of data.runnerRows) {
+      assert.equal(row.speed_rating, null);
+      assert.equal(row.cf_rating, null);
+    }
+  });
+
+  it('renders enriched PDF with Strike Tips logo, collateral formlines (capped at 8), and meeting stats', () => {
+    const logoBytes = readFileSync(resolve(import.meta.dirname, '../../public/logo-128.png'));
+    const logoDataUrl = `data:image/png;base64,${logoBytes.toString('base64')}`;
+
+    const data = buildRacecardData([makeEvent()], 'Kenilworth::2026-12-16', {
+      generatedAt: '2026-12-16T06:00:00+02:00',
+      enrichment: makeEnrichment(),
+      logoDataUrl,
+    });
+    assert.ok(data);
+
+    const doc = buildRacecardPdf(data);
+    const bytes = new Uint8Array(doc.output('arraybuffer'));
+    assert.match(new TextDecoder('latin1').decode(bytes.slice(0, 8)), /^%PDF-1\.[0-9]$/);
+    assert.match(new TextDecoder('latin1').decode(bytes.slice(-1024)), /%%EOF/);
+    assert.ok(doc.getNumberOfPages() >= 1);
+  });
+
+  it('gracefully skips logo loading and invalid logo data URLs in Node tests', async () => {
+    const loaded = await loadStrikeTipsLogoDataUrl();
+    assert.equal(loaded, null);
+
+    const data = buildRacecardData([makeEvent()], 'Kenilworth::2026-12-16', {
+      logoDataUrl: 'not-a-valid-png-data-url',
+    });
+    assert.ok(data);
+
+    const doc = buildRacecardPdf(data);
+    assert.ok(doc.getNumberOfPages() >= 1);
+  });
+});
