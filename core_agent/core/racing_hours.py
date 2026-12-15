@@ -101,6 +101,10 @@ def has_meetings_today(
     * the last cycle recorded an upstream failure (``fetch_ok`` False) — an
       empty card from a 403/timeout is an outage, not a dark day, and skipping
       it would hide the outage until the card aged out;
+    * the last cycle ran without the edge KV bridge (``edge_kv_available``
+      False) — that writer could not see the races the bridge was serving, so
+      its empty card is evidence about our own reachability, not about the
+      racing day;
     * the card's age cannot be determined at all (no timestamp, no cache
       writer time). Nov-2026: an unknown age used to skip, which turned a
       bookkeeping gap into the same multi-hour freeze — no evidence of a dark
@@ -117,6 +121,17 @@ def has_meetings_today(
     if snapshot.get("fetch_ok") is False:
         # Upstream failed on the last cycle: run again, this is not evidence
         # of a dark day — it is evidence that we have no data.
+        return True
+
+    if snapshot.get("edge_kv_available") is False:
+        # The card was built by a writer that could not consult the edge KV
+        # bridge, so "0 races" describes that writer's egress, not today's
+        # meetings. Dec-2026: a bridge-less writer (serve_api's scheduler)
+        # stamped an empty card every ~25 min; the gate honoured it as a dark
+        # day and skipped the bridged 5-min cron that held 57 priced races, so
+        # the board stayed empty on a day whose only card was a UK evening
+        # meeting. Fail open: let the writer that CAN see the card run.
+        # Absent means a legacy card, which keeps the age rule below.
         return True
 
     limit = DARK_DAY_MAX_AGE_SECS if max_age_secs is None else max_age_secs

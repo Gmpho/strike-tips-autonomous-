@@ -454,6 +454,21 @@ def _save_refresh_state(state: Dict[str, float], now: float) -> None:
 
 
 
+def _utc_clock(value: Any) -> str:
+    """HH:MM UTC for a Betway ``expectedStartEpoch`` (ms or secs).
+
+    Always UTC: the rest of the pipeline treats ``t``/``st`` as UTC wall clock,
+    while a bare ``fromtimestamp`` renders in the HOST zone. A run on a SAST
+    host shifted every off-time +2h, so an 18:30 UK card resolved to
+    "yesterday 18:30" and the off-time closer deleted all UK/US races as
+    overdue before they ever appeared on the board (15 Dec 2026).
+    """
+    epoch = float(value)
+    if epoch > 1e11:  # milliseconds (current stamps are ~1.8e12)
+        epoch /= 1000.0
+    return datetime.fromtimestamp(epoch, timezone.utc).strftime("%H:%M")
+
+
 def _sast_day(value: Any) -> Optional[date]:
     """SAST calendar day for a Betway ``expectedStartEpoch`` (ms or secs).
 
@@ -1211,6 +1226,11 @@ class BetwayAPI:
         try:
             from core_agent.core import cf_kv as _cf_kv
 
+            # Recorded on the card (``edge_kv_available``) so the dark-day gate
+            # can tell an empty result from a writer that COULD see today's
+            # races apart from one whose egress could not. See racing_hours.
+            self._edge_kv_available = bool(_cf_kv.configured())
+
             if not _cf_kv.configured():
                 # Loud once per process. Nov-2026: the Modal secret carried
                 # CLOUDFLARE_API_KEY but not EDGE_KV_ACCOUNT_ID/EDGE_KV_API_TOKEN,
@@ -1590,7 +1610,7 @@ class BetwayAPI:
                 start_epoch = event_obj.get("expectedStartEpoch")
                 if start_epoch:
                     try:
-                        race_time = datetime.fromtimestamp(start_epoch).strftime("%H:%M")
+                        race_time = _utc_clock(start_epoch)
                     except Exception:
                         pass
 
@@ -1720,6 +1740,12 @@ class BetwayAPI:
                     "name": name_text,
                     "t": race_time,
                     "st": race_time,
+                    # Exact off time from Betway. ``t``/``st`` are a wall clock
+                    # with no date, so the off-time closer has to guess which
+                    # day they belong to — and guessed wrong for evening cards
+                    # seen in the morning (15 Dec 2026). This epoch is the
+                    # answer, not a guess.
+                    "bw_start_epoch": start_epoch or None,
                     "raceNumber": race_num,
                     "isFinished": False,
                     "runners": runners,
@@ -1732,7 +1758,15 @@ class BetwayAPI:
             except Exception as e:
                 logger.error(f"Error parsing event {det.get('eventId', '?')}: {e}")
 
-        out = {"events": events, "count": len(events), "fetch_ok": True}
+        out = {
+            "events": events,
+            "count": len(events),
+            "fetch_ok": True,
+            # Whether this cycle could consult the edge KV bridge at all. Only
+            # a writer that could may conclude "no races today" — see the
+            # dark-day gate in core_agent/core/racing_hours.py.
+            "edge_kv_available": bool(getattr(self, "_edge_kv_available", False)),
+        }
         if raw.get("daily_unpriced"):
             out["daily_unpriced"] = raw["daily_unpriced"]
         if raw.get("daily_ids"):

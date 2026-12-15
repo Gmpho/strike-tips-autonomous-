@@ -113,6 +113,62 @@ def test_sanitized_payload_with_fresh_cache_age_skips(monkeypatch):
     assert rh.has_meetings_today(snap) is False
 
 
+# ── bridge provenance (Dec-2026 empty-board freeze) ─────────────────────
+
+def test_empty_card_from_writer_without_bridge_fails_open(monkeypatch):
+    """15 Dec 2026: no SA racing, one UK card at 18:30. A writer with no edge
+    KV bridge stamped a fresh, "successful", EMPTY card every ~25 min. The gate
+    read that as a dark day and skipped the bridged 5-min cron, which held 57
+    priced races — the board stayed empty all morning on a day that had racing.
+
+    A card built without the bridge says nothing about today's meetings.
+    """
+    from core_agent.core import racing_hours as rh
+
+    snap = {"events": {}, "count": 0, "timestamp": _stamp(0),
+            "fetch_ok": True, "edge_kv_available": False,
+            "snapshot_source": "monitor"}
+    monkeypatch.setattr(rh, "_cache_age_secs", lambda now: 30.0)
+    assert rh.has_meetings_today(snap) is True
+
+
+def test_empty_card_from_bridged_writer_is_still_a_dark_day(monkeypatch):
+    """The genuine dark day must still cost ~3 cycles/hour, not one per cron.
+
+    A writer that COULD see the bridge and still found nothing is real
+    evidence, so the skip is preserved.
+    """
+    from core_agent.core import racing_hours as rh
+
+    snap = {"events": {}, "count": 0, "timestamp": _stamp(0),
+            "fetch_ok": True, "edge_kv_available": True,
+            "snapshot_source": "monitor"}
+    monkeypatch.setattr(rh, "_cache_age_secs", lambda now: 30.0)
+    assert rh.has_meetings_today(snap) is False
+
+
+def test_legacy_card_without_bridge_flag_keeps_the_age_rule(monkeypatch):
+    """Cards written before this field existed must behave exactly as before."""
+    from core_agent.core import racing_hours as rh
+
+    fresh = {"events": {}, "count": 0, "timestamp": _stamp(0),
+             "fetch_ok": True, "snapshot_source": "monitor"}
+    stale = dict(fresh)
+    monkeypatch.setattr(rh, "_cache_age_secs", lambda now: 30.0)
+    assert rh.has_meetings_today(fresh) is False
+    monkeypatch.setattr(rh, "_cache_age_secs", lambda now: 45 * 60)
+    assert rh.has_meetings_today(stale) is True
+
+
+def test_bridge_flag_cannot_suppress_a_live_card(monkeypatch):
+    from core_agent.core import racing_hours as rh
+
+    snap = {"events": {"a": {}}, "count": 1, "timestamp": _stamp(0),
+            "edge_kv_available": False}
+    monkeypatch.setattr(rh, "_cache_age_secs", lambda now: 30.0)
+    assert rh.has_meetings_today(snap) is True
+
+
 # ── cache recovery ──────────────────────────────────────────────────────
 
 def test_get_snapshot_refreshes_a_pruned_to_zero_cache(tmp_path, monkeypatch):

@@ -1,5 +1,5 @@
 import re
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Dict, Any, List, Optional
 
 
@@ -15,7 +15,12 @@ class RaceMetadataManager:
         start_epoch = det.get("expectedStartEpoch")
         if start_epoch:
             try:
-                return datetime.fromtimestamp(start_epoch).strftime("%H:%M")
+                # UTC explicitly: the monitor's off-time resolver treats
+                # ``t`` as UTC wall clock, and a bare ``fromtimestamp``
+                # renders in the HOST zone. Running this on a SAST box shifted
+                # every off-time +2h, so evening UK/US races resolved to
+                # "yesterday" and were pruned as overdue (15 Dec 2026).
+                return datetime.fromtimestamp(start_epoch, timezone.utc).strftime("%H:%M")
             except Exception:
                 pass
 

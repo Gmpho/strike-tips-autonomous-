@@ -366,6 +366,24 @@ def _resolve_race_off_utc(event: dict, now_utc: datetime) -> Optional[datetime]:
         if hhmm in {"00:00", "00:01", "23:59"} or delta > 6 * 3600:
             bw_off = None
 
+    # Exact Betway epoch wins over the wall-clock guess above. A day card
+    # legitimately holds races up to ~18h ahead (the evening UK/US meetings,
+    # listed from early morning), which the 6h placeholder guard rejects and
+    # the nearest-day parse can fold into yesterday — closing them as overdue
+    # ~11h before post time (15 Dec 2026: Wolverhampton's whole card). The
+    # epoch needs neither guard nor rollback.
+    bw_epoch = event.get("bw_start_epoch")
+    if bw_epoch:
+        try:
+            secs = float(bw_epoch)
+            if secs > 1e11:  # milliseconds
+                secs /= 1000.0
+            bw_off = datetime.fromtimestamp(
+                secs, tz=timezone.utc
+            ).replace(tzinfo=None)
+        except (TypeError, ValueError, OSError):
+            pass
+
     if bw_off and bf_off:
         if abs((bw_off - bf_off).total_seconds()) > 3 * 3600:
             # Wild disagreement: one of them is a placeholder/stamp error.
@@ -2777,6 +2795,14 @@ class AdaptiveOddsMonitor:
             state["fetch_ok"] = bool(
                 isinstance(betway_state, dict) and betway_state.get("fetch_ok", True)
             )
+            # Did this cycle have the edge KV bridge? An empty card from a
+            # writer that did NOT could not have seen today's meetings, so the
+            # dark-day gate must fail open on it (15 Dec 2026: a bridge-less
+            # writer kept stamping an empty card and starved the bridged cron
+            # that held 57 races).
+            state["edge_kv_available"] = bool(
+                isinstance(betway_state, dict) and betway_state.get("edge_kv_available")
+            )
             state["timestamp"] = datetime.now().isoformat()
             active_ids = list(state["events"].keys())
             _merge_daily_scan_into(state)
@@ -2957,6 +2983,10 @@ class AdaptiveOddsMonitor:
                 state["count"] = len(state["events"])
                 state["fetch_ok"] = bool(
                     isinstance(betway_state, dict) and betway_state.get("fetch_ok", True)
+                )
+                # See the continuous-loop call site above.
+                state["edge_kv_available"] = bool(
+                    isinstance(betway_state, dict) and betway_state.get("edge_kv_available")
                 )
                 state["timestamp"] = datetime.now().isoformat()
                 active_ids = list(state["events"].keys())
