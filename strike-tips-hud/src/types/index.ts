@@ -20,6 +20,8 @@ export interface Runner {
   insightTs?: string;
   /** Betfair SA normalized gear tokens, e.g. "Hood · Blinkers". Absent when unknown. */
   gear?: string;
+  /** Board's own scratch flag. True = declared but not running. */
+  non_runner?: boolean;
   /** Days since the horse's last run (Betfair SA). Absent when unknown. */
   daysSinceRun?: number;
   /** Enriched Betfair form fields (all regions, optional) */

@@ -220,16 +220,26 @@ function drawKpiCard(doc: jsPDF, data: RacecardPdfData, y: number): number {
 
   const row = data.summaryRows[0];
   const headline = data.headline ?? {};
+
+  // A headline play must be a *measured* one. The old fallback borrowed race
+  // 1's top pick for "NAP" and race 1's outsider for "NEXT BEST", so a card
+  // whose own note read "No race on this card carries a measured model edge
+  // yet" still opened with a confident NAP — and promoted an outsider to
+  // NEXT BEST. Print a dash and say why instead.
+  const nap = (headline.nap ?? '').trim();
+  const nextBest = (headline.next_best ?? '').trim();
   const cells: Array<{ label: string; value: string; sub: string }> = [
     {
       label: 'NAP',
-      value: headline.nap || row?.top_pick || DASH,
-      sub: headline.race_label || (row ? `Race ${row.race}` : 'No race published'),
+      value: nap || DASH,
+      sub: nap
+        ? headline.race_label || 'Measured edge'
+        : 'No measured edge',
     },
     {
       label: 'NEXT BEST',
-      value: headline.next_best || row?.value_danger || DASH,
-      sub: row && row.edge_pct !== null ? `Edge ${fmtPct(row.edge_pct, true)}` : 'Edge not measured',
+      value: nextBest || DASH,
+      sub: nextBest ? 'Second measured edge' : 'No measured edge',
     },
     {
       label: 'BEST EXOTIC',
@@ -413,7 +423,7 @@ function drawFormNotes(
     doc.setFontSize(6.6);
     doc.setTextColor(...SLATE);
     doc.text(
-      `${hidden} further runner note${hidden === 1 ? '' : 's'} for this race are on the dashboard.`,
+      `${hidden} further runner note${hidden === 1 ? '' : 's'} for this race ${hidden === 1 ? 'is' : 'are'} on the dashboard.`,
       M + 4,
       y + 1,
     );
@@ -500,6 +510,94 @@ function drawCollateralFormlines(
       1: { cellWidth: 34 },
       2: { cellWidth: 46, fontStyle: 'bold' },
       3: { cellWidth: 74, textColor: SLATE },
+    },
+    rowPageBreak: 'avoid',
+    didDrawPage: () => drawRunningHeader(doc, data),
+  });
+
+  return ((doc as AutoTableDoc).lastAutoTable?.finalY ?? y) + 4;
+}
+
+/**
+ * Per-race horse profile: gear, official rating, claim, pedigree and owner.
+ *
+ * The main runner table has to stay scannable, so these identity fields get
+ * their own compact block instead of five more columns. Every cell falls back
+ * to a dash — a horse with no published gear prints "—", not "None".
+ */
+function drawRunnerProfile(
+  doc: jsPDF,
+  data: RacecardPdfData,
+  rows: RacecardRunnerRow[],
+  y: number,
+): number {
+  const hasAny = rows.some(
+    (r) => r.gear || r.speed_fig !== null || r.claim || r.pedigree || r.owner,
+  );
+  if (!hasAny) return y;
+
+  if (y + 20 > BODY_BOTTOM) {
+    doc.addPage();
+    y = 22;
+  }
+
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(6.6);
+  doc.setTextColor(...GOLD);
+  doc.text('RUNNER PROFILE', M, y);
+
+  doc.setFont('helvetica', 'normal');
+  doc.setTextColor(...SLATE);
+  doc.text('gear · rating · claim · pedigree · owner', PAGE_W - M, y, {
+    align: 'right',
+  });
+
+  y += 2.2;
+
+  autoTable(doc, {
+    startY: y,
+    margin: { top: 20, left: M, right: M, bottom: 20 },
+    tableWidth: CONTENT_W,
+    head: [['DRAW', 'RUNNER', 'GEAR', 'RATING', 'CLAIM', 'PEDIGREE', 'OWNER']],
+    body: rows.map((r) => [
+      fmtNum(r.draw),
+      `${r.horse || DASH}${r.non_runner ? ' (NR)' : ''}`,
+      r.gear || DASH,
+      r.speed_fig !== null && Number.isFinite(r.speed_fig) && r.speed_fig > 0
+        ? String(r.speed_fig)
+        : DASH,
+      r.claim || DASH,
+      r.pedigree || DASH,
+      r.owner || DASH,
+    ]),
+    theme: 'grid',
+    styles: {
+      font: 'helvetica',
+      fontSize: 6.2,
+      cellPadding: 1.4,
+      textColor: INK,
+      lineColor: BORDER,
+      lineWidth: 0.1,
+      valign: 'middle',
+      overflow: 'linebreak',
+    },
+    headStyles: {
+      fillColor: HEAD_LIGHT,
+      textColor: GREEN,
+      fontStyle: 'bold',
+      fontSize: 6.0,
+      lineColor: BORDER,
+      lineWidth: 0.1,
+    },
+    alternateRowStyles: { fillColor: [252, 252, 253] },
+    columnStyles: {
+      0: { cellWidth: 10, halign: 'center' },
+      1: { cellWidth: 34, fontStyle: 'bold' },
+      2: { cellWidth: 24, textColor: SLATE },
+      3: { cellWidth: 14, halign: 'right' },
+      4: { cellWidth: 14, halign: 'right', textColor: SLATE },
+      5: { cellWidth: 46, fontSize: 5.9, textColor: SLATE },
+      6: { cellWidth: 40, fontSize: 5.9, textColor: SLATE },
     },
     rowPageBreak: 'avoid',
     didDrawPage: () => drawRunningHeader(doc, data),
@@ -766,8 +864,13 @@ export function buildRacecardPdf(
       doc.setFont('helvetica', 'normal');
       doc.setFontSize(7);
       doc.setTextColor(196, 214, 205);
+      // A non-runner is not a runner: counting it would misstate the field.
+      const active = rows.filter((r) => !r.non_runner).length;
+      const scratched = rows.length - active;
       doc.text(
-        `${rows.length} runner${rows.length === 1 ? '' : 's'}`,
+        `${active} runner${active === 1 ? '' : 's'}${
+          scratched > 0 ? ` · ${scratched} non-runner${scratched === 1 ? '' : 's'}` : ''
+        }`,
         PAGE_W - M - 4,
         y + 4.8,
         { align: 'right' },
@@ -829,6 +932,7 @@ export function buildRacecardPdf(
       });
 
       y = (doc.lastAutoTable?.finalY ?? y) + 4;
+      y = drawRunnerProfile(doc, data, rows, y);
       y = drawFormNotes(doc, data, rows, y);
       y = drawCollateralFormlines(doc, data, raceNo, y);
       y += 4;

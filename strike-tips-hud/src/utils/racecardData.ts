@@ -71,6 +71,21 @@ export function normalizeHorseName(name: string | null | undefined): string {
     .toUpperCase();
 }
 
+/**
+ * A claiming allowance as published, or null.
+ *
+ * The feed sends "0" for "no claim", and printing "Claim 0" implies a weight
+ * concession the horse does not get. Only a real allowance is printed, and the
+ * figure is shown as published — no unit is invented for it.
+ */
+function realClaim(value: string | number | null | undefined): string | null {
+  const raw = String(value ?? '').trim();
+  if (!raw) return null;
+  const n = Number.parseFloat(raw);
+  if (Number.isFinite(n) && n <= 0) return null;
+  return raw;
+}
+
 /** A form string is only printable when it is a form string, not a placeholder. */
 export function realForm(value: Runner['form'] | null | undefined): string {
   const form = String(value ?? '').trim();
@@ -200,6 +215,19 @@ export function listRacecardMeetings(events: RaceEvent[]): RacecardMeeting[] {
 
 function finiteNumOrNull(value: unknown): number | null {
   return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
+/**
+ * A speed/CF rating is a positive figure.
+ *
+ * Computaform prints 0 for an unrated runner, and 0 is not a rating — the live
+ * Wolverhampton card rendered "0", "52 / 0" and "63 / 0" where the source
+ * published no figure. Values that are not positive become null and print a
+ * dash, so the card never shows a rating nobody published.
+ */
+function ratingOrNull(value: unknown): number | null {
+  const n = finiteNumOrNull(value);
+  return n !== null && n > 0 ? n : null;
 }
 
 function findRaceEnrichment(
@@ -367,9 +395,9 @@ export function buildRacecardData(
           .filter(Boolean)
           .join(' / '),
         odds: realOdds(runner.odds),
-        speed_fig: typeof runner.official_rating === 'number' ? runner.official_rating : null,
-        speed_rating: finiteNumOrNull(runnerEnrich?.speed_rating),
-        cf_rating: finiteNumOrNull(runnerEnrich?.cf_rating ?? runnerEnrich?.hr),
+        speed_fig: ratingOrNull(runner.official_rating),
+        speed_rating: ratingOrNull(runnerEnrich?.speed_rating),
+        cf_rating: ratingOrNull(runnerEnrich?.cf_rating) ?? ratingOrNull(runnerEnrich?.hr),
         jockey_win_pct: finiteNumOrNull(runnerEnrich?.jockey_win_pct),
         trainer_win_pct: finiteNumOrNull(runnerEnrich?.trainer_win_pct),
         days_since_run:
@@ -381,14 +409,22 @@ export function buildRacecardData(
         verdict: verdictFor(runner, runner === pick, runner === danger),
         pedigree: String(runner.pedigree ?? '').trim() || null,
         owner: String(runner.owner ?? '').trim() || null,
+        gear: String(runner.gear ?? '').trim() || null,
+        claim: realClaim(runner.jockey_claim),
+        non_runner: runner.non_runner === true,
       };
     });
   });
 
-  // Headline: the two biggest measured edges across the card.
+  // Headline: the two biggest measured edges across the card. A negative edge
+  // means the model rates the horse *below* the market, so it can never be a
+  // headline play — it is the opposite of one.
   const ranked = races
     .map((event) => ({ event, pick: pickRunner(event) }))
-    .filter((entry) => edgeOf(entry.pick) !== null)
+    .filter((entry) => {
+      const edge = edgeOf(entry.pick);
+      return edge !== null && edge > 0;
+    })
     .sort((a, b) => (edgeOf(b.pick) as number) - (edgeOf(a.pick) as number));
 
   const nap = ranked[0]?.pick;

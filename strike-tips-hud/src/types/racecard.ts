@@ -70,6 +70,12 @@ export interface RacecardRunnerRow {
   verdict: string;
   pedigree: string | null;
   owner: string | null;
+  /** Published tack, e.g. "Blinkers" or "Hood · Tongue Tie". null when none published. */
+  gear?: string | null;
+  /** Jockey claiming allowance as published. null when none or not published. */
+  claim?: string | null;
+  /** Board's own non-runner flag. Never inferred from the jockey name. */
+  non_runner?: boolean;
 }
 
 /** One entry in meeting-level jockey/trainer statistics. */

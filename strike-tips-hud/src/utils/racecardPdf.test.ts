@@ -206,6 +206,137 @@ describe('PDF enrichment contract & renderer', () => {
     }
   });
 
+  it('prints a dash for an unrated runner instead of the 0 Computaform publishes', () => {
+    // The live Wolverhampton card printed "0", "52 / 0" and "63 / 0" — 0 is
+    // Computaform's "not rated", not a rating.
+    const data = buildRacecardData([makeEvent()], 'Kenilworth::2026-12-16', {
+      generatedAt: '2026-12-16T06:00:00+02:00',
+      enrichment: {
+        available: true,
+        runners: {
+          '1::Uomo Valeroso': { speed_rating: 0, cf_rating: 0 },
+          '1::Copper Ridge': { speed_rating: 52, cf_rating: 0, hr: 68 },
+        },
+      },
+    });
+
+    assert.ok(data);
+    assert.equal(data.runnerRows[0].speed_rating, null, '0 is not a speed rating');
+    assert.equal(data.runnerRows[0].cf_rating, null, '0 is not a CF rating');
+    assert.equal(data.runnerRows[1].speed_rating, 52);
+    assert.equal(data.runnerRows[1].cf_rating, 68, 'a 0 CF rating falls through to a real HR');
+  });
+
+  it('names no NAP, NEXT BEST or exotic when nothing has a measured edge', () => {
+    // Every runner here carries no model edge, which is the normal state of a
+    // fresh card. The headline must not borrow race 1's names to fill the gap.
+    const edgeless: RaceEvent = {
+      ...makeEvent(),
+      runners: [
+        { name: 'Uomo Valeroso', odds: 3.25, form: '41', jockeyName: 'R Fourie' },
+        { name: 'Copper Ridge', odds: 'SP', form: 'N/A', jockeyName: 'G van Niekerk' },
+      ],
+    };
+    const data = buildRacecardData([edgeless], 'Kenilworth::2026-12-16', {
+      generatedAt: '2026-12-16T06:00:00+02:00',
+    });
+
+    assert.ok(data);
+    assert.equal(data.headline?.nap, undefined);
+    assert.equal(data.headline?.next_best, undefined);
+    // With no edge and no board selection the overview prints a dash rather
+    // than promoting a horse the model never rated.
+    assert.equal(data.summaryRows[0].top_pick, '');
+  });
+
+  it('never crowns a negative-edge runner as NAP or NEXT BEST', () => {
+    // Both runners are priced above the model's estimate. Naming either of
+    // them a headline play is the opposite of what the number says.
+    const negative: RaceEvent = {
+      ...makeEvent(),
+      runners: [
+        { name: 'Uomo Valeroso', odds: 3.25, form: '41', edge: -4.2 },
+        { name: 'Copper Ridge', odds: 'SP', form: 'N/A', edge: -1.4 },
+      ],
+    };
+    const data = buildRacecardData([negative], 'Kenilworth::2026-12-16', {
+      generatedAt: '2026-12-16T06:00:00+02:00',
+    });
+
+    assert.ok(data);
+    assert.equal(data.headline?.nap, undefined);
+    assert.equal(data.headline?.next_best, undefined);
+  });
+
+  it('carries gear, rating, claim, pedigree and owner onto the card', () => {
+    const detailed: RaceEvent = {
+      ...makeEvent(),
+      runners: [
+        {
+          name: 'Danehill Star',
+          odds: 4.0,
+          form: '113242',
+          jockeyName: "Darragh O'Sullivan",
+          trainerName: 'A W Carroll',
+          draw: 2,
+          daysSinceRun: 13,
+          gear: 'Blinkers',
+          official_rating: 70,
+          jockey_claim: '0',
+          pedigree: 'TEN SOVEREIGNS x ROCKSHINE (FASTNET ROCK)',
+          owner: 'The Rebelle Boys',
+        },
+        {
+          name: 'Copper Ridge',
+          odds: 'SP',
+          form: 'N/A',
+          jockeyName: 'G van Niekerk',
+          gear: '',
+          official_rating: 0,
+          jockey_claim: '3',
+        },
+      ],
+    };
+    const data = buildRacecardData([detailed], 'Kenilworth::2026-12-16', {
+      generatedAt: '2026-12-16T06:00:00+02:00',
+    });
+
+    assert.ok(data);
+    const [first, second] = data.runnerRows;
+    assert.equal(first.gear, 'Blinkers');
+    assert.equal(first.speed_fig, 70);
+    assert.equal(first.claim, null, 'a 0 claim is not a claim');
+    assert.equal(first.pedigree, 'TEN SOVEREIGNS x ROCKSHINE (FASTNET ROCK)');
+    assert.equal(first.owner, 'The Rebelle Boys');
+    // Absent stays absent: empty gear, a 0 rating, but a real 3lb claim.
+    assert.equal(second.gear, null);
+    assert.equal(second.speed_fig, null, '0 is not a rating');
+    assert.equal(second.claim, '3');
+  });
+
+  it('marks a non-runner without counting it as a runner', () => {
+    const card: RaceEvent = {
+      ...makeEvent(),
+      runners: [
+        { name: 'Uomo Valeroso', odds: 3.25, form: '41', jockeyName: 'R Fourie' },
+        {
+          name: 'Mintana',
+          odds: 'SP',
+          form: '362953',
+          jockeyName: 'Non Runner',
+          non_runner: true,
+        },
+      ],
+    };
+    const data = buildRacecardData([card], 'Kenilworth::2026-12-16', {
+      generatedAt: '2026-12-16T06:00:00+02:00',
+    });
+
+    assert.ok(data);
+    assert.equal(data.runnerRows[1].non_runner, true);
+    assert.equal(data.runnerRows[0].non_runner, false);
+  });
+
   it('renders enriched PDF with Strike Tips logo, collateral formlines (capped at 8), and meeting stats', () => {
     const logoBytes = readFileSync(resolve(import.meta.dirname, '../../public/logo-128.png'));
     const logoDataUrl = `data:image/png;base64,${logoBytes.toString('base64')}`;
