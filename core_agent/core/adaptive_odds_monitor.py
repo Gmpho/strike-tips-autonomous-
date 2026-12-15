@@ -1718,6 +1718,40 @@ def _merge_daily_scan_into(state: dict):
                             outsider_runner = matched_r
                             outsider_from_analyzer = True
 
+        # No analyzer-backed value: fall back to the board's strongest supported
+        # runner (stars / positive edge) instead of runners_list[0], which is
+        # often a random longshot (R2 Wolverhampton: Miss Gold 151/1, 1★, "easily
+        # passed over" was first in the list and became "AI BEST VALUE").
+        value_from_board = False
+        if val_runner is None:
+            board_value = []
+            for r in runners_list:
+                if r.get("non_runner") is True:
+                    continue
+                odds_val = _runner_odds(r)
+                if odds_val <= 1.0:
+                    continue
+                if _outsider_red_flag(r):
+                    continue
+                stars = _runner_stars(r)
+                edge = float(r.get("edge") or 0.0)
+                # Only promote when there is a real signal; otherwise preserve the
+                # legacy first-runner fallback (test_selections contract).
+                if stars <= 0 and edge <= 0:
+                    continue
+                # Prefer measured edge, then stars, then a price that offers some
+                # value (not an odds-on favourite, not a 100/1 dart).
+                value_price = 3.0 <= odds_val <= 26.0
+                board_value.append((1 if edge > 0 else 0, stars, 1 if value_price else 0, -odds_val, r))
+            if board_value:
+                board_value.sort(key=lambda x: (x[0], x[1], x[2], x[3]), reverse=True)
+                # Prefer a value pick that isn't just the market favourite when a
+                # supported alternative exists.
+                val_runner = board_value[0][4]
+                if _is_same_runner(val_runner, fav_runner) and len(board_value) > 1:
+                    val_runner = board_value[1][4]
+                value_from_board = True
+
         # No analyzer-backed outsider: pick a live danger from the board itself.
         # "Live" means supported (stars/edge) at a real price — never the market
         # basement just because it's long. This keeps the slot honest on UK/star
