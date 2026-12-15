@@ -153,6 +153,10 @@ export interface RacecardHeadline {
   best_exotic?: string;
   /** Race label for the headline plays, e.g. "R4 · 1600m". */
   race_label?: string;
+  /** Honest support label for NAP, e.g. "Edge 12.4%" or "★★★ board pick". */
+  nap_note?: string;
+  /** Honest support label for NEXT BEST. */
+  next_best_note?: string;
   /** Short computed line under the KPI card — never a fabricated claim. */
   note?: string;
 }

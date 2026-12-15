@@ -227,36 +227,47 @@ describe('PDF enrichment contract & renderer', () => {
     assert.equal(data.runnerRows[1].cf_rating, 68, 'a 0 CF rating falls through to a real HR');
   });
 
-  it('names no NAP, NEXT BEST or exotic when nothing has a measured edge', () => {
-    // Every runner here carries no model edge, which is the normal state of a
-    // fresh card. The headline must not borrow race 1's names to fill the gap.
-    const edgeless: RaceEvent = {
+  it('restores NAP/NEXT BEST on UK star-only cards with honest subtext (no fake edge)', () => {
+    // UK cards carry stars, not measured edge. The headline must still name the
+    // board picks, but the subtext must never claim a measured edge.
+    const r1: RaceEvent = {
       ...makeEvent(),
+      id: 'ken-r1',
+      raceNumber: '1',
       runners: [
-        { name: 'Uomo Valeroso', odds: 3.25, form: '41', jockeyName: 'R Fourie' },
-        { name: 'Copper Ridge', odds: 'SP', form: 'N/A', jockeyName: 'G van Niekerk' },
+        { name: 'Uomo Valeroso', odds: 3.25, form: '41', starRating: 4, jockeyName: 'R Fourie' },
+        { name: 'No Hoper', odds: 67.0, form: '0', starRating: 1 },
       ],
     };
-    const data = buildRacecardData([edgeless], 'Kenilworth::2026-12-16', {
+    const r2: RaceEvent = {
+      ...makeEvent(),
+      id: 'ken-r2',
+      raceNumber: '2',
+      runners: [
+        { name: 'Copper Ridge', odds: 8.0, form: '22', starRating: 3, jockeyName: 'G van Niekerk' },
+        { name: 'Also Ran', odds: 21.0, form: '5', starRating: 1 },
+      ],
+    };
+    const data = buildRacecardData([r1, r2], 'Kenilworth::2026-12-16', {
       generatedAt: '2026-12-16T06:00:00+02:00',
     });
 
     assert.ok(data);
-    assert.equal(data.headline?.nap, undefined);
-    assert.equal(data.headline?.next_best, undefined);
-    // With no edge and no board selection the overview prints a dash rather
-    // than promoting a horse the model never rated.
-    assert.equal(data.summaryRows[0].top_pick, '');
+    assert.equal(data.headline?.nap, 'Uomo Valeroso');
+    assert.equal(data.headline?.next_best, 'Copper Ridge');
+    assert.match(data.headline?.nap_note ?? '', /board pick|★/);
+    assert.doesNotMatch(data.headline?.nap_note ?? '', /Edge/);
+    assert.doesNotMatch(data.headline?.next_best_note ?? '', /Edge/);
+    assert.equal(data.summaryRows[0].top_pick, 'Uomo Valeroso');
   });
 
-  it('never crowns a negative-edge runner as NAP or NEXT BEST', () => {
-    // Both runners are priced above the model's estimate. Naming either of
-    // them a headline play is the opposite of what the number says.
+  it('never labels a negative-edge runner as a measured-edge headline play', () => {
+    // Negative edge means below market. The headline must not print "Edge -4.2%".
     const negative: RaceEvent = {
       ...makeEvent(),
       runners: [
-        { name: 'Uomo Valeroso', odds: 3.25, form: '41', edge: -4.2 },
-        { name: 'Copper Ridge', odds: 'SP', form: 'N/A', edge: -1.4 },
+        { name: 'Uomo Valeroso', odds: 3.25, form: '41', edge: -4.2, starRating: 4 },
+        { name: 'Copper Ridge', odds: 8.0, form: '22', edge: -1.4, starRating: 3 },
       ],
     };
     const data = buildRacecardData([negative], 'Kenilworth::2026-12-16', {
@@ -264,8 +275,10 @@ describe('PDF enrichment contract & renderer', () => {
     });
 
     assert.ok(data);
-    assert.equal(data.headline?.nap, undefined);
-    assert.equal(data.headline?.next_best, undefined);
+    // Board picks can still be named, but never as a measured positive edge.
+    assert.equal(data.headline?.nap, 'Copper Ridge');
+    assert.equal(data.headline?.next_best, undefined); // single race
+    assert.doesNotMatch(data.headline?.nap_note ?? '', /Edge/);
   });
 
   it('carries gear, rating, claim, pedigree and owner onto the card', () => {

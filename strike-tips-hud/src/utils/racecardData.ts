@@ -122,15 +122,75 @@ function pickRunner(event: RaceEvent): Runner | undefined {
     .filter((r) => typeof r.edge === 'number' && Number.isFinite(r.edge))
     .sort((a, b) => (b.edge as number) - (a.edge as number));
   if (withEdge.length > 0 && (withEdge[0].edge as number) > 0) return withEdge[0];
-  return event.aiSelections?.value ?? withEdge[0];
+  if (event.aiSelections?.value) return event.aiSelections.value;
+  if (withEdge.length > 0) return withEdge[0];
+  // UK/star cards: no measured edge, but the board still rates runners.
+  const byStars = [...(event.runners ?? [])]
+    .filter((r) => !r.non_runner && typeof r.starRating === 'number' && (r.starRating as number) > 0)
+    .sort((a, b) => (Number(b.starRating) || 0) - (Number(a.starRating) || 0));
+  return byStars[0];
+}
+
+function _oddsValue(r: Runner | undefined): number {
+  if (!r) return 0;
+  const n = typeof r.odds === 'number' ? r.odds : Number.parseFloat(String(r.odds ?? ''));
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+function _redFlaggedNote(runner: Runner): boolean {
+  const text = String(runner.timeForm ?? runner.swarmInsight ?? '').toLowerCase();
+  if (!text.trim()) return false;
+  return [
+    'of little account',
+    'easily passed over',
+    "can't be fancied",
+    'cannot be fancied',
+    "can't be recommended",
+    'hard to recommend',
+    'no chance',
+    'tailed off',
+    'never a factor',
+    'always behind',
+    'makes no appeal',
+    'nothing to recommend',
+  ].some((flag) => text.includes(flag));
 }
 
 function dangerRunner(event: RaceEvent): Runner | undefined {
-  if (event.aiSelections?.outsider) return event.aiSelections.outsider;
-  const withEdge = event.runners
-    .filter((r) => typeof r.edge === 'number' && Number.isFinite(r.edge))
+  const pick = pickRunner(event);
+  const isSame = (a: Runner | undefined, b: Runner | undefined) =>
+    Boolean(a?.name && b?.name && a!.name.toLowerCase().trim() === b!.name.toLowerCase().trim());
+
+  const boardOutsider = event.aiSelections?.outsider;
+  if (boardOutsider && !isSame(boardOutsider, pick)) {
+    // Trust the board's outsider unless it's an obvious red-flagged market-bottom
+    // no-hoper (stale snapshots / old generator). The fixed backend now emits a
+    // real one; this only catches the bad legacy case.
+    const odds = _oddsValue(boardOutsider);
+    const red = _redFlaggedNote(boardOutsider);
+    const marketBottom = odds >= 50;
+    if (!(red && marketBottom)) return boardOutsider;
+  }
+
+  const withEdge = (event.runners ?? [])
+    .filter((r) => !r.non_runner && typeof r.edge === 'number' && Number.isFinite(r.edge) && (r.edge as number) > 0)
     .sort((a, b) => (b.edge as number) - (a.edge as number));
-  return withEdge[1];
+  const valueDanger = withEdge.find((r) => !isSame(r, pick) && _oddsValue(r) >= 5.0);
+  if (valueDanger) return valueDanger;
+
+  // UK/star fallback: supported runner at a live price, not the longest shot.
+  const candidates = (event.runners ?? [])
+    .filter((r) => !r.non_runner && !isSame(r, pick))
+    .map((r) => ({ r, odds: _oddsValue(r), stars: Number(r.starRating) || 0 }))
+    .filter((x) => x.odds >= 5.0 && x.odds <= 34.0 && x.stars >= 2 && !_redFlaggedNote(x.r))
+    .sort((a, b) => b.stars - a.stars || b.odds - a.odds);
+  if (candidates[0]) return candidates[0].r;
+
+  // Last resort: highest odds that isn't the pick and isn't red-flagged.
+  const fallback = [...(event.runners ?? [])]
+    .filter((r) => !r.non_runner && !isSame(r, pick) && !_redFlaggedNote(r))
+    .sort((a, b) => _oddsValue(b) - _oddsValue(a))[0];
+  return fallback && !isSame(fallback, pick) ? fallback : undefined;
 }
 
 /**
@@ -416,10 +476,11 @@ export function buildRacecardData(
     });
   });
 
-  // Headline: the two biggest measured edges across the card. A negative edge
-  // means the model rates the horse *below* the market, so it can never be a
-  // headline play — it is the opposite of one.
-  const ranked = races
+  // Headline: best board picks across the card.
+  // Prefer a measured positive edge (SA). When no edge exists (UK star cards),
+  // fall back to the board's own value pick ranked by stars — honest, and never
+  // labelled as a measured edge.
+  const rankedByEdge = races
     .map((event) => ({ event, pick: pickRunner(event) }))
     .filter((entry) => {
       const edge = edgeOf(entry.pick);
@@ -427,14 +488,42 @@ export function buildRacecardData(
     })
     .sort((a, b) => (edgeOf(b.pick) as number) - (edgeOf(a.pick) as number));
 
+  const starOf = (r: Runner | undefined): number =>
+    typeof r?.starRating === 'number' && Number.isFinite(r.starRating) ? r.starRating : 0;
+
+  const rankedByBoard = races
+    .map((event) => ({ event, pick: pickRunner(event) }))
+    .filter((entry) => Boolean(entry.pick?.name))
+    .sort((a, b) => {
+      const sa = starOf(a.pick);
+      const sb = starOf(b.pick);
+      if (sb !== sa) return sb - sa;
+      const pa = probabilityOf(a.pick) ?? 0;
+      const pb = probabilityOf(b.pick) ?? 0;
+      if (pb !== pa) return pb - pa;
+      const oa = realOdds(a.pick?.odds) ?? 999;
+      const ob = realOdds(b.pick?.odds) ?? 999;
+      return oa - ob;
+    });
+
+  const ranked = rankedByEdge.length > 0 ? rankedByEdge : rankedByBoard;
   const nap = ranked[0]?.pick;
-  const nextBest = ranked[1]?.pick;
+  const nextBest = ranked.find((entry, i) => i > 0 && entry.pick?.name !== nap?.name)?.pick;
   const napRace = ranked[0]?.event;
+  const nextBestRace = ranked.find((entry, i) => i > 0 && entry.pick?.name !== nap?.name)?.event;
 
   const distance = napRace?.distance_m;
   const raceLabel = napRace
     ? `R${raceNumber(napRace)}${distance ? ` · ${distance}m` : ''}`
     : undefined;
+
+  const edgeLabel = (pick: Runner | undefined): string | undefined => {
+    const edge = edgeOf(pick);
+    if (edge !== null && edge > 0) return `Edge ${edge.toFixed(1)}%`;
+    const stars = starOf(pick);
+    if (stars > 0) return `${'★'.repeat(Math.max(1, Math.min(5, Math.round(stars))))} board pick`;
+    return pick?.name ? 'Board pick' : undefined;
+  };
 
   const evidence: EvidenceRef[] = [
     { source: 'Live race board snapshot', as_of: generatedAt },
@@ -480,6 +569,11 @@ export function buildRacecardData(
     ? enrichment?.meeting_stats ?? null
     : null;
 
+  const hasMeasuredEdge = rankedByEdge.length > 0;
+  const nextBestLabel = nextBestRace
+    ? `R${raceNumber(nextBestRace)}${edgeLabel(nextBest) ? ` · ${edgeLabel(nextBest)}` : ''}`
+    : edgeLabel(nextBest);
+
   return {
     id: `${meeting.key}-${edition}`,
     track: meeting.track,
@@ -492,10 +586,11 @@ export function buildRacecardData(
       next_best: nextBest?.name,
       best_exotic: '',
       race_label: raceLabel,
-      note:
-        ranked.length > 0
-          ? `${ranked.length} of ${races.length} race${races.length === 1 ? '' : 's'} carry a measured model edge. Everything else is left blank on purpose.`
-          : 'No race on this card carries a measured model edge yet.',
+      nap_note: nap ? (edgeLabel(nap) ? `${raceLabel ?? `R${raceNumber(napRace!)}`} · ${edgeLabel(nap)}` : raceLabel) : undefined,
+      next_best_note: nextBest ? nextBestLabel : undefined,
+      note: hasMeasuredEdge
+        ? `${rankedByEdge.length} of ${races.length} race${races.length === 1 ? '' : 's'} carry a measured model edge.`
+        : 'No measured model edge on this card; headline picks follow the board rating.',
     },
     evidence,
     summaryRows,

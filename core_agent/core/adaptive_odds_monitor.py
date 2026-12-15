@@ -1625,13 +1625,55 @@ def _merge_daily_scan_into(state: dict):
         if races_list:
             scanned_race = next((r for r in races_list if r.get("race_number") == race_num), None)
 
+        def _runner_odds(runner: dict) -> float:
+            try:
+                return float(runner.get("odds") or 0.0)
+            except (TypeError, ValueError):
+                return 0.0
+
+        def _runner_stars(runner: dict) -> int:
+            try:
+                return int(runner.get("starRating") or 0)
+            except (TypeError, ValueError):
+                return 0
+
+        def _outsider_red_flag(runner: dict) -> bool:
+            # Only reject when the published note actively rules the horse out.
+            # No note is not a red flag — absence of evidence is not evidence.
+            text = str(runner.get("timeForm") or runner.get("swarmInsight") or "").lower()
+            if not text.strip():
+                return False
+            red_flags = (
+                "of little account",
+                "easily passed over",
+                "can't be fancied",
+                "cannot be fancied",
+                "can't be recommended",
+                "cannot be recommended",
+                "hard to recommend",
+                "no chance",
+                "tailed off",
+                "never a factor",
+                "always behind",
+                "makes no appeal",
+                "nothing to recommend",
+                "others preferred",
+            )
+            return any(flag in text for flag in red_flags)
+
+        def _is_same_runner(a: Optional[dict], b: Optional[dict]) -> bool:
+            if not a or not b:
+                return False
+            return _normalise(a.get("name", "")) == _normalise(b.get("name", ""))
+
         val_runner = None
         outsider_runner = None
+        outsider_from_analyzer = False
 
         if scanned_race:
             value_bets = scanned_race.get("value_bets", [])
             max_edge = 0.0
-            max_outsider_odds = 0.0
+            best_outsider_score = None
 
             for vb in value_bets:
                 vb_horse = _normalise(vb.get("horse", ""))
@@ -1665,10 +1707,72 @@ def _merge_daily_scan_into(state: dict):
                         max_edge = edge
                         val_runner = matched_r
 
-                    # Track "Shout-Outsider" (value bet with odds >= 8.0)
-                    if odds_dec >= 8.0 and odds_dec > max_outsider_odds:
-                        max_outsider_odds = odds_dec
-                        outsider_runner = matched_r
+                    # "Live outsider" = a real value bet at a price, not just the
+                    # longest odds on the board. Must carry positive edge and a
+                    # plausible longshot price; prefer the stronger edge first,
+                    # then the bigger price (more upside) among equals.
+                    if edge > 0 and 7.0 <= odds_dec <= 40.0 and not _outsider_red_flag(matched_r):
+                        score = (edge, odds_dec)
+                        if best_outsider_score is None or score > best_outsider_score:
+                            best_outsider_score = score
+                            outsider_runner = matched_r
+                            outsider_from_analyzer = True
+
+        # No analyzer-backed outsider: pick a live danger from the board itself.
+        # "Live" means supported (stars/edge) at a real price — never the market
+        # basement just because it's long. This keeps the slot honest on UK/star
+        # cards where there is no measured edge.
+        if outsider_runner is None:
+            candidates = []
+            for r in runners_list:
+                if r.get("non_runner") is True:
+                    continue
+                if _is_same_runner(r, val_runner) or _is_same_runner(r, fav_runner):
+                    continue
+                odds_val = _runner_odds(r)
+                if not (4.5 <= odds_val <= 34.0):
+                    continue
+                if _outsider_red_flag(r):
+                    continue
+                stars = _runner_stars(r)
+                edge = float(r.get("edge") or 0.0)
+                has_support = stars >= 2 or edge > 0
+                if not has_support:
+                    continue
+                # Prefer real support, then a bigger price (more danger/upside).
+                candidates.append((1 if edge > 0 else 0, stars, odds_val, r))
+            if candidates:
+                candidates.sort(key=lambda x: (x[0], x[1], x[2]), reverse=True)
+                outsider_runner = candidates[0][3]
+
+        # Final fallback: highest-odds runner that isn't the value pick and isn't
+        # actively ruled out. Keeps the slot populated for bare-bones snapshots
+        # (no stars, no notes) without defaulting to a red-flagged no-hoper.
+        if outsider_runner is None:
+            fallback = None
+            for r in sorted(runners_list, key=_runner_odds, reverse=True):
+                if r.get("non_runner") is True or _is_same_runner(r, val_runner):
+                    continue
+                if _outsider_red_flag(r):
+                    continue
+                fallback = r
+                break
+            outsider_runner = fallback or live_outsider_runner or runners_list[-1]
+
+        # Don't publish the same horse as both value and outsider when the
+        # outsider was only a board fallback. An analyzer-backed value longshot
+        # can legitimately be both (the test_selections contract keeps that case).
+        if not outsider_from_analyzer and _is_same_runner(outsider_runner, val_runner):
+            alt = None
+            for r in sorted(runners_list, key=_runner_odds, reverse=True):
+                if _is_same_runner(r, val_runner) or r.get("non_runner") is True:
+                    continue
+                if _outsider_red_flag(r):
+                    continue
+                alt = r
+                break
+            if alt is not None:
+                outsider_runner = alt
 
         # Populate payload with strict fallbacks
         event["aiSelections"] = {

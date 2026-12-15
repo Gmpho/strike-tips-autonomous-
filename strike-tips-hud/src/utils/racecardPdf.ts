@@ -221,25 +221,20 @@ function drawKpiCard(doc: jsPDF, data: RacecardPdfData, y: number): number {
   const row = data.summaryRows[0];
   const headline = data.headline ?? {};
 
-  // A headline play must be a *measured* one. The old fallback borrowed race
-  // 1's top pick for "NAP" and race 1's outsider for "NEXT BEST", so a card
-  // whose own note read "No race on this card carries a measured model edge
-  // yet" still opened with a confident NAP — and promoted an outsider to
-  // NEXT BEST. Print a dash and say why instead.
   const nap = (headline.nap ?? '').trim();
   const nextBest = (headline.next_best ?? '').trim();
+  const napSub = (headline.nap_note ?? '').trim();
+  const nextSub = (headline.next_best_note ?? '').trim();
   const cells: Array<{ label: string; value: string; sub: string }> = [
     {
       label: 'NAP',
       value: nap || DASH,
-      sub: nap
-        ? headline.race_label || 'Measured edge'
-        : 'No measured edge',
+      sub: nap ? napSub || headline.race_label || 'Board pick' : 'No pick published',
     },
     {
       label: 'NEXT BEST',
       value: nextBest || DASH,
-      sub: nextBest ? 'Second measured edge' : 'No measured edge',
+      sub: nextBest ? nextSub || 'Board pick' : 'No second pick',
     },
     {
       label: 'BEST EXOTIC',
