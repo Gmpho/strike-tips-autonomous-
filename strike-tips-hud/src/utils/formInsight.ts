@@ -115,6 +115,22 @@ function splitSentences(source: string): string[] {
 }
 
 /**
+ * A cached LLM blurb must never print the prompt that produced it. Keep the
+ * obvious prompt-leak shapes out of every extract; a clean field note is
+ * already stored alongside web-grounded swarms and is the fallback.
+ */
+export function looksLikePromptLeak(value: string | null | undefined): boolean {
+  const text = String(value ?? '').trim();
+  if (!text) return false;
+  return (
+    /^(we need to produce|build one concise|horse racing analyst|output 1-2 sentences)/i.test(text) ||
+    /the text includes details:/i.test(text) ||
+    /\bhorse:\s*.+\|\s*track:/i.test(text) ||
+    /^horse:\s/i.test(text)
+  );
+}
+
+/**
  * Extract the most useful sentences from a Form Insight.
  *
  * Priority: the latest-run sentence, then the pedigree, then the outlook — one
@@ -126,7 +142,9 @@ export function summariseFormInsight(
   maxSentences: number = DEFAULT_MAX_SENTENCES,
 ): FormInsightExtract {
   const text = String(source ?? '').trim();
-  if (!text) return { text: '', sentences: 0, kept: 0, truncated: false };
+  if (!text || looksLikePromptLeak(text)) {
+    return { text: '', sentences: 0, kept: 0, truncated: false };
+  }
   if (maxSentences <= 0) return { text: '', sentences: 0, kept: 0, truncated: true };
 
   const sentences = splitSentences(text);

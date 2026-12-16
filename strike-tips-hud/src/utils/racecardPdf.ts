@@ -53,6 +53,43 @@ const BODY_BOTTOM = PAGE_H - 20;    // keep clear of the footer
 const DASH = '\u2014'; // em dash for "no real value"
 const DOT = '\u00B7';  // middot separator
 
+/**
+ * jsPDF's built-in Helvetica is WinAnsi-only: Unicode stars, non-breaking
+ * hyphens and control characters render as `&`, boxes or nothing. Normalise
+ * every string at the PDF boundary so no publisher glyph can corrupt a row.
+ */
+export function pdfSafe(value: unknown): string {
+  return String(value ?? '')
+    .replace(/[\u2010\u2011\u2012\u2013\u2015\u2212]/g, '-')
+    .replace(/[\u2018\u2019\u201A\u201B\u2032]/g, "'")
+    .replace(/[\u201C\u201D\u201E\u2033]/g, '"')
+    .replace(/\u2026/g, '...')
+    .replace(/\u2022/g, '-')
+    .replace(/\u00A0/g, ' ')
+    .replace(/[\u2605\u2606]/g, '*')
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, ' ')
+    .replace(/[^\x20-\x7E\xA0-\xFF\u2014\n]/g, ' ')
+    .replace(/[ \t]+/g, ' ');
+}
+
+function safeCells(cells: unknown[]): string[] {
+  return cells.map((cell) => pdfSafe(cell ?? DASH));
+}
+
+/** Truncate a single-line label so it fits its column without wrapping. */
+function fitText(doc: jsPDF, text: string, maxWidth: number): string {
+  if (doc.getTextWidth(text) <= maxWidth) return text;
+  let cut = text;
+  while (cut.length > 1 && doc.getTextWidth(`${cut}...`) > maxWidth) {
+    cut = cut.slice(0, -1).trimEnd();
+  }
+  return `${cut}...`;
+}
+
+function safeLines(doc: jsPDF, text: string, width: number): string[] {
+  return doc.splitTextToSize(pdfSafe(text), width) as string[];
+}
+
 /** jsPDF carries the last table's box but doesn't type it. */
 interface AutoTableDoc extends jsPDF {
   lastAutoTable?: { finalY?: number };
@@ -183,7 +220,7 @@ function drawBanner(doc: jsPDF, data: RacecardPdfData, logoOverride?: string | n
 
   doc.setFontSize(21);
   doc.setTextColor(...WHITE);
-  doc.text(String(data.track || DASH), textX, y + 21);
+  doc.text(pdfSafe(data.track || DASH), textX, y + 21);
 
   const meta: string[] = [data.race_day];
   if (data.going) meta.push(`Going ${data.going}`);
@@ -191,7 +228,7 @@ function drawBanner(doc: jsPDF, data: RacecardPdfData, logoOverride?: string | n
   doc.setFont('helvetica', 'normal');
   doc.setFontSize(8.5);
   doc.setTextColor(178, 188, 200);
-  doc.text(meta.join(`  ${DOT}  `), textX, y + 28.5);
+  doc.text(pdfSafe(meta.join(`  ${DOT}  `)), textX, y + 28.5);
 
   doc.setFont('helvetica', 'bold');
   doc.setFontSize(8);
@@ -258,16 +295,20 @@ function drawKpiCard(doc: jsPDF, data: RacecardPdfData, y: number): number {
     doc.setFont('helvetica', 'bold');
     doc.setFontSize(6.8);
     doc.setTextColor(...GOLD);
-    doc.text(cell.label, x, y + 10.5);
+    doc.text(pdfSafe(cell.label), x, y + 10.5);
 
     doc.setFontSize(12);
     doc.setTextColor(...INK);
-    doc.text(doc.splitTextToSize(cell.value, colW - 6)[0] ?? DASH, x, y + 18.5);
+    doc.text(
+      safeLines(doc, cell.value, colW - 6)[0] ?? DASH,
+      x,
+      y + 18.5,
+    );
 
     doc.setFont('helvetica', 'normal');
     doc.setFontSize(6.8);
     doc.setTextColor(...SLATE);
-    doc.text(cell.sub, x, y + 24.5);
+    doc.text(pdfSafe(cell.sub), x, y + 24.5);
   });
 
   let ny = y + h + 8;
@@ -276,7 +317,7 @@ function drawKpiCard(doc: jsPDF, data: RacecardPdfData, y: number): number {
     doc.setFont('helvetica', 'italic');
     doc.setFontSize(7.5);
     doc.setTextColor(...SLATE);
-    const note = doc.splitTextToSize(data.headline.note, CONTENT_W);
+    const note = safeLines(doc, data.headline.note, CONTENT_W);
     doc.text(note, M, ny);
     ny += note.length * 3.6 + 3;
   }
@@ -291,13 +332,13 @@ function drawSectionTitle(doc: jsPDF, y: number, title: string, kicker?: string)
   doc.setFont('helvetica', 'bold');
   doc.setFontSize(10);
   doc.setTextColor(...INK);
-  doc.text(title, M + 5, y);
+  doc.text(pdfSafe(title), M + 5, y);
 
   if (kicker) {
     doc.setFont('helvetica', 'normal');
     doc.setFontSize(7.5);
     doc.setTextColor(...SLATE);
-    doc.text(kicker, PAGE_W - M, y, { align: 'right' });
+    doc.text(pdfSafe(kicker), PAGE_W - M, y, { align: 'right' });
   }
 
   return y + 5;
@@ -313,7 +354,7 @@ function drawRunningHeader(doc: jsPDF, data: RacecardPdfData): void {
   doc.text(`STRIKE TIPS ${DOT} PDF PICKS`, M, 7.8);
   doc.setFont('helvetica', 'normal');
   doc.setTextColor(178, 188, 200);
-  doc.text(`${data.track} ${DOT} ${data.race_day}`, PAGE_W - M, 7.8, { align: 'right' });
+  doc.text(pdfSafe(`${data.track} ${DOT} ${data.race_day}`), PAGE_W - M, 7.8, { align: 'right' });
 }
 
 // ------------------------------------------------------------- form notes
@@ -324,7 +365,7 @@ const MAX_NOTES_PER_RACE = 12;
 function noteBodyLines(doc: jsPDF, note: RacecardRunnerRow): string[] {
   doc.setFont('helvetica', 'normal');
   doc.setFontSize(7);
-  return doc.splitTextToSize(String(note.insight ?? '').trim(), CONTENT_W - 10) as string[];
+  return safeLines(doc, String(note.insight ?? '').trim(), CONTENT_W - 10);
 }
 
 /**
@@ -366,7 +407,7 @@ function drawFormNotes(
   doc.setFont('helvetica', 'normal');
   doc.setTextColor(...SLATE);
   doc.text(
-    'verbatim extract · full note on the dashboard',
+    pdfSafe('verbatim extract · full note on the dashboard'),
     PAGE_W - M,
     y,
     { align: 'right' },
@@ -389,21 +430,26 @@ function drawFormNotes(
     doc.setLineWidth(0.5);
     doc.line(M + 0.6, y - 2.4, M + 0.6, y + blockH - 1.4);
 
-    doc.setFont('helvetica', 'bold');
-    doc.setFontSize(7.4);
-    doc.setTextColor(...INK);
+    // Measure the gold label at its own font size, then fit the bold horse
+    // name into the space that remains — never let the two collide.
     const draw = note.draw === null ? '' : `${note.draw}. `;
-    const name = `${draw}${note.horse || DASH}`;
-    doc.text(name, M + 4, y);
+    const rawName = `${draw}${note.horse || DASH}${note.non_runner ? ' (NR)' : ''}`;
+    const labelText = pdfSafe(` ${DOT} ${insightLabel(note.insight_kind)}`);
 
     doc.setFont('helvetica', 'bold');
     doc.setFontSize(6.2);
+    const labelW = doc.getTextWidth(labelText);
+    doc.setFontSize(7.4);
+    const maxNameW = Math.max(20, CONTENT_W - 8 - labelW - 2);
+    const name = fitText(doc, pdfSafe(rawName), maxNameW);
+    const nameW = doc.getTextWidth(name);
+
+    doc.setTextColor(...INK);
+    doc.text(name, M + 4, y);
+
+    doc.setFontSize(6.2);
     doc.setTextColor(...GOLD);
-    doc.text(
-      ` ${DOT} ${insightLabel(note.insight_kind)}`,
-      M + 5 + doc.getTextWidth(name) + 1.2,
-      y,
-    );
+    doc.text(labelText, M + 4 + nameW + 1.2, y);
 
     doc.setFont('helvetica', 'italic');
     doc.setFontSize(7);
@@ -418,7 +464,9 @@ function drawFormNotes(
     doc.setFontSize(6.6);
     doc.setTextColor(...SLATE);
     doc.text(
-      `${hidden} further runner note${hidden === 1 ? '' : 's'} for this race ${hidden === 1 ? 'is' : 'are'} on the dashboard.`,
+      pdfSafe(
+        `${hidden} further runner note${hidden === 1 ? '' : 's'} for this race ${hidden === 1 ? 'is' : 'are'} on the dashboard.`,
+      ),
       M + 4,
       y + 1,
     );
@@ -432,13 +480,13 @@ const MAX_FORMLINES_PER_RACE = 8;
 
 function formatFormlineRow(item: PdfEnrichmentCollateralFormline): [string, string, string, string] {
   if (typeof item.text === 'string' && item.text.trim() && !item.runner && !item.winner) {
-    return [DASH, DASH, DASH, item.text.trim()];
+    return safeCells([DASH, DASH, DASH, item.text.trim()]) as [string, string, string, string];
   }
   const raceDate = [item.race ? `R${item.race}` : '', item.date ?? ''].filter(Boolean).join(' · ') || DASH;
   const trackDist = [item.track ?? '', item.distance ?? '', item.going ?? ''].filter(Boolean).join(' · ') || DASH;
   const horses = [item.runner ?? '', item.winner ? `vs ${item.winner}` : ''].filter(Boolean).join(' ') || DASH;
   const note = [item.margin ?? '', item.weight ?? '', item.text ?? ''].filter(Boolean).join(' · ') || DASH;
-  return [raceDate, trackDist, horses, note];
+  return safeCells([raceDate, trackDist, horses, note]) as [string, string, string, string];
 }
 
 function drawCollateralFormlines(
@@ -452,7 +500,9 @@ function drawCollateralFormlines(
 
   const shown = raw.slice(0, MAX_FORMLINES_PER_RACE);
 
-  if (y + 20 > BODY_BOTTOM) {
+  // Move the whole (≤8 row) block rather than stranding a header + one row.
+  const estimatedH = 10 + shown.length * 4.6;
+  if (y + estimatedH > BODY_BOTTOM) {
     doc.addPage();
     drawRunningHeader(doc, data);
     y = 22;
@@ -531,8 +581,16 @@ function drawRunnerProfile(
   );
   if (!hasAny) return y;
 
-  if (y + 20 > BODY_BOTTOM) {
+  // A small profile table stays together; only a large field may split, and
+  // even then never with fewer than three rows after the head.
+  const estimatedH = 8 + rows.length * 4.6;
+  const fitsFreshPage = estimatedH <= BODY_BOTTOM - 22;
+  const needed = fitsFreshPage
+    ? estimatedH
+    : 8 + Math.min(rows.length, 3) * 4.6;
+  if (y + needed > BODY_BOTTOM) {
     doc.addPage();
+    drawRunningHeader(doc, data);
     y = 22;
   }
 
@@ -543,7 +601,7 @@ function drawRunnerProfile(
 
   doc.setFont('helvetica', 'normal');
   doc.setTextColor(...SLATE);
-  doc.text('gear · rating · claim · pedigree · owner', PAGE_W - M, y, {
+  doc.text(pdfSafe('gear · rating · claim · pedigree · owner'), PAGE_W - M, y, {
     align: 'right',
   });
 
@@ -553,18 +611,20 @@ function drawRunnerProfile(
     startY: y,
     margin: { top: 20, left: M, right: M, bottom: 20 },
     tableWidth: CONTENT_W,
-    head: [['DRAW', 'RUNNER', 'GEAR', 'RATING', 'CLAIM', 'PEDIGREE', 'OWNER']],
-    body: rows.map((r) => [
-      fmtNum(r.draw),
-      `${r.horse || DASH}${r.non_runner ? ' (NR)' : ''}`,
-      r.gear || DASH,
-      r.speed_fig !== null && Number.isFinite(r.speed_fig) && r.speed_fig > 0
-        ? String(r.speed_fig)
-        : DASH,
-      r.claim || DASH,
-      r.pedigree || DASH,
-      r.owner || DASH,
-    ]),
+    head: [['#', 'RUNNER', 'GEAR', 'RATING', 'CLAIM', 'PEDIGREE', 'OWNER']],
+    body: rows.map((r) =>
+      safeCells([
+        fmtNum(r.draw),
+        `${r.horse || DASH}${r.non_runner ? ' (NR)' : ''}`,
+        r.gear || DASH,
+        r.speed_fig !== null && Number.isFinite(r.speed_fig) && r.speed_fig > 0
+          ? String(r.speed_fig)
+          : DASH,
+        r.claim || DASH,
+        r.pedigree || DASH,
+        r.owner || DASH,
+      ]),
+    ),
     theme: 'grid',
     styles: {
       font: 'helvetica',
@@ -609,7 +669,9 @@ function drawStatTable(
   head: string[],
   rows: RowInput[],
 ): number {
-  if (y + 22 > BODY_BOTTOM) {
+  // Small stat tables (max 8 rows) should move whole rather than break.
+  const estimatedH = 10 + rows.length * 4.8;
+  if (y + estimatedH > BODY_BOTTOM) {
     doc.addPage();
     drawRunningHeader(doc, data);
     y = 22;
@@ -618,15 +680,21 @@ function drawStatTable(
   doc.setFont('helvetica', 'bold');
   doc.setFontSize(7.2);
   doc.setTextColor(...GREEN);
-  doc.text(subtitle, M, y);
+  doc.text(pdfSafe(subtitle), M, y);
   y += 2;
+
+  const safeRows = rows.map((row) =>
+    Array.isArray(row)
+      ? row.map((cell) => (typeof cell === 'string' ? pdfSafe(cell) : cell))
+      : row,
+  ) as RowInput[];
 
   autoTable(doc, {
     startY: y,
     margin: { top: 20, left: M, right: M, bottom: 20 },
     tableWidth: CONTENT_W,
     head: [head],
-    body: rows,
+    body: safeRows,
     theme: 'grid',
     styles: {
       font: 'helvetica',
@@ -758,16 +826,18 @@ export function buildRacecardPdf(
 
   const overviewBody: RowInput[] =
     data.summaryRows.length > 0
-      ? data.summaryRows.map((r) => [
-          String(r.race),
-          r.top_pick || DASH,
-          r.value_danger || DASH,
-          r.exotic_play || DASH,
-          fmtTopSpeedCf(r),
-          r.angle || DASH,
-          fmtPct(r.edge_pct, true),
-          fmtProb(r.probability),
-        ])
+      ? data.summaryRows.map((r) =>
+          safeCells([
+            String(r.race),
+            r.top_pick || DASH,
+            r.value_danger || DASH,
+            r.exotic_play || DASH,
+            fmtTopSpeedCf(r),
+            r.angle || DASH,
+            fmtPct(r.edge_pct, true),
+            fmtProb(r.probability),
+          ]),
+        )
       : [
           [
             {
@@ -843,10 +913,14 @@ export function buildRacecardPdf(
       const rows = data.runnerRows.filter((r) => r.race_no === raceNo);
 
       // Keep a short race on one page: a single orphaned runner on the next
-      // page reads as a printing error. Big fields (9+) are allowed to split.
-      const estimate = 8 + Math.min(rows.length, 8) * 7;
-      if (y + estimate > BODY_BOTTOM) {
+      // page reads as a printing error. Big fields (9+) may split, but only
+      // with at least three rows following the header on the fresh page.
+      const estimatedTable = 10 + rows.length * 7;
+      const fitsFreshPage = estimatedTable <= BODY_BOTTOM - 22;
+      const needed = fitsFreshPage ? estimatedTable : 10 + 3 * 7;
+      if (y + needed > BODY_BOTTOM) {
         doc.addPage();
+        drawRunningHeader(doc, data);
         y = 22;
       }
 
@@ -878,19 +952,21 @@ export function buildRacecardPdf(
         margin: { top: 20, left: M, right: M, bottom: 20 },
         tableWidth: CONTENT_W,
         head: [['DRAW', 'RUNNER', 'JOCKEY / TRAINER', 'J/T WIN%', 'PRICE', 'SP / CF', 'DAYS', 'FORM', 'VERDICT']],
-        body: rows.map((r) => [
-          fmtNum(r.draw),
-          r.horse || DASH,
-          r.jockey_trainer || DASH,
-          fmtRunnerJtWinPct(r),
-          fmtOdds(r.odds),
-          fmtRunnerSpCf(r),
-          fmtDays(r.days_since_run),
-          // Plain English first, published code in brackets for audit. The raw
-          // squashed code ("3121/30") stays on the dashboard.
-          r.form_plain || 'Not published',
-          r.verdict || DASH,
-        ]),
+        body: rows.map((r) =>
+          safeCells([
+            fmtNum(r.draw),
+            `${r.horse || DASH}${r.non_runner ? ' (NR)' : ''}`,
+            r.jockey_trainer || DASH,
+            fmtRunnerJtWinPct(r),
+            fmtOdds(r.odds),
+            fmtRunnerSpCf(r),
+            fmtDays(r.days_since_run),
+            // Plain English first, published code in brackets for audit. The raw
+            // squashed code ("3121/30") stays on the dashboard.
+            r.form_plain || 'Not published',
+            r.verdict || DASH,
+          ]),
+        ),
         theme: 'grid',
         styles: {
           font: 'helvetica',
@@ -907,12 +983,13 @@ export function buildRacecardPdf(
           textColor: GREEN,
           fontStyle: 'bold',
           fontSize: 6.3,
+          cellPadding: { top: 1.8, bottom: 1.8, left: 0.9, right: 0.9 },
           lineColor: BORDER,
           lineWidth: 0.1,
         },
         alternateRowStyles: { fillColor: [252, 252, 253] },
         columnStyles: {
-          0: { cellWidth: 10, halign: 'center' },
+          0: { cellWidth: 12, halign: 'center' },
           1: { cellWidth: 32, fontStyle: 'bold' },
           2: { cellWidth: 28 },
           3: { cellWidth: 18, halign: 'right', fontSize: 6.3 },
@@ -920,7 +997,13 @@ export function buildRacecardPdf(
           5: { cellWidth: 16, halign: 'right' },
           6: { cellWidth: 10, halign: 'right', textColor: SLATE },
           7: { cellWidth: 29, fontSize: 6.0, textColor: SLATE },
-          8: { cellWidth: 27 },
+          8: { cellWidth: 25 },
+        },
+        didParseCell: (hook) => {
+          if (hook.section !== 'body' || hook.column.index !== 1) return;
+          if (/ \(NR\)$/.test(String(hook.cell.raw ?? ''))) {
+            hook.cell.styles.textColor = SLATE;
+          }
         },
         rowPageBreak: 'avoid',
         didDrawPage: () => drawRunningHeader(doc, data),
@@ -956,8 +1039,17 @@ export function buildRacecardPdf(
 
     for (const ev of evidenceLines) {
       const id = ev.form_insight_id ? ` (${ev.form_insight_id})` : '';
-      const line = `${ev.source}${id} ${DOT} as of ${sastDate(ev.as_of)}`;
+      const line = pdfSafe(
+        `${ev.source}${id} ${DOT} as of ${sastDate(ev.as_of)}`,
+      );
       const wrapped = doc.splitTextToSize(line, CONTENT_W - 4);
+      if (y + wrapped.length * 3.4 > BODY_BOTTOM) {
+        doc.addPage();
+        drawRunningHeader(doc, data);
+        y = 22;
+        doc.setFont('helvetica', 'normal');
+        doc.setFontSize(7);
+      }
       doc.setTextColor(...INK);
       doc.circle(M + 1.2, y + 1.1, 0.5, 'F');
       doc.text(wrapped, M + 4, y + 2);
@@ -969,10 +1061,14 @@ export function buildRacecardPdf(
       doc.setFont('helvetica', 'italic');
       doc.setTextColor(...SLATE);
       for (const note of data.notes) {
-        const wrapped = doc.splitTextToSize(note, CONTENT_W);
+        const wrapped = doc.splitTextToSize(pdfSafe(note), CONTENT_W);
         if (y + wrapped.length * 3.4 > BODY_BOTTOM) {
           doc.addPage();
+          drawRunningHeader(doc, data);
           y = 22;
+          doc.setFont('helvetica', 'italic');
+          doc.setFontSize(7);
+          doc.setTextColor(...SLATE);
         }
         doc.text(wrapped, M, y + 2);
         y += wrapped.length * 3.4 + 1.6;

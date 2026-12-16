@@ -4,7 +4,8 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 
 import { buildRacecardData } from './racecardData.ts';
-import { buildRacecardPdf, loadStrikeTipsLogoDataUrl } from './racecardPdf.ts';
+import { buildRacecardPdf, loadStrikeTipsLogoDataUrl, pdfSafe } from './racecardPdf.ts';
+import { looksLikePromptLeak } from './formInsight.ts';
 import type { PdfEnrichmentData } from '../types/racecard.ts';
 import type { RaceEvent } from '../types/index.ts';
 
@@ -224,7 +225,11 @@ describe('PDF enrichment contract & renderer', () => {
     assert.equal(data.runnerRows[0].speed_rating, null, '0 is not a speed rating');
     assert.equal(data.runnerRows[0].cf_rating, null, '0 is not a CF rating');
     assert.equal(data.runnerRows[1].speed_rating, 52);
-    assert.equal(data.runnerRows[1].cf_rating, 68, 'a 0 CF rating falls through to a real HR');
+    assert.equal(
+      data.runnerRows[1].cf_rating,
+      null,
+      'a missing CF rating never falls through to an HR value',
+    );
   });
 
   it('restores NAP/NEXT BEST on UK star-only cards with honest subtext (no fake edge)', () => {
@@ -366,6 +371,61 @@ describe('PDF enrichment contract & renderer', () => {
     assert.match(new TextDecoder('latin1').decode(bytes.slice(0, 8)), /^%PDF-1\.[0-9]$/);
     assert.match(new TextDecoder('latin1').decode(bytes.slice(-1024)), /%%EOF/);
     assert.ok(doc.getNumberOfPages() >= 1);
+  });
+
+  it('drops a cached prompt leak instead of printing it', () => {
+    assert.equal(looksLikePromptLeak('We need to produce a concise form note.'), true);
+    assert.equal(looksLikePromptLeak('Chased winner until over 1f out.'), false);
+    const data = buildRacecardData([makeEvent()], 'Kenilworth::2026-12-16', {
+      generatedAt: '2026-12-16T06:00:00+02:00',
+    });
+    assert.ok(data);
+    for (const row of data.runnerRows) {
+      assert.equal(looksLikePromptLeak(row.insight), false);
+    }
+  });
+
+  it('never promotes an absent or scratched horse as TOP SPEED / TOP CF', () => {
+    const card: RaceEvent = {
+      ...makeEvent(),
+      runners: [
+        { name: 'Uomo Valeroso', odds: 3.25, form: '41', jockeyName: 'R Fourie' },
+        {
+          name: 'Mintana',
+          odds: 'SP',
+          form: '3',
+          jockeyName: 'Non Runner',
+          non_runner: true,
+        },
+      ],
+    };
+    const data = buildRacecardData([card], 'Kenilworth::2026-12-16', {
+      generatedAt: '2026-12-16T06:00:00+02:00',
+      enrichment: {
+        available: true,
+        races: {
+          '1': {
+            top_speed_horse: 'Ghost Horse',
+            top_cform: ['Mintana', 'Uomo Valeroso'],
+          },
+        },
+        runners: {
+          '1::Uomo Valeroso': { speed_rating: 52 },
+          '1::Mintana': { speed_rating: 99 },
+        },
+      },
+    });
+
+    assert.ok(data);
+    const row = data.summaryRows[0];
+    assert.equal(row.top_speed_horse, 'Uomo Valeroso');
+    assert.deepEqual(row.top_cform, ['Uomo Valeroso']);
+  });
+
+  it('sanitises WinAnsi-unsafe glyphs before typesetting', () => {
+    assert.equal(pdfSafe('★★★★★ board pick'), '***** board pick');
+    assert.equal(pdfSafe('Non\u2011runner \u2014 L\u2019\u00c9toile'), "Non-runner — L'Étoile");
+    assert.equal(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/.test(pdfSafe('a\x11b')), false);
   });
 
   it('gracefully skips logo loading and invalid logo data URLs in Node tests', async () => {

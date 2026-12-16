@@ -81,6 +81,34 @@ def test_swarm_insights_round_trip(tmp_path, monkeypatch):
 
 # ── Task 5.1 — inline snapshot enrichment always runs ─────────────────────────
 
+def test_insight_text_rejects_prompt_leaks_and_control_chars():
+    assert sr._clean_insight_text("Horse racing analyst. Build ONE concise note") == ""
+    assert sr._clean_insight_text("Horse: X | Track: Kempton | Region: UK") == ""
+    assert sr._clean_insight_text("Good run\x11last time") == "Good run last time"
+    assert sr._clean_insight_text("Chased winner until over 1f out.") == "Chased winner until over 1f out."
+
+
+def test_enrich_drops_legacy_prompt_leak_from_cache():
+    state = {"events": {"e1": {
+        "en": "UK: Kempton", "course": "Kempton",
+        "runners": [{"name": "R1", "outcomeId": "o1"}],
+    }}}
+    import json, tempfile, os
+    with tempfile.TemporaryDirectory() as td:
+        p = os.path.join(td, "swarm.json")
+        with open(p, "w") as f:
+            json.dump({"o1": {"source": "web", "insight": "We need to produce a concise summary.", "ts": "2026-12-16T00:00:00"}}, f)
+        old = sr.SWARM_INSIGHTS_PATH
+        sr.SWARM_INSIGHTS_PATH = p
+        try:
+            enrich_snapshot_with_insights(state)
+        finally:
+            sr.SWARM_INSIGHTS_PATH = old
+    r1 = state["events"]["e1"]["runners"][0]
+    assert "We need to produce" not in r1["swarmInsight"]
+    assert r1["insightSource"] != "web" or r1["swarmInsight"]
+
+
 def test_enrich_stamps_missing_timeform_runners():
     state = {"events": {"e1": {
         "en": "USA: Saratoga", "course": "Saratoga",

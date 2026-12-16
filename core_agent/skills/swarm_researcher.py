@@ -153,6 +153,27 @@ def _detect_region(event: Dict) -> str:
     return "Unknown"
 
 
+_CTRL_CHARS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_PROMPT_LEAK = re.compile(
+    r"^(we need to produce|build one concise|horse racing analyst|output 1-2 sentences)"
+    r"|\bhorse:\s*.+\|\s*track:"
+    r"|\bthe text includes details:",
+    re.IGNORECASE,
+)
+
+
+def _clean_insight_text(text: object) -> str:
+    """Sanitise a cached/web insight before it reaches a card or the PDF.
+
+    Rejects obvious LLM prompt echoes so a bad generation can never be stored
+    or printed as if it were racing fact.
+    """
+    cleaned = re.sub(r"\s+", " ", _CTRL_CHARS.sub(" ", str(text or ""))).strip()
+    if not cleaned or _PROMPT_LEAK.search(cleaned):
+        return ""
+    return cleaned[:400]
+
+
 def _clean_form(form: str) -> str:
     if not form:
         return ""
@@ -346,7 +367,7 @@ def enrich_snapshot_with_insights(state: Dict) -> None:
                 existing = swarm.get(oid) or {}
                 runner["region"] = region
                 runner["swarmInsight"] = (
-                    existing.get("insight")
+                    _clean_insight_text(existing.get("insight"))
                     or build_field_insight(runner)
                 )
                 runner["insightSource"] = (
@@ -418,6 +439,7 @@ async def _backfill_form_insights_impl(state: Dict) -> int:
         )
         summary = await _groq_call(prompt)
         groq_calls += 1
+        summary = _clean_insight_text(summary)
         if summary:
             swarm[oid] = {
                 "source": "web",

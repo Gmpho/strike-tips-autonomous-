@@ -28,7 +28,7 @@ import type {
   RacecardSummaryRow,
 } from '../types/racecard.ts';
 import { decodeFormCode, FORM_LEGEND, formCell } from './formCode.ts';
-import { summariseFormInsight } from './formInsight.ts';
+import { looksLikePromptLeak, summariseFormInsight } from './formInsight.ts';
 
 export interface RacecardMeeting {
   /** Stable id for the picker: `${course}::${race_day}`. */
@@ -116,17 +116,36 @@ function meetingKey(event: RaceEvent): string {
   return `${event.course}::${raceDayOf(event)}`;
 }
 
+/** A non-runner can be flagged by the feed or only in the published note. */
+export function isNonRunner(runner: Runner): boolean {
+  if (runner.non_runner === true) return true;
+  const note = `${runner.timeForm ?? ''} ${runner.swarmInsight ?? ''} ${runner.runner_comments ?? ''}`;
+  return /\bnon[- ]?runner\b/i.test(note);
+}
+
 /** The best value play in a race, by model edge. */
 function pickRunner(event: RaceEvent): Runner | undefined {
   const withEdge = event.runners
-    .filter((r) => typeof r.edge === 'number' && Number.isFinite(r.edge))
+    .filter(
+      (r) =>
+        !isNonRunner(r) &&
+        typeof r.edge === 'number' &&
+        Number.isFinite(r.edge),
+    )
     .sort((a, b) => (b.edge as number) - (a.edge as number));
   if (withEdge.length > 0 && (withEdge[0].edge as number) > 0) return withEdge[0];
-  if (event.aiSelections?.value) return event.aiSelections.value;
+  const boardValue = event.aiSelections?.value;
+  if (
+    boardValue &&
+    !isNonRunner(boardValue) &&
+    !(_redFlaggedNote(boardValue) && _oddsValue(boardValue) >= 50)
+  ) {
+    return boardValue;
+  }
   if (withEdge.length > 0) return withEdge[0];
   // UK/star cards: no measured edge, but the board still rates runners.
   const byStars = [...(event.runners ?? [])]
-    .filter((r) => !r.non_runner && typeof r.starRating === 'number' && (r.starRating as number) > 0)
+    .filter((r) => !isNonRunner(r) && typeof r.starRating === 'number' && (r.starRating as number) > 0)
     .sort((a, b) => (Number(b.starRating) || 0) - (Number(a.starRating) || 0));
   return byStars[0];
 }
@@ -173,14 +192,14 @@ function dangerRunner(event: RaceEvent): Runner | undefined {
   }
 
   const withEdge = (event.runners ?? [])
-    .filter((r) => !r.non_runner && typeof r.edge === 'number' && Number.isFinite(r.edge) && (r.edge as number) > 0)
+    .filter((r) => !isNonRunner(r) && typeof r.edge === 'number' && Number.isFinite(r.edge) && (r.edge as number) > 0)
     .sort((a, b) => (b.edge as number) - (a.edge as number));
   const valueDanger = withEdge.find((r) => !isSame(r, pick) && _oddsValue(r) >= 5.0);
   if (valueDanger) return valueDanger;
 
   // UK/star fallback: supported runner at a live price, not the longest shot.
   const candidates = (event.runners ?? [])
-    .filter((r) => !r.non_runner && !isSame(r, pick))
+    .filter((r) => !isNonRunner(r) && !isSame(r, pick))
     .map((r) => ({ r, odds: _oddsValue(r), stars: Number(r.starRating) || 0 }))
     .filter((x) => x.odds >= 5.0 && x.odds <= 34.0 && x.stars >= 2 && !_redFlaggedNote(x.r))
     .sort((a, b) => b.stars - a.stars || b.odds - a.odds);
@@ -188,7 +207,7 @@ function dangerRunner(event: RaceEvent): Runner | undefined {
 
   // Last resort: highest odds that isn't the pick and isn't red-flagged.
   const fallback = [...(event.runners ?? [])]
-    .filter((r) => !r.non_runner && !isSame(r, pick) && !_redFlaggedNote(r))
+    .filter((r) => !isNonRunner(r) && !isSame(r, pick) && !_redFlaggedNote(r))
     .sort((a, b) => _oddsValue(b) - _oddsValue(a))[0];
   return fallback && !isSame(fallback, pick) ? fallback : undefined;
 }
@@ -206,7 +225,10 @@ export function insightFor(runner: Runner): { text: string; kind: InsightKind | 
   if (published.text) return { text: published.text, kind: 'form' };
 
   const source = String(runner.insightSource ?? '').toLowerCase();
-  const swarm = summariseFormInsight(runner.swarmInsight, 2);
+  const swarmSource = String(runner.swarmInsight ?? '');
+  const swarm = looksLikePromptLeak(swarmSource)
+    ? { text: '' }
+    : summariseFormInsight(swarmSource, 2);
   if (swarm.text) {
     return {
       text: swarm.text,
@@ -214,7 +236,10 @@ export function insightFor(runner: Runner): { text: string; kind: InsightKind | 
     };
   }
 
-  const comment = summariseFormInsight(runner.runner_comments, 2);
+  const commentSource = String(runner.runner_comments ?? '');
+  const comment = looksLikePromptLeak(commentSource)
+    ? { text: '' }
+    : summariseFormInsight(commentSource, 2);
   if (comment.text) return { text: comment.text, kind: 'comments' };
 
   return { text: '', kind: null };
@@ -365,6 +390,45 @@ function hasMeetingStats(stats: PdfEnrichmentMeetingStats | null | undefined): b
   );
 }
 
+/** True when the named runner is actually in this race and not scratched. */
+function isActiveRunnerName(event: RaceEvent, name: string): boolean {
+  const target = normalizeHorseName(name);
+  if (!target) return false;
+  return (event.runners ?? []).some(
+    (r) => !isNonRunner(r) && normalizeHorseName(r.name) === target,
+  );
+}
+
+/** True when the named runner is a non-runner on this race's board. */
+function isScratchedName(event: RaceEvent, name: string): boolean {
+  const target = normalizeHorseName(name);
+  if (!target) return false;
+  return (event.runners ?? []).some(
+    (r) => isNonRunner(r) && normalizeHorseName(r.name) === target,
+  );
+}
+
+/**
+ * Computaform's "top speed" can name a horse that has since been scratched.
+ * Fall back to the highest speed rating among the active runners instead of
+ * recommending a non-runner.
+ */
+function activeTopSpeedHorse(
+  event: RaceEvent,
+  enrichment: PdfEnrichmentData | null | undefined,
+  raceNo: number,
+): string | null {
+  let best: { name: string; rating: number } | null = null;
+  for (const runner of event.runners ?? []) {
+    if (isNonRunner(runner)) continue;
+    const enrich = findRunnerEnrichment(enrichment, raceNo, runner.name);
+    const rating = ratingOrNull(enrich?.speed_rating);
+    if (rating === null) continue;
+    if (!best || rating > best.rating) best = { name: runner.name, rating };
+  }
+  return best?.name ?? null;
+}
+
 export interface BuildRacecardOptions {
   edition?: RacecardEdition;
   /** ISO timestamp; defaults to now so the PDF reports its real generation time. */
@@ -417,8 +481,16 @@ export function buildRacecardData(
     }
 
     const topCform = Array.isArray(raceEnrich?.top_cform)
-      ? raceEnrich.top_cform.map((s) => String(s).trim()).filter(Boolean)
+      ? raceEnrich.top_cform
+          .map((s) => String(s).trim())
+          .filter((name) => name && !isScratchedName(event, name))
       : [];
+
+    const rawTopSpeed = raceEnrich?.top_speed_horse?.trim() || null;
+    const topSpeedHorse =
+      rawTopSpeed && isActiveRunnerName(event, rawTopSpeed)
+        ? rawTopSpeed
+        : activeTopSpeedHorse(event, enrichment, raceNo);
 
     return {
       race: raceNo,
@@ -430,7 +502,7 @@ export function buildRacecardData(
       angle: angleFor(pick),
       edge_pct: edgeOf(pick),
       probability: probabilityOf(pick),
-      top_speed_horse: raceEnrich?.top_speed_horse?.trim() || null,
+      top_speed_horse: topSpeedHorse,
       top_cform: topCform.length > 0 ? topCform : null,
       tipster: raceEnrich?.tipster?.trim() || null,
       draw_bias: raceEnrich?.draw_bias?.trim() || null,
@@ -457,7 +529,9 @@ export function buildRacecardData(
         odds: realOdds(runner.odds),
         speed_fig: ratingOrNull(runner.official_rating),
         speed_rating: ratingOrNull(runnerEnrich?.speed_rating),
-        cf_rating: ratingOrNull(runnerEnrich?.cf_rating) ?? ratingOrNull(runnerEnrich?.hr),
+        // UK Computaform publishes SR + HR, not a CF rating. Never relabel HR
+        // as CF: a missing CF stays a dash.
+        cf_rating: ratingOrNull(runnerEnrich?.cf_rating),
         jockey_win_pct: finiteNumOrNull(runnerEnrich?.jockey_win_pct),
         trainer_win_pct: finiteNumOrNull(runnerEnrich?.trainer_win_pct),
         days_since_run:
@@ -471,7 +545,7 @@ export function buildRacecardData(
         owner: String(runner.owner ?? '').trim() || null,
         gear: String(runner.gear ?? '').trim() || null,
         claim: realClaim(runner.jockey_claim),
-        non_runner: runner.non_runner === true,
+        non_runner: isNonRunner(runner),
       };
     });
   });
@@ -521,7 +595,11 @@ export function buildRacecardData(
     const edge = edgeOf(pick);
     if (edge !== null && edge > 0) return `Edge ${edge.toFixed(1)}%`;
     const stars = starOf(pick);
-    if (stars > 0) return `${'★'.repeat(Math.max(1, Math.min(5, Math.round(stars))))} board pick`;
+    if (stars > 0) {
+      // ASCII only: jsPDF's built-in Helvetica cannot encode Unicode stars.
+      const count = Math.max(1, Math.min(5, Math.round(stars)));
+      return `${count}/5 board pick`;
+    }
     return pick?.name ? 'Board pick' : undefined;
   };
 

@@ -7,6 +7,7 @@ import {
 import { motion } from 'framer-motion';
 import { marketStatus } from '../lib/market-status';
 import { offTimeLocal, raceDayLabel } from '../lib/race-time';
+import { looksLikePromptLeak } from '../utils/formInsight';
 
 interface RaceCardProps {
   event: RaceEvent;
@@ -349,11 +350,11 @@ export const RaceCard: React.FC<RaceCardProps> = React.memo(({
           {viewMode === 'cards' ? (
             <div className="sm:hidden space-y-2.5">
               {sortedRunners.map((r) => {
-                const insightText = r.timeForm || r.swarmInsight || '';
+                const insightText = r.timeForm || (looksLikePromptLeak(r.swarmInsight) ? '' : r.swarmInsight) || '';
                 const insightKind: 'timeform' | 'swarm' = r.timeForm ? 'timeform' : 'swarm';
                 const isExpanded = expandedRow === r.name;
                 const hasInsight = Boolean(insightText);
-                const hasEnriched = Boolean(r.gear || typeof r.daysSinceRun === 'number' || r.runner_comments || r.official_rating || r.pedigree || r.owner || r.verdict || r.jockey_claim);
+                const hasEnriched = Boolean(r.gear || typeof r.daysSinceRun === 'number' || r.runner_comments || (typeof r.official_rating === 'number' && r.official_rating > 0) || r.pedigree || r.owner || r.verdict || (r.jockey_claim && r.jockey_claim !== '0'));
                 const hasExpandable = hasInsight || hasEnriched;
                 const edgeVal = typeof r.edge === 'number' ? r.edge : null;
 
@@ -373,6 +374,11 @@ export const RaceCard: React.FC<RaceCardProps> = React.memo(({
                             </span>
                           )}
                           <span className="font-black text-sm text-theme-primary leading-tight truncate">{r.name}</span>
+                          {r.non_runner && (
+                            <span className="px-1 py-0.2 text-[7px] font-black rounded bg-red-500/20 text-red-400 border border-red-500/30 uppercase shrink-0">
+                              NR
+                            </span>
+                          )}
                           {r.region && (
                             <span className="px-1 py-0.2 text-[7px] font-black rounded bg-purple-500/20 text-purple-400 border border-purple-500/30 uppercase shrink-0">
                               {r.region}
@@ -437,8 +443,8 @@ export const RaceCard: React.FC<RaceCardProps> = React.memo(({
                             {typeof r.daysSinceRun === 'number' && <div><span className="font-black text-slate-400 uppercase text-[8px]">Days:</span> <span className="text-slate-300">{r.daysSinceRun} days</span></div>}
                             {r.runner_comments && <div><span className="font-black text-purple-400 uppercase text-[8px]">Comments:</span> <span className="text-slate-300">{r.runner_comments}</span></div>}
                             {r.verdict && <div><span className="font-black text-emerald-400 uppercase text-[8px]">Verdict:</span> <span className="text-slate-300">{r.verdict}</span></div>}
-                            {r.official_rating !== undefined && <div><span className="font-black text-amber-400 uppercase text-[8px]">Rating:</span> <span className="text-slate-300">{r.official_rating}</span></div>}
-                            {r.jockey_claim && <div><span className="font-black text-cyan-400 uppercase text-[8px]">Claim:</span> <span className="text-slate-300">{r.jockey_claim}</span></div>}
+                            {typeof r.official_rating === 'number' && r.official_rating > 0 && <div><span className="font-black text-amber-400 uppercase text-[8px]">Rating:</span> <span className="text-slate-300">{r.official_rating}</span></div>}
+                            {r.jockey_claim && r.jockey_claim !== '0' && <div><span className="font-black text-cyan-400 uppercase text-[8px]">Claim:</span> <span className="text-slate-300">{r.jockey_claim}</span></div>}
                             {r.pedigree && <div><span className="font-black text-slate-400 uppercase text-[8px]">Pedigree:</span> <span className="text-slate-300">{r.pedigree}</span></div>}
                             {r.owner && <div><span className="font-black text-slate-400 uppercase text-[8px]">Owner:</span> <span className="text-slate-300">{r.owner}</span></div>}
                           </div>
@@ -471,11 +477,11 @@ export const RaceCard: React.FC<RaceCardProps> = React.memo(({
                 </thead>
                 <tbody className="text-theme-primary font-mono">
                   {sortedRunners.map((r) => {
-                    const insightText = r.timeForm || r.swarmInsight || '';
+                    const insightText = r.timeForm || (looksLikePromptLeak(r.swarmInsight) ? '' : r.swarmInsight) || '';
                     const insightKind: 'timeform' | 'swarm' = r.timeForm ? 'timeform' : 'swarm';
                     const isExpanded = expandedRow === r.name;
                     const hasInsight = Boolean(insightText);
-                    const hasEnriched = Boolean(r.gear || typeof r.daysSinceRun === 'number' || r.runner_comments || r.official_rating || r.pedigree || r.owner || r.verdict || r.jockey_claim);
+                    const hasEnriched = Boolean(r.gear || typeof r.daysSinceRun === 'number' || r.runner_comments || (typeof r.official_rating === 'number' && r.official_rating > 0) || r.pedigree || r.owner || r.verdict || (r.jockey_claim && r.jockey_claim !== '0'));
                     const hasExpandable = hasInsight || hasEnriched;
                     const edgeVal = typeof r.edge === 'number' ? r.edge : null;
 
@@ -494,6 +500,11 @@ export const RaceCard: React.FC<RaceCardProps> = React.memo(({
                                 ? <ChevronUp className="w-3 h-3 shrink-0 text-purple-400" />
                                 : <ChevronDown className="w-3 h-3 shrink-0 text-slate-500 group-hover/row:text-purple-400 transition-colors" />)}
                               <span className="font-black text-xs sm:text-sm leading-tight truncate">{r.name}</span>
+                              {r.non_runner && (
+                                <span className="px-1 py-0.2 text-[7px] font-black rounded bg-red-500/20 text-red-400 border border-red-500/30 uppercase shrink-0">
+                                  NR
+                                </span>
+                              )}
                               {r.region && (
                                 <span className="px-1.5 py-0.2 text-[7px] sm:text-[8px] font-black rounded bg-purple-500/20 text-purple-400 border border-purple-500/30 uppercase shrink-0">
                                   {r.region}
@@ -565,7 +576,7 @@ export const RaceCard: React.FC<RaceCardProps> = React.memo(({
                             </td>
                           </tr>
                         )}
-                        {isExpanded && (r.gear || typeof r.daysSinceRun === 'number' || r.runner_comments || r.official_rating || r.pedigree || r.owner || r.verdict || r.jockey_claim) && (
+                        {isExpanded && (r.gear || typeof r.daysSinceRun === 'number' || r.runner_comments || (typeof r.official_rating === 'number' && r.official_rating > 0) || r.pedigree || r.owner || r.verdict || (r.jockey_claim && r.jockey_claim !== '0')) && (
                           <tr className="border-b border-theme">
                             <td colSpan={COLUMNS} className="py-2 px-3">
                               <div className="grid grid-cols-1 md:grid-cols-2 gap-2 text-[11px]">
@@ -573,8 +584,8 @@ export const RaceCard: React.FC<RaceCardProps> = React.memo(({
                                 {typeof r.daysSinceRun === 'number' && <div><span className="font-black text-slate-400 uppercase text-[9px]">Days:</span> <span className="text-slate-300">{r.daysSinceRun} days</span></div>}
                                 {r.runner_comments && <div><span className="font-black text-purple-400 uppercase text-[9px]">Comments:</span> <span className="text-slate-300">{r.runner_comments}</span></div>}
                                 {r.verdict && <div><span className="font-black text-emerald-400 uppercase text-[9px]">Verdict:</span> <span className="text-slate-300">{r.verdict}</span></div>}
-                                {r.official_rating !== undefined && <div><span className="font-black text-amber-400 uppercase text-[9px]">Rating:</span> <span className="text-slate-300">{r.official_rating}</span></div>}
-                                {r.jockey_claim && <div><span className="font-black text-cyan-400 uppercase text-[9px]">Claim:</span> <span className="text-slate-300">{r.jockey_claim}</span></div>}
+                                {typeof r.official_rating === 'number' && r.official_rating > 0 && <div><span className="font-black text-amber-400 uppercase text-[9px]">Rating:</span> <span className="text-slate-300">{r.official_rating}</span></div>}
+                                {r.jockey_claim && r.jockey_claim !== '0' && <div><span className="font-black text-cyan-400 uppercase text-[9px]">Claim:</span> <span className="text-slate-300">{r.jockey_claim}</span></div>}
                                 {r.pedigree && <div><span className="font-black text-slate-400 uppercase text-[9px]">Pedigree:</span> <span className="text-slate-300">{r.pedigree}</span></div>}
                                 {r.owner && <div><span className="font-black text-slate-400 uppercase text-[9px]">Owner:</span> <span className="text-slate-300">{r.owner}</span></div>}
                               </div>
