@@ -107,9 +107,26 @@ async def push_snapshot(state: dict) -> bool:
             kv_key,
         )
         return False
-    return await _post(
+    pushed = await _post(
         "/api/ingest-snapshot", state, extra_headers={"x-snapshot-key": kv_key}
     )
+    if pushed:
+        return True
+    # Modal colos are frequently blocked from *.workers.dev while the
+    # Cloudflare REST API answers fine (see core_agent.core.cf_kv). Fall back
+    # to writing the KV key directly so a blocked Worker hostname cannot stop
+    # the monitor from publishing the card the HUD reads.
+    try:
+        from core_agent.core import cf_kv
+
+        if cf_kv.configured():
+            ttl = 1800 if kv_key == "odds:full_snapshot_home" else 300
+            if await cf_kv.kv_put_json(kv_key, state, ttl_secs=ttl):
+                logger.info("Snapshot published to KV via REST fallback (%s)", kv_key)
+                return True
+    except Exception as exc:
+        logger.debug("Snapshot REST fallback skipped: %s", exc)
+    return False
 
 
 async def push_insight(

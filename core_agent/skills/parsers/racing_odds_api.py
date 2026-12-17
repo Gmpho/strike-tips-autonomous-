@@ -582,7 +582,11 @@ class RacingOddsAPI:
         limit = self.MAX_DETAILS_PER_PASS if max_details is None else max(0, int(max_details))
 
         await self._load_bridge()
-        if _time.time() < self._blocked_until:
+        # A persisted 403 back-off only blocks the *direct* Scrapling path.
+        # When the Worker edge bridge has already parked pages, they must still
+        # be parsed — standing down here discarded every bridged page (17 Dec
+        # 2026: 20 bridged pages ignored, board empty).
+        if _time.time() < self._blocked_until and not self._bridge:
             logger.info(
                 "Racing-odds standing down until %s UTC (persisted 403 backoff)",
                 datetime.fromtimestamp(self._blocked_until, timezone.utc).strftime("%H:%M"),

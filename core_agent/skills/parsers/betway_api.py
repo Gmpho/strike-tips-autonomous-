@@ -1758,15 +1758,24 @@ class BetwayAPI:
             except Exception as e:
                 logger.error(f"Error parsing event {det.get('eventId', '?')}: {e}")
 
+        # ``stale_edge_fallback`` means the direct fetch failed and we served
+        # the last-resort 12h KV batch. It is an outage, not a successful
+        # cycle: reporting fetch_ok=True here made the dark-day gate treat the
+        # pruned-to-zero card as a genuine dark day and stand down for good
+        # (17 Dec 2026 — the board stayed empty while Betway refused Modal).
+        stale_fallback = bool(raw.get("stale_edge_fallback"))
         out = {
             "events": events,
             "count": len(events),
-            "fetch_ok": True,
+            "fetch_ok": not stale_fallback,
             # Whether this cycle could consult the edge KV bridge at all. Only
             # a writer that could may conclude "no races today" — see the
             # dark-day gate in core_agent/core/racing_hours.py.
             "edge_kv_available": bool(getattr(self, "_edge_kv_available", False)),
         }
+        if stale_fallback:
+            out["stale"] = True
+            out["stale_edge_fallback"] = True
         if raw.get("daily_unpriced"):
             out["daily_unpriced"] = raw["daily_unpriced"]
         if raw.get("daily_ids"):

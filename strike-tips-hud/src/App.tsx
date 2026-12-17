@@ -162,6 +162,21 @@ export const App: React.FC = () => {
     const hasCachedData = Object.keys(state.events).length > 0 || (state.bankroll?.balance != null && state.bankroll.balance > 0);
 
     if (!hasCachedData && activeView === 'dashboard') {
+      // We have already received an authoritative snapshot (lastSyncTs set)
+      // and it holds zero races. Showing the skeleton forever made a real
+      // empty board look like a stuck boot; say so plainly instead.
+      if (state.lastSyncTs > 0) {
+        return (
+          <div key="empty-state" className="flex flex-col items-center justify-center gap-2 min-h-[50vh] w-full text-center">
+            <p className="text-sm font-black uppercase tracking-widest text-theme-primary">
+              No races on the card right now
+            </p>
+            <p className="text-[10px] text-slate-500 font-bold uppercase tracking-widest">
+              Last checked {new Date(state.lastSyncTs).toLocaleTimeString()} — the odds monitor refreshes every 5 minutes
+            </p>
+          </div>
+        );
+      }
       return (
         <div key="loading-state" className="flex flex-col gap-4 min-h-[50vh] w-full">
           <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3.5 sm:gap-4 md:gap-6 w-full">

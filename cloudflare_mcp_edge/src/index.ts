@@ -620,6 +620,19 @@ async function handleGET(request: Request, url: URL, env: Env, ctx?: ExecutionCo
     }
 
     if (path === "/api/racing/odds-hash") {
+      // Hash-first HUD polling is the normal steady state, so this endpoint
+      // MUST also piggyback the colo-sensitive refresh. 17 Dec 2026: KV was
+      // empty, the HUD only ever asked for the hash (which returned "none")
+      // and fell back to Modal's empty card, so the one refresh that could
+      // refill KV (/api/racing/odds) was never called.
+      if (ctx) {
+        const colo = String(
+          (request as Request & { cf?: { colo?: string } }).cf?.colo || "",
+        );
+        triggerBetwayTrafficFetch(env, ctx, colo);
+        triggerBetfairFormFetch(env, ctx, colo);
+        triggerRacingOddsFetch(env, ctx, colo);
+      }
       const full = await freshestSnapshot(env.ODDS_KV);
       if (!full) return json({ snapshot_hash: "none", event_count: 0 });
       try {
