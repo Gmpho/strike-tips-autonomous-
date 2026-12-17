@@ -648,6 +648,9 @@ def parse_jt_combos(html: str) -> List[Dict[str, Any]]:
                 jockey = block[2].lstrip("!").strip()
                 if not trainer or not jockey:
                     continue
+                # Reserve declarations have no real rider/stats and clutter the PDF.
+                if jockey.lower().lstrip("*").strip().startswith("reserve"):
+                    continue
                 entries.append(
                     {
                         "trainer": trainer,

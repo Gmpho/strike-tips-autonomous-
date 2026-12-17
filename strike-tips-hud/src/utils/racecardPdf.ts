@@ -270,8 +270,15 @@ function drawKpiCard(doc: jsPDF, data: RacecardPdfData, y: number): number {
 
   const nap = (headline.nap ?? '').trim();
   const nextBest = (headline.next_best ?? '').trim();
+  const valueLongshot = (headline.value_longshot ?? '').trim();
   const napSub = (headline.nap_note ?? '').trim();
   const nextSub = (headline.next_best_note ?? '').trim();
+  const longshotSub = (headline.value_longshot_note ?? '').trim();
+  const thirdLabel = valueLongshot ? 'VALUE LONGSHOT' : 'BEST EXOTIC';
+  const thirdValue = valueLongshot || headline.best_exotic || row?.exotic_play || DASH;
+  const thirdSub = valueLongshot
+    ? (longshotSub || 'Big-price value (not a banker)')
+    : (headline.best_exotic || row?.exotic_play ? 'Pool construction' : 'No exotic published');
   const cells: Array<{ label: string; value: string; sub: string }> = [
     {
       label: 'NAP',
@@ -284,9 +291,9 @@ function drawKpiCard(doc: jsPDF, data: RacecardPdfData, y: number): number {
       sub: nextBest ? nextSub || 'Board pick' : 'No second pick',
     },
     {
-      label: 'BEST EXOTIC',
-      value: headline.best_exotic || row?.exotic_play || DASH,
-      sub: 'Pool construction',
+      label: thirdLabel,
+      value: thirdValue,
+      sub: thirdSub,
     },
   ];
 
@@ -966,6 +973,30 @@ function drawWinningForm(doc: jsPDF, data: RacecardPdfData, y: number): number {
     ['left', 'center', 'left', 'center', 'left'],
   );
 
+  // 1b) AI Exotics / TAB reference (real exotics board data only; no fabrication)
+  const exotics = (data.exotics ?? []).filter((p) => p && p.pool);
+  if (exotics.length > 0) {
+    y = drawWfTable(
+      doc,
+      data,
+      y,
+      'AI EXOTICS (TAB REFERENCE)',
+      ['POOL', 'LEGS', 'COMBOS', 'EST DIV', 'SOURCE / TAB REF'],
+      exotics.map((p) => {
+        const legs = (p.legs ?? []).join('-');
+        const combos = p.estimated_combinations ? String(p.estimated_combinations) : DASH;
+        const div = p.estimated_dividend ? `R${p.estimated_dividend}` : DASH;
+        const official = p.official && Object.keys(p.official).length > 0
+          ? Object.entries(p.official).map(([race, nums]) => `R${race}:${((nums as unknown[]) ?? []).join(',')}`).join(' | ')
+          : '';
+        const src = [p.source ? String(p.source).toUpperCase() : '', official].filter(Boolean).join(' · ');
+        return [p.pool, legs || DASH, combos, div, src || DASH];
+      }),
+      [42, 28, 20, 22, 70],
+      ['left', 'center', 'right', 'right', 'left'],
+    );
+  }
+
   // 2) Magic Tips: per-race star picks with horse names, numbers and jockeys
   const starRows: Array<Array<string | number>> = [];
   for (const raceKey of Object.keys(starRaces).sort((a, b) => Number(a) - Number(b))) {
@@ -1068,6 +1099,8 @@ function drawWinningForm(doc: jsPDF, data: RacecardPdfData, y: number): number {
   const jtRows: Array<Array<string | number>> = [];
   for (const raceKey of Object.keys(jtRaces).sort((a, b) => Number(a) - Number(b))) {
     for (const combo of jtRaces[raceKey] ?? []) {
+      const jockey = String(combo.jockey ?? '').trim();
+      if (!jockey || /^\*?\s*reserve\b/i.test(jockey)) continue;
       jtRows.push([
         raceKey,
         combo.trainer,
@@ -1172,13 +1205,13 @@ export function buildRacecardPdf(
     alternateRowStyles: { fillColor: LIGHT },
     columnStyles: {
       0: { cellWidth: 11, halign: 'center', fontStyle: 'bold' },
-      1: { cellWidth: 31 },
-      2: { cellWidth: 26 },
+      1: { cellWidth: 30 },
+      2: { cellWidth: 25 },
       3: { cellWidth: 24 },
-      4: { cellWidth: 30, fontSize: 6.4 },
+      4: { cellWidth: 28, fontSize: 6.4 },
       5: { cellWidth: 36 },
-      6: { cellWidth: 12, halign: 'right' },
-      7: { cellWidth: 12, halign: 'right' },
+      6: { cellWidth: 14, halign: 'right' },
+      7: { cellWidth: 14, halign: 'right' },
     },
     didParseCell: (hook) => {
       if (hook.section !== 'body' || hook.column.index !== 6) return;

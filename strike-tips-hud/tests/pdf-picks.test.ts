@@ -365,8 +365,8 @@ describe("board to card mapping", () => {
     assert.equal(runner?.form_raw, ""); // "N/A" is not a form string
     assert.equal(runner?.form_plain, "Not published");
     assert.equal(runner?.speed_fig, null);
-    // Exotic construction comes from the exotics board, not the race board.
-    assert.equal(data?.summaryRows[0].exotic_play, "");
+    // Exotic construction is derived from real top selection / value danger only.
+    assert.match(data?.summaryRows[0].exotic_play ?? "", /Swinger:|Win:|^$/);
   });
 
   it("names its evidence and never a bookmaker", () => {

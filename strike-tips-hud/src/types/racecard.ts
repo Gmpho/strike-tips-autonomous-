@@ -266,14 +266,31 @@ export interface RacecardHeadline {
   nap?: string;
   next_best?: string;
   best_exotic?: string;
+  /** Big-price value play (not a banker) when a >10.0 edge pick exists. */
+  value_longshot?: string;
   /** Race label for the headline plays, e.g. "R4 · 1600m". */
   race_label?: string;
   /** Honest support label for NAP, e.g. "Edge 12.4%" or "★★★ board pick". */
   nap_note?: string;
   /** Honest support label for NEXT BEST. */
   next_best_note?: string;
+  /** Honest support label for VALUE LONGSHOT. */
+  value_longshot_note?: string;
   /** Short computed line under the KPI card — never a fabricated claim. */
   note?: string;
+}
+
+/** Minimal exotic play for PDF (real API data only). */
+export interface RacecardExoticPlay {
+  pool: string;
+  legs: number[];
+  estimated_combinations?: number | null;
+  estimated_dividend?: number | null;
+  reasoning?: string | null;
+  source?: string | null;
+  official?: Record<string, number[]> | null;
+  event_date?: string | null;
+  track?: string | null;
 }
 
 export interface RacecardPdfData {
@@ -302,6 +319,8 @@ export interface RacecardPdfData {
   enrichment_source?: string | null;
   /** Optional published Winning Form tips & strike rates (separate source). */
   winning_form?: WinningFormEnrichment | null;
+  /** Optional real exotics plays for this meeting (AI analysis / TAB reference). */
+  exotics?: RacecardExoticPlay[] | null;
 }
 
 /** Human label used in the banner and the filename. */

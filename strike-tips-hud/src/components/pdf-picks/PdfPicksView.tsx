@@ -22,7 +22,7 @@ import {
 // jsPDF (~450 kB) is imported on demand inside the click handler, not here:
 // the preview must open instantly on a phone, and most visits never download.
 import { racecardFilename } from '../../utils/racecardFilename.ts';
-import type { PdfEnrichmentData, RacecardPdfData } from '../../types/racecard.ts';
+import type { PdfEnrichmentData, RacecardExoticPlay, RacecardPdfData } from '../../types/racecard.ts';
 
 type SaveState = 'idle' | 'working' | 'done' | 'error';
 
@@ -79,6 +79,7 @@ export const PdfPicksView: React.FC = () => {
   const [enrichment, setEnrichment] = useState<PdfEnrichmentData | null>(null);
   const [enrichmentLoading, setEnrichmentLoading] = useState<boolean>(false);
   const [logoDataUrl, setLogoDataUrl] = useState<string | null>(null);
+  const [exotics, setExotics] = useState<RacecardExoticPlay[]>([]);
 
   const activeMeeting = meetings.find((m) => m.key === selected) ?? meetings[0] ?? null;
 
@@ -137,14 +138,53 @@ export const PdfPicksView: React.FC = () => {
     };
   }, [activeMeeting?.track, activeMeeting?.raceDay]);
 
+  useEffect(() => {
+    if (!activeMeeting || !activeMeeting.track || activeMeeting.raceDay === 'Unknown') {
+      setExotics([]);
+      return;
+    }
+    const controller = new AbortController();
+    fetch('/api/racing/exotics', { signal: controller.signal })
+      .then((res) => (res.ok ? (res.json() as Promise<any[]>) : []))
+      .then((rows) => {
+        if (controller.signal.aborted) return;
+        const track = activeMeeting.track.toLowerCase();
+        const day = activeMeeting.raceDay;
+        const filtered = (Array.isArray(rows) ? rows : []).filter((p: any) => {
+          const pTrack = String(p?._track ?? '').toLowerCase();
+          const sameTrack = pTrack === track || pTrack.includes(track) || track.includes(pTrack);
+          const sameDay = !p?.event_date || p.event_date === day;
+          const hasTabRef = Boolean(p?.official && Object.keys(p.official).length > 0);
+          const isAi = ['ai', 'pdf+ai', 'pdf'].includes(String(p?.source ?? '').toLowerCase());
+          return sameTrack && sameDay && (hasTabRef || isAi);
+        }).map((p: any) => ({
+          pool: String(p?.pool ?? ''),
+          legs: Array.isArray(p?.legs) ? p.legs : [],
+          estimated_combinations: typeof p?.estimated_combinations === 'number' ? p.estimated_combinations : null,
+          estimated_dividend: typeof p?.estimated_dividend === 'number' ? p.estimated_dividend : null,
+          reasoning: p?.reasoning ?? null,
+          source: p?.source ?? null,
+          official: p?.official ?? null,
+          event_date: p?.event_date ?? null,
+          track: p?._track ?? null,
+        }));
+        setExotics(filtered);
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setExotics([]);
+      });
+    return () => controller.abort();
+  }, [activeMeeting?.track, activeMeeting?.raceDay]);
+
   const data = useMemo<RacecardPdfData | null>(() => {
     if (!activeMeeting) return null;
     return buildRacecardData(eventList, activeMeeting.key, {
       edition: 'single',
       enrichment,
       logoDataUrl,
+      exotics,
     });
-  }, [eventList, activeMeeting, enrichment, logoDataUrl]);
+  }, [eventList, activeMeeting, enrichment, logoDataUrl, exotics]);
 
   const filename = data ? racecardFilename(data) : null;
 

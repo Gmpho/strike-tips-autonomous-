@@ -448,6 +448,8 @@ export interface BuildRacecardOptions {
   enrichment?: PdfEnrichmentData | null;
   /** Optional preloaded Strike Tips logo data URL for the PDF banner. */
   logoDataUrl?: string | null;
+  /** Optional real exotics plays for this meeting. */
+  exotics?: RacecardPdfData['exotics'];
 }
 
 /**
@@ -503,13 +505,17 @@ export function buildRacecardData(
         ? rawTopSpeed
         : activeTopSpeedHorse(event, enrichment, raceNo);
 
+    const exoticPlay = pick?.name && danger?.name
+      ? `Swinger: ${pick.name} / ${danger.name}`
+      : pick?.name
+        ? `Win: ${pick.name}`
+        : '';
+
     return {
       race: raceNo,
       top_pick: pick?.name ?? '',
       value_danger: danger?.name ?? '',
-      // Exotic construction lives in the exotics board, not the race board.
-      // Leaving it blank prints "—" rather than guessing a pool.
-      exotic_play: '',
+      exotic_play: exoticPlay,
       angle: angleFor(pick, danger),
       edge_pct: edgeOf(pick),
       probability: probabilityOf(pick),
@@ -591,11 +597,34 @@ export function buildRacecardData(
       return oa - ob;
     });
 
-  const ranked = rankedByEdge.length > 0 ? rankedByEdge : rankedByBoard;
-  const nap = ranked[0]?.pick;
-  const nextBest = ranked.find((entry, i) => i > 0 && entry.pick?.name !== nap?.name)?.pick;
-  const napRace = ranked[0]?.event;
-  const nextBestRace = ranked.find((entry, i) => i > 0 && entry.pick?.name !== nap?.name)?.event;
+  const oddsOf = (r: Runner | undefined): number | null => realOdds(r?.odds);
+  const isBankerPrice = (r: Runner | undefined): boolean => {
+    const o = oddsOf(r);
+    return o !== null && o <= 10.0;
+  };
+  const isLongshotPrice = (r: Runner | undefined): boolean => {
+    const o = oddsOf(r);
+    return o !== null && o >= 12.0;
+  };
+
+  const edgeRanked = rankedByEdge;
+  const bankerRanked = edgeRanked.filter((e) => isBankerPrice(e.pick));
+  const longshotRanked = edgeRanked.filter((e) => isLongshotPrice(e.pick));
+
+  // NAP/NEXT BEST should be realistic bankers when available.
+  const rankedForHeadline = bankerRanked.length > 0 ? bankerRanked : (edgeRanked.length > 0 ? edgeRanked : rankedByBoard);
+  const napEntry = rankedForHeadline[0];
+  const nextBestEntry = rankedForHeadline.find((entry, i) => i > 0 && entry.pick?.name !== napEntry?.pick?.name);
+  const nap = napEntry?.pick;
+  const nextBest = nextBestEntry?.pick;
+  const napRace = napEntry?.event;
+  const nextBestRace = nextBestEntry?.event;
+
+  // Big-price value gets its own slot; never promote it as banker when a banker exists.
+  const longshotEntry = longshotRanked.find((entry) => entry.pick?.name !== nap?.name && entry.pick?.name !== nextBest?.name)
+    ?? (bankerRanked.length > 0 ? edgeRanked.find((entry) => isLongshotPrice(entry.pick) && entry.pick?.name !== nap?.name && entry.pick?.name !== nextBest?.name) : undefined);
+  const valueLongshot = longshotEntry?.pick;
+  const valueLongshotRace = longshotEntry?.event;
 
   const distance = napRace?.distance_m;
   const raceLabel = napRace
@@ -671,6 +700,15 @@ export function buildRacecardData(
   const nextBestLabel = nextBestRace
     ? `R${raceNumber(nextBestRace)}${edgeLabel(nextBest) ? ` · ${edgeLabel(nextBest)}` : ''}`
     : edgeLabel(nextBest);
+  const longshotLabel = valueLongshotRace
+    ? `R${raceNumber(valueLongshotRace)}${edgeLabel(valueLongshot) ? ` · ${edgeLabel(valueLongshot)}` : ''}`
+    : edgeLabel(valueLongshot);
+  const raceNums = races.map((r) => raceNumber(r)).filter((n) => n > 0);
+  const firstRace = raceNums.length ? Math.min(...raceNums) : null;
+  const lastRace = raceNums.length ? Math.max(...raceNums) : null;
+  const bestExotic = (nap?.name && firstRace !== null && lastRace !== null && lastRace - firstRace >= 2)
+    ? `PA R${firstRace}-R${lastRace}: anchor ${nap.name}`
+    : (nap?.name && nextBest?.name ? `Exacta/Swinger: ${nap.name} / ${nextBest.name}` : '');
 
   return {
     id: `${meeting.key}-${edition}`,
@@ -682,12 +720,16 @@ export function buildRacecardData(
     headline: {
       nap: nap?.name,
       next_best: nextBest?.name,
-      best_exotic: '',
+      best_exotic: bestExotic,
+      value_longshot: valueLongshot?.name,
       race_label: raceLabel,
       nap_note: nap ? (edgeLabel(nap) ? `${raceLabel ?? `R${raceNumber(napRace!)}`} · ${edgeLabel(nap)}` : raceLabel) : undefined,
       next_best_note: nextBest ? nextBestLabel : undefined,
+      value_longshot_note: valueLongshot ? longshotLabel : undefined,
       note: hasMeasuredEdge
-        ? `${rankedByEdge.length} of ${races.length} race${races.length === 1 ? '' : 's'} carry a measured model edge.`
+        ? `${bankerRanked.length > 0
+            ? `${bankerRanked.length} banker-price edge play${bankerRanked.length === 1 ? '' : 's'} (<=10.0)`
+            : `${rankedByEdge.length} of ${races.length} race${races.length === 1 ? '' : 's'} carry a measured model edge`}${longshotRanked.length > 0 ? `; ${longshotRanked.length} big-price value play${longshotRanked.length === 1 ? '' : 's'} shown separately` : ''}.`
         : 'No measured model edge on this card; headline picks follow the board rating.',
     },
     evidence,
@@ -701,5 +743,6 @@ export function buildRacecardData(
     ...(meetingStats ? { meeting_stats: meetingStats } : {}),
     ...(enrichment?.source_pdf ? { enrichment_source: enrichment.source_pdf } : {}),
     ...(winningForm ? { winning_form: winningForm } : {}),
+    ...(options.exotics && options.exotics.length > 0 ? { exotics: options.exotics } : {}),
   };
 }
