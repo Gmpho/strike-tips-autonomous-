@@ -288,6 +288,57 @@ def _format_enrichment_payload(payload: dict, fallback_date: str) -> dict:
     }
 
 
+_WINNING_FORM_SECTIONS = (
+    "magic_tips",
+    "money_horses",
+    "whos_hot",
+    "wf_predicts",
+    "jt_combos",
+)
+
+
+def _format_winning_form_payload(cached: dict) -> Optional[dict]:
+    """Shape a cached Winning Form payload for the PDF Picks contract.
+
+    Source attribution is fixed to "Winning Form" (never a bookmaker name), and
+    only sections that actually parsed are included.
+    """
+    if not isinstance(cached, dict) or not cached.get("available"):
+        return None
+    sections = {
+        key: cached[key]
+        for key in _WINNING_FORM_SECTIONS
+        if cached.get(key)
+    }
+    if not sections:
+        return None
+    as_of = cached.get("as_of") or cached.get("fetched_at")
+    return {
+        "available": True,
+        "source": "Winning Form",
+        "as_of": as_of,
+        "stale": bool(cached.get("stale")),
+        "degraded_sections": list(cached.get("degraded_sections") or []),
+        **sections,
+    }
+
+
+def _read_cached_winning_form(
+    track: str, race_day: str, cache_dir: str
+) -> Optional[dict]:
+    """Read Winning Form enrichment from cache only. Never fetches live."""
+    try:
+        from core_agent.skills.parsers.winning_form_legacy import (
+            get_cached_meeting_intel,
+        )
+
+        cached = get_cached_meeting_intel(track, race_day, cache_dir=cache_dir)
+        return _format_winning_form_payload(cached) if cached else None
+    except Exception as exc:
+        logger.debug("Winning Form cache read failed for %s %s: %s", track, race_day, exc)
+        return None
+
+
 def _find_cached_enrichment(
     cache_dir: str, track_norm: str, race_day: str, harvester
 ) -> Optional[dict]:
@@ -374,10 +425,16 @@ async def get_pdf_enrichment(
 
     cache_dir = str(DATA_DIR / "pdf_cache")
     harvester = PDFHarvester(cache_dir=cache_dir)
+    winning_form = _read_cached_winning_form(track_norm, target_day, cache_dir)
+
+    def _with_winning_form(result: dict) -> dict:
+        if winning_form:
+            result["winning_form"] = winning_form
+        return result
 
     cached = _find_cached_enrichment(cache_dir, track_norm, target_day, harvester)
     if cached and (cached.get("races") or cached.get("runners")):
-        return _format_enrichment_payload(cached, target_day)
+        return _with_winning_form(_format_enrichment_payload(cached, target_day))
 
     track_compact = track_norm.replace(" ", "").replace("_", "")
     is_sa = track_compact in ALLOWED_TRACKS
@@ -403,6 +460,23 @@ async def get_pdf_enrichment(
         or payload.get("source") == "stub"
         or (not payload.get("races") and not payload.get("runners"))
     ):
+        if winning_form:
+            # No Computaform card yet, but the cached Winning Form intel is a
+            # real published source and must still reach the PDF.
+            return _with_winning_form(
+                {
+                    "available": True,
+                    "source_pdf": None,
+                    "meeting_date": target_day,
+                    "races": {},
+                    "runners": {},
+                    "meeting_stats": {
+                        "top_jockeys": [],
+                        "whos_hot": [],
+                        "top_trainers": [],
+                    },
+                }
+            )
         return {"available": False}
 
-    return _format_enrichment_payload(payload, target_day)
+    return _with_winning_form(_format_enrichment_payload(payload, target_day))

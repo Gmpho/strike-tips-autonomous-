@@ -301,6 +301,40 @@ describe("board to card mapping", () => {
     assert.equal(runner.insight_kind, "field");
   });
 
+  it("keeps form comments out of the overview ANGLE column and on the runner", () => {
+    const data = buildRacecardData(events, "Kenilworth::2026-12-16");
+    assert.ok(data);
+    const row = data.summaryRows.find((r) => r.race === 1);
+    assert.ok(row);
+    // ANGLE is our measured model edge, never a nameless form-comment extract.
+    assert.equal(row.angle, "Model edge +6.2% against a captured price of 3.25.");
+    assert.ok(!row.angle.includes("Half-brother"));
+    // The published comment stays verbatim under the runner it describes.
+    const runner = data.runnerRows.find((r) => r.horse === "Uomo Valeroso");
+    assert.ok(runner);
+    assert.equal(runner.insight_kind, "form");
+    assert.match(runner.insight, /^Half-brother to smart Canadian/);
+  });
+
+  it("reports no measured edge instead of borrowing a runner comment", () => {
+    const noEdgeEvents = [
+      event({
+        runners: [
+          {
+            name: "Comment Only",
+            odds: 4,
+            form: "1",
+            timeForm: PUBLISHED_NOTE,
+          },
+        ],
+      }),
+    ];
+    const data = buildRacecardData(noEdgeEvents, "Kenilworth::2026-12-16");
+    assert.ok(data);
+    assert.equal(data.summaryRows[0].angle, "No measured edge on this race.");
+    assert.match(data.runnerRows[0].insight, /^Half-brother to smart Canadian/);
+  });
+
   it("prints a dash, not a value, where the board has nothing", () => {
     const data = buildRacecardData(events, "Kenilworth::2026-12-16");
     const runner = data?.runnerRows.find((r) => r.horse === "Copper Ridge");

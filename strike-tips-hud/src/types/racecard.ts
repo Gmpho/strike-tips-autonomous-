@@ -136,6 +136,119 @@ export interface PdfEnrichmentRunner {
   pdf_comment?: string | null;
 }
 
+/** Published Winning Form legacy intel (SA only). Never blended with model edges. */
+export interface WinningFormPick {
+  race: number;
+  horse: string;
+  number: number;
+  note?: string | null;
+}
+
+export interface WinningFormStarPick {
+  stars?: number;
+  horse: string;
+  number: number;
+  jockey?: string | null;
+}
+
+export interface WinningFormMagicTips {
+  top_bet?: WinningFormPick | null;
+  value_bet?: WinningFormPick | null;
+  best_bets?: WinningFormPick[];
+  races?: Record<string, WinningFormStarPick[]>;
+}
+
+export interface WinningFormMoneyHorse {
+  race: number;
+  number: number;
+  horse: string;
+  backing?: string | null;
+  op?: string | null;
+  sp?: string | null;
+  finish?: string | null;
+  comment?: string | null;
+  date?: string | null;
+  course?: string | null;
+  class?: string | null;
+  distance?: string | null;
+  jockey?: string | null;
+  /** Specialists / Important Changes use `note` instead of a run comment. */
+  note?: string | null;
+}
+
+export interface WinningFormMoneyHorses {
+  runners?: WinningFormMoneyHorse[];
+  specialists?: WinningFormMoneyHorse[];
+  important?: WinningFormMoneyHorse[];
+  notes?: WinningFormMoneyHorse[];
+}
+
+export interface WinningFormStatBlock {
+  runs?: number | null;
+  wins?: number | null;
+  seconds?: number | null;
+  thirds?: number | null;
+  win_pct?: number | null;
+  place_pct?: number | null;
+}
+
+export interface WinningFormHotEntry {
+  name: string;
+  hot?: number | null;
+  last30?: WinningFormStatBlock;
+  course?: WinningFormStatBlock;
+  season?: WinningFormStatBlock;
+  los_seq?: number | null;
+}
+
+export interface WinningFormWhosHot {
+  jockeys?: WinningFormHotEntry[];
+  trainers?: WinningFormHotEntry[];
+}
+
+export interface WinningFormPredict {
+  number: number;
+  horse: string;
+  pred_lbh?: number | null;
+  jockey?: string | null;
+  mass?: number | null;
+  draw?: number | null;
+  mr?: number | null;
+}
+
+export interface WinningFormPredicts {
+  races?: Record<string, WinningFormPredict[]>;
+}
+
+export interface WinningFormJtCombo {
+  trainer: string;
+  jockey: string;
+  runs?: number | null;
+  wins?: number | null;
+  seconds?: number | null;
+  thirds?: number | null;
+  win_pct?: number | null;
+  place_pct?: number | null;
+}
+
+export interface WinningFormJtCombos {
+  races?: Record<string, WinningFormJtCombo[]>;
+}
+
+/** Cached Winning Form payload attached by /api/racing/pdf-enrichment. */
+export interface WinningFormEnrichment {
+  available: boolean;
+  source?: string | null;
+  as_of?: string | null;
+  stale?: boolean;
+  degraded_sections?: string[];
+  magic_tips?: WinningFormMagicTips;
+  money_horses?: WinningFormMoneyHorses;
+  whos_hot?: WinningFormWhosHot;
+  wf_predicts?: WinningFormPredicts;
+  jt_combos?: WinningFormJtCombos;
+}
+
 /** Response contract for GET /api/racing/pdf-enrichment?track=...&race_day=... */
 export interface PdfEnrichmentData {
   available: boolean;
@@ -144,6 +257,8 @@ export interface PdfEnrichmentData {
   races?: Record<string, PdfEnrichmentRace>;
   runners?: Record<string, PdfEnrichmentRunner>;
   meeting_stats?: PdfEnrichmentMeetingStats | null;
+  /** Optional cached Winning Form published intel (SA). Never fetched on click. */
+  winning_form?: WinningFormEnrichment | null;
 }
 
 /** Header KPI strip. Any field may be absent; the renderer prints "—". */
@@ -185,6 +300,8 @@ export interface RacecardPdfData {
   meeting_stats?: PdfEnrichmentMeetingStats | null;
   /** Optional Computaform SA/UK PDF source identifier. */
   enrichment_source?: string | null;
+  /** Optional published Winning Form tips & strike rates (separate source). */
+  winning_form?: WinningFormEnrichment | null;
 }
 
 /** Human label used in the banner and the filename. */

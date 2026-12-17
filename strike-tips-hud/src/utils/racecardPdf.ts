@@ -127,6 +127,16 @@ function sastDate(iso: string): string {
   return shifted.toISOString().slice(0, 10);
 }
 
+/** SAST date + time for published-source timestamps, e.g. "2026-12-17 08:52 SAST". */
+function sastDateTime(iso: string | null | undefined): string {
+  if (!iso) return DASH;
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return String(iso);
+  const shifted = new Date(d.getTime() + 2 * 60 * 60 * 1000);
+  const stamp = shifted.toISOString();
+  return `${stamp.slice(0, 10)} ${stamp.slice(11, 16)} SAST`;
+}
+
 let cachedLogoDataUrl: string | null | undefined;
 
 /**
@@ -796,6 +806,293 @@ function drawMeetingStatistics(doc: jsPDF, data: RacecardPdfData, y: number): nu
   return y + 2;
 }
 
+// ------------------------------------------------- Winning Form (published)
+function sameHorse(a: string, b: string): boolean {
+  return a.trim().toUpperCase() === b.trim().toUpperCase();
+}
+
+function drawWfTable(
+  doc: jsPDF,
+  data: RacecardPdfData,
+  y: number,
+  subtitle: string,
+  head: string[],
+  rows: Array<Array<string | number>>,
+  widths: number[],
+  aligns: Array<'left' | 'center' | 'right'> = [],
+): number {
+  if (rows.length === 0) return y;
+  if (y + 14 > BODY_BOTTOM) {
+    doc.addPage();
+    drawRunningHeader(doc, data);
+    y = 22;
+  }
+  doc.setFont('helvetica', 'bold');
+  doc.setFontSize(7.0);
+  doc.setTextColor(...GREEN);
+  doc.text(pdfSafe(subtitle), M, y);
+  y += 2.4;
+
+  const columnStyles: Record<
+    string,
+    { cellWidth: number; halign: 'left' | 'center' | 'right'; fontSize: number }
+  > = {};
+  widths.forEach((width, index) => {
+    columnStyles[String(index)] = {
+      cellWidth: width,
+      halign: aligns[index] ?? 'left',
+      fontSize: 6.2,
+    };
+  });
+
+  autoTable(doc, {
+    startY: y,
+    margin: { top: 20, left: M, right: M, bottom: 20 },
+    tableWidth: CONTENT_W,
+    head: [head],
+    body: rows.map((row) => row.map((cell) => pdfSafe(cell ?? DASH))),
+    theme: 'grid',
+    styles: {
+      font: 'helvetica',
+      fontSize: 6.2,
+      cellPadding: 1.35,
+      textColor: INK,
+      lineColor: BORDER,
+      lineWidth: 0.1,
+      valign: 'middle',
+      overflow: 'linebreak',
+    },
+    headStyles: {
+      fillColor: HEAD_LIGHT,
+      textColor: GREEN,
+      fontStyle: 'bold',
+      fontSize: 5.9,
+      lineColor: BORDER,
+      lineWidth: 0.1,
+    },
+    alternateRowStyles: { fillColor: [252, 252, 253] },
+    columnStyles,
+    rowPageBreak: 'avoid',
+    didDrawPage: () => drawRunningHeader(doc, data),
+  });
+  return ((doc as AutoTableDoc).lastAutoTable?.finalY ?? y) + 4;
+}
+
+/**
+ * Published Winning Form legacies (tips, money horses, who's hot, trainer/
+ * jockey strike rates). Kept strictly in its own attributed section: these are
+ * publisher picks and figures, never blended into the model's EDGE / WIN% columns.
+ */
+function drawWinningForm(doc: jsPDF, data: RacecardPdfData, y: number): number {
+  const wf = data.winning_form;
+  if (!wf?.available) return y;
+
+  const mt = wf.magic_tips;
+  const mh = wf.money_horses;
+  const wh = wf.whos_hot;
+  const jt = wf.jt_combos;
+  const starRaces = mt?.races ?? {};
+  const jtRaces = jt?.races ?? {};
+  const hasContent = Boolean(
+    mt?.top_bet ||
+      mt?.value_bet ||
+      (mt?.best_bets?.length ?? 0) > 0 ||
+      Object.keys(starRaces).length > 0 ||
+      (mh?.runners?.length ?? 0) > 0 ||
+      (mh?.specialists?.length ?? 0) > 0 ||
+      (mh?.important?.length ?? 0) > 0 ||
+      (wh?.jockeys?.length ?? 0) > 0 ||
+      (wh?.trainers?.length ?? 0) > 0 ||
+      Object.keys(jtRaces).length > 0,
+  );
+  if (!hasContent) return y;
+
+  if (y + 22 > BODY_BOTTOM) {
+    doc.addPage();
+    drawRunningHeader(doc, data);
+    y = 22;
+  }
+
+  const asOf = sastDateTime(wf.as_of);
+  const kicker = `Winning Form ${DOT} as of ${asOf}${wf.stale ? ` ${DOT} stale cache` : ''}`;
+  y = drawSectionTitle(doc, y, 'Winning Form (published)', kicker);
+
+  doc.setFont('helvetica', 'italic');
+  doc.setFontSize(6.8);
+  doc.setTextColor(...SLATE);
+  doc.text(
+    pdfSafe(
+      'Published tips and strike rates, separate from the measured model edge columns. No publisher tip is treated as a measured edge.',
+    ),
+    M,
+    y,
+  );
+  y += 5.5;
+
+  const findJockey = (race: number, horse: string, number: number): string => {
+    const picks = starRaces[String(race)] ?? [];
+    const match = picks.find(
+      (p) => sameHorse(p.horse, horse) || p.number === number,
+    );
+    return match?.jockey || DASH;
+  };
+
+  // 1) Top Bet / Value Bet / Best Bets
+  const headlineRows: Array<Array<string | number>> = [];
+  const addPick = (tag: string, pick: { race: number; horse: string; number: number; note?: string | null }) => {
+    if (!pick?.horse) return;
+    const jockey = findJockey(pick.race, pick.horse, pick.number);
+    const detail = [pick.note, jockey !== DASH ? jockey : null].filter(Boolean).join(' / ');
+    headlineRows.push([
+      tag,
+      pick.race,
+      pick.horse,
+      pick.number,
+      detail || DASH,
+    ]);
+  };
+  if (mt?.top_bet) addPick('TOP BET', mt.top_bet);
+  if (mt?.value_bet) addPick('VALUE BET', mt.value_bet);
+  for (const pick of mt?.best_bets ?? []) addPick('BEST BET', pick);
+
+  y = drawWfTable(
+    doc,
+    data,
+    y,
+    'TOP BET / VALUE BET / BEST BETS',
+    ['PICK', 'RACE', 'HORSE', 'NO', 'NOTE / JOCKEY'],
+    headlineRows,
+    [30, 16, 58, 12, 66],
+    ['left', 'center', 'left', 'center', 'left'],
+  );
+
+  // 2) Magic Tips: per-race star picks with horse names, numbers and jockeys
+  const starRows: Array<Array<string | number>> = [];
+  for (const raceKey of Object.keys(starRaces).sort((a, b) => Number(a) - Number(b))) {
+    for (const pick of starRaces[raceKey] ?? []) {
+      starRows.push([
+        raceKey,
+        pick.stars != null ? `${pick.stars}/5` : DASH,
+        pick.horse,
+        pick.number,
+        pick.jockey || DASH,
+      ]);
+    }
+  }
+  y = drawWfTable(
+    doc,
+    data,
+    y,
+    'MAGIC TIPS - PER-RACE PICKS',
+    ['RACE', 'STARS', 'HORSE', 'NO', 'JOCKEY'],
+    starRows,
+    [14, 20, 88, 14, 46],
+    ['center', 'center', 'left', 'center', 'left'],
+  );
+
+  // 3) Money Horses: backed/beaten comments
+  const moneyRows: Array<Array<string | number>> = (mh?.runners ?? []).map((runner) => [
+    runner.race,
+    runner.horse,
+    runner.number,
+    runner.backing || DASH,
+    runner.finish || DASH,
+    runner.comment || DASH,
+    runner.jockey || DASH,
+  ]);
+  y = drawWfTable(
+    doc,
+    data,
+    y,
+    'MONEY HORSES - PUBLISHED COMMENTS',
+    ['RACE', 'HORSE', 'NO', 'BACKING', 'FIN', 'COMMENT', 'JOCKEY'],
+    moneyRows,
+    [10, 34, 8, 26, 8, 66, 30],
+    ['center', 'left', 'center', 'left', 'center', 'left', 'left'],
+  );
+
+  // 4) Specialists / Important Changes
+  const listRows: Array<Array<string | number>> = [];
+  for (const entry of mh?.specialists ?? []) {
+    listRows.push([entry.race, entry.horse, entry.number, 'Specialist', entry.note ?? entry.comment ?? DASH]);
+  }
+  for (const entry of mh?.important ?? []) {
+    listRows.push([entry.race, entry.horse, entry.number, 'Important', entry.note ?? entry.comment ?? DASH]);
+  }
+  y = drawWfTable(
+    doc,
+    data,
+    y,
+    'SPECIALISTS / IMPORTANT CHANGES',
+    ['RACE', 'HORSE', 'NO', 'LIST', 'NOTE'],
+    listRows,
+    [10, 40, 8, 28, 96],
+    ['center', 'left', 'center', 'left', 'left'],
+  );
+
+  // 5) Who's Hot: jockey and trainer strike-rate tables
+  const hotRow = (entry: {
+    name: string;
+    hot?: number | null;
+    last30?: { runs?: number | null; wins?: number | null; win_pct?: number | null };
+    season?: { win_pct?: number | null };
+  }): Array<string | number> => [
+    entry.name,
+    fmtNum(entry.hot ?? null),
+    fmtNum(entry.last30?.runs ?? null),
+    fmtNum(entry.last30?.wins ?? null),
+    fmtPct(entry.season?.win_pct ?? entry.last30?.win_pct ?? null),
+  ];
+  y = drawWfTable(
+    doc,
+    data,
+    y,
+    "WHO'S HOT - JOCKEYS (TOP 8)",
+    ['JOCKEY', 'HOT', '30D RUNS', '30D WINS', 'SEASON WIN%'],
+    (wh?.jockeys ?? []).slice(0, 8).map(hotRow),
+    [64, 18, 30, 30, 40],
+    ['left', 'right', 'right', 'right', 'right'],
+  );
+  y = drawWfTable(
+    doc,
+    data,
+    y,
+    "WHO'S HOT - TRAINERS (TOP 8)",
+    ['TRAINER', 'HOT', '30D RUNS', '30D WINS', 'SEASON WIN%'],
+    (wh?.trainers ?? []).slice(0, 8).map(hotRow),
+    [64, 18, 30, 30, 40],
+    ['left', 'right', 'right', 'right', 'right'],
+  );
+
+  // 6) Trainer/Jockey combinations (strike rates per race)
+  const jtRows: Array<Array<string | number>> = [];
+  for (const raceKey of Object.keys(jtRaces).sort((a, b) => Number(a) - Number(b))) {
+    for (const combo of jtRaces[raceKey] ?? []) {
+      jtRows.push([
+        raceKey,
+        combo.trainer,
+        combo.jockey,
+        fmtNum(combo.runs ?? null),
+        fmtNum(combo.wins ?? null),
+        fmtPct(combo.win_pct ?? null),
+        fmtPct(combo.place_pct ?? null),
+      ]);
+    }
+  }
+  y = drawWfTable(
+    doc,
+    data,
+    y,
+    'TRAINER / JOCKEY COMBINATIONS',
+    ['RACE', 'TRAINER', 'JOCKEY', 'RUNS', 'WINS', 'WIN%', 'PLC%'],
+    jtRows,
+    [10, 46, 38, 22, 22, 22, 22],
+    ['center', 'left', 'left', 'right', 'right', 'right', 'right'],
+  );
+
+  return y + 3;
+}
+
 // ---------------------------------------------------------------- builders
 /**
  * Build the PDF Picks card. Returns the jsPDF document so callers can either
@@ -1016,6 +1313,9 @@ export function buildRacecardPdf(
       y += 4;
     }
   }
+
+  // ------------------------------------------- Winning Form (separate source)
+  y = drawWinningForm(doc, data, y);
 
   // --------------------------------------------------- meeting statistics
   y = drawMeetingStatistics(doc, data, y);

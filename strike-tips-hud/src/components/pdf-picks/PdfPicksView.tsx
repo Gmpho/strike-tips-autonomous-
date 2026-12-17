@@ -37,6 +37,16 @@ function dash(value: string | undefined | null): string {
   return text || '—';
 }
 
+/** Show a published source timestamp in SAST (UTC+2) so tips are traceable. */
+function sastStamp(iso: string | undefined | null): string {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  const shifted = new Date(d.getTime() + 2 * 60 * 60 * 1000);
+  const text = shifted.toISOString();
+  return `${text.slice(0, 10)} ${text.slice(11, 16)} SAST`;
+}
+
 /** One KPI cell in the on-screen preview — mirrors the PDF card. */
 const KpiCell: React.FC<{ label: string; value: string; sub: string }> = ({ label, value, sub }) => (
   <div className="flex-1 min-w-0 px-3 first:pl-0">
@@ -221,9 +231,13 @@ export const PdfPicksView: React.FC = () => {
                 }`}
               >
                 {enrichmentLoading
-                  ? 'Checking Computaform…'
+                  ? 'Checking enrichment…'
                   : enrichment?.available
-                    ? 'Computaform SA/UK enriched'
+                    ? enrichment.winning_form?.available
+                      ? enrichment.source_pdf
+                        ? 'Computaform + Winning Form enriched'
+                        : 'Winning Form enriched'
+                      : 'Computaform SA/UK enriched'
                     : 'Board snapshot only'}
               </span>
             )}
@@ -379,6 +393,14 @@ export const PdfPicksView: React.FC = () => {
               {data.runnerRows.length} runner rows across {data.summaryRows.length} races ·{' '}
               {data.runnerRows.filter((r) => r.odds !== null).length} with a captured price ·{' '}
               {data.runnerRows.filter((r) => Boolean(r.insight)).length} form notes
+            </p>
+          )}
+
+          {data?.winning_form?.available && (
+            <p className="mt-1 text-[10px] text-theme-secondary">
+              Published Winning Form tips and strike rates included in the PDF · source: Winning
+              Form · as of {sastStamp(data.winning_form.as_of)}
+              {data.winning_form.stale ? ' · stale cache' : ''}
             </p>
           )}
         </div>

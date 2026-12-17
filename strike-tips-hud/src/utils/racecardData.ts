@@ -23,6 +23,7 @@ import type {
   PdfEnrichmentRace,
   PdfEnrichmentRunner,
   RacecardEdition,
+  WinningFormEnrichment,
   RacecardPdfData,
   RacecardRunnerRow,
   RacecardSummaryRow,
@@ -246,8 +247,11 @@ export function insightFor(runner: Runner): { text: string; kind: InsightKind | 
 }
 
 function angleFor(pick: Runner | undefined): string {
-  const insight = summariseFormInsight(pick?.timeForm, 1).text;
-  if (insight) return insight;
+  // The overview ANGLE column carries only our measured model edge. Published
+  // form commentary is per-runner prose (it belongs to one horse, not the
+  // race) and already prints under FORM NOTES next to that runner's name; a
+  // nameless extract in this column left readers unable to tell whose comment
+  // it was.
   const edge = edgeOf(pick);
   const price = realOdds(pick?.odds);
   if (edge !== null && price !== null) {
@@ -633,6 +637,15 @@ export function buildRacecardData(
     });
   }
 
+  const winningForm: WinningFormEnrichment | null =
+    enrichment?.winning_form?.available ? enrichment.winning_form : null;
+  if (winningForm) {
+    evidence.push({
+      source: 'Winning Form (published tips & strike rates)',
+      as_of: winningForm.as_of || generatedAt,
+    });
+  }
+
   const notes: string[] = [
     'Form notes are extracts of published commentary, kept verbatim. The full note is on the dashboard.',
     'Prices are the last captured snapshot, not a live quote. Verify before acting.',
@@ -680,5 +693,6 @@ export function buildRacecardData(
       : {}),
     ...(meetingStats ? { meeting_stats: meetingStats } : {}),
     ...(enrichment?.source_pdf ? { enrichment_source: enrichment.source_pdf } : {}),
+    ...(winningForm ? { winning_form: winningForm } : {}),
   };
 }

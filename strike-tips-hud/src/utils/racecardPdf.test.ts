@@ -428,6 +428,124 @@ describe('PDF enrichment contract & renderer', () => {
     assert.equal(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/.test(pdfSafe('a\x11b')), false);
   });
 
+  it('maps Winning Form intel as a separate attributed source and renders it', () => {
+    const enrichment: PdfEnrichmentData = {
+      ...makeEnrichment(),
+      winning_form: {
+        available: true,
+        source: 'Winning Form',
+        as_of: '2026-12-17T08:52:01+02:00',
+        stale: false,
+        magic_tips: {
+          top_bet: { race: 1, horse: 'RAPTOR KING', number: 7, note: 'Win' },
+          value_bet: { race: 1, horse: 'CASUS BELLI', number: 8, note: 'Each Way' },
+          best_bets: [{ race: 1, horse: 'HUMILITY', number: 4 }],
+          races: {
+            '1': [
+              { stars: 5, horse: 'NIXIE GIRL', number: 7, jockey: 'Valjalo S' },
+              { stars: 4, horse: "DESTINY'S DREAM", number: 2, jockey: 'Sithetho V' },
+            ],
+          },
+        },
+        money_horses: {
+          runners: [
+            {
+              race: 1,
+              number: 9,
+              horse: 'KOMHIESO PRINCESS',
+              backing: 'Beaten,Backed In',
+              finish: '7',
+              comment: 'Never dangerous',
+              jockey: 'Mlangeni P',
+            },
+          ],
+          specialists: [
+            { race: 4, number: 2, horse: 'ROSY LEMON', note: 'Distance Winner, 3 from 26.' },
+          ],
+          important: [
+            { race: 2, number: 1, horse: 'GIRL FOR ME', note: 'ALUMITES STRIKE!' },
+          ],
+        },
+        whos_hot: {
+          jockeys: [
+            {
+              name: 'De Melo K',
+              hot: 106,
+              last30: { runs: 30, wins: 8, win_pct: 27 },
+              season: { runs: 444, wins: 91, win_pct: 20 },
+            },
+          ],
+          trainers: [
+            {
+              name: 'Habib F',
+              hot: 80,
+              last30: { runs: 25, wins: 4, win_pct: 16 },
+              season: { runs: 300, wins: 40, win_pct: 13 },
+            },
+          ],
+        },
+        jt_combos: {
+          races: {
+            '1': [
+              {
+                trainer: 'Habib F',
+                jockey: 'Michel M',
+                runs: 14,
+                wins: 1,
+                win_pct: 7,
+                place_pct: 36,
+              },
+            ],
+          },
+        },
+      },
+    };
+
+    const data = buildRacecardData([makeEvent()], 'Kenilworth::2026-12-16', {
+      generatedAt: '2026-12-17T09:00:00+02:00',
+      enrichment,
+    });
+
+    assert.ok(data);
+    assert.equal(data.winning_form?.source, 'Winning Form');
+    assert.equal(data.winning_form?.as_of, '2026-12-17T08:52:01+02:00');
+    // Measured edge columns are untouched by publisher tips.
+    assert.equal(data.summaryRows[0].edge_pct, 6.2);
+    assert.equal(data.summaryRows[0].top_pick, 'Uomo Valeroso');
+    assert.ok(
+      data.evidence.some(
+        (e) =>
+          e.source.includes('Winning Form') &&
+          e.as_of === '2026-12-17T08:52:01+02:00',
+      ),
+      'expected Winning Form attribution + as-of in evidence[]',
+    );
+    assert.equal(
+      data.evidence.some((e) => e.source.includes('Computaform SA/UK PDF')),
+      true,
+    );
+
+    const doc = buildRacecardPdf(data);
+    assert.ok(doc.getNumberOfPages() >= 1);
+
+    const printed = JSON.stringify(data).toLowerCase();
+    for (const name of ['betway', 'hollywoodbets', 'tabgold', 'supabets']) {
+      assert.equal(printed.includes(name), false, `bookmaker name leaked: ${name}`);
+    }
+  });
+
+  it('omits Winning Form when the enrichment cache has none', () => {
+    const data = buildRacecardData([makeEvent()], 'Kenilworth::2026-12-16', {
+      enrichment: makeEnrichment(),
+    });
+    assert.ok(data);
+    assert.equal(data.winning_form, undefined);
+    assert.equal(
+      data.evidence.some((e) => e.source.includes('Winning Form')),
+      false,
+    );
+  });
+
   it('gracefully skips logo loading and invalid logo data URLs in Node tests', async () => {
     const loaded = await loadStrikeTipsLogoDataUrl();
     assert.equal(loaded, null);

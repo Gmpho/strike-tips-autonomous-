@@ -7,7 +7,8 @@ import os
 import json
 import asyncio
 from typing import List, Dict, Optional, Any
-from datetime import date
+from datetime import date, datetime
+from zoneinfo import ZoneInfo
 from dataclasses import asdict
 
 # Import existing skills
@@ -29,6 +30,26 @@ class RacingService:
         self.ai = AIProvider()
         self._processing_tracks = set()
 
+    async def _prewarm_winning_form(self, track: str, date_str: Optional[str] = None) -> None:
+        """Refresh the cached Winning Form intel during scan/harvest paths only.
+
+        The PDF endpoint reads this cache; it never triggers a live fetch.
+        Failures are swallowed — a stale cache is still usable and the PDF
+        simply omits or marks the source stale.
+        """
+        try:
+            from core_agent.skills.parsers.winning_form_legacy import (
+                _region_for_track,
+                fetch_winning_form_intel,
+            )
+
+            if not _region_for_track(track):
+                return
+            day = date_str or datetime.now(ZoneInfo("Africa/Johannesburg")).date().isoformat()
+            await fetch_winning_form_intel(track, day)
+        except Exception:
+            return
+
     async def get_intelligence(
         self,
         track: str,
@@ -42,6 +63,8 @@ class RacingService:
             intelligence_type=intelligence_type,
             specific_date=specific_date,
         )
+        if intelligence_type == "Computaform SA":
+            await self._prewarm_winning_form(track, specific_date)
         # Fetch/Return
         return await self.harvester.get_latest_racing_intelligence(
             track=track,
@@ -63,6 +86,7 @@ class RacingService:
             await self.harvester.get_latest_racing_intelligence(
                 track=track, intelligence_type="Computaform SA", specific_date=date_str
             )
+            await self._prewarm_winning_form(track, date_str)
 
             # Scrape from Betway
             all_races = await self.betway.get_races()
