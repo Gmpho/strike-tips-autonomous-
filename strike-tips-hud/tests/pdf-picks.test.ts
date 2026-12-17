@@ -207,6 +207,21 @@ describe("form codes to plain English", () => {
     assert.equal(formCell(null), "Not published");
     assert.equal(decodeFormCode("P5").decoded, false);
   });
+
+  it("decodes SA trailing-dash form codes into readable placings but keeps raw code", () => {
+    assert.equal(
+      formCell("785074-"),
+      "Last 6: 7th, 8th, 5th, unplaced, 7th, 4th (785074-)",
+    );
+    assert.equal(
+      formCell("35/295-"),
+      "Last 5: 3rd, 5th / 2nd, 9th, 5th (35/295-)",
+    );
+    const reading = decodeFormCode("785074-");
+    assert.equal(reading.decoded, true);
+    assert.equal(reading.runs, 6);
+    assert.equal(reading.wins, 0);
+  });
 });
 
 describe("form insight extract", () => {
@@ -306,8 +321,12 @@ describe("board to card mapping", () => {
     assert.ok(data);
     const row = data.summaryRows.find((r) => r.race === 1);
     assert.ok(row);
-    // ANGLE is our measured model edge, never a nameless form-comment extract.
-    assert.equal(row.angle, "Model edge +6.2% against a captured price of 3.25.");
+    // ANGLE is our measured model edge, named for Top selection/Value danger.
+    assert.equal(
+      row.angle,
+      "Top selection Uomo Valeroso: model edge +6.2% against a captured price of 3.25.",
+    );
+    assert.match(row.angle, /Top selection|Value danger/);
     assert.ok(!row.angle.includes("Half-brother"));
     // The published comment stays verbatim under the runner it describes.
     const runner = data.runnerRows.find((r) => r.horse === "Uomo Valeroso");
@@ -331,7 +350,11 @@ describe("board to card mapping", () => {
     ];
     const data = buildRacecardData(noEdgeEvents, "Kenilworth::2026-12-16");
     assert.ok(data);
-    assert.equal(data.summaryRows[0].angle, "No measured edge on this race.");
+    assert.equal(
+      data.summaryRows[0].angle,
+      "Value danger Comment Only: no measured edge on this race.",
+    );
+    assert.match(data.summaryRows[0].angle, /Top selection|Value danger/);
     assert.match(data.runnerRows[0].insight, /^Half-brother to smart Canadian/);
   });
 

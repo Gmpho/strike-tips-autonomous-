@@ -98,6 +98,16 @@ class PDFHarvester:
             first_race = next(iter(races.values()))
             if isinstance(first_race, dict) and "top_cform" not in first_race:
                 return True
+        runners = cached.get("runners") or []
+        if runners and isinstance(runners, list):
+            has_jt = any(
+                isinstance(r, dict)
+                and (r.get("trainer_win_pct") is not None or r.get("jockey_win_pct") is not None)
+                for r in runners
+            )
+            raw = cached.get("raw_text") or ""
+            if not has_jt and ("Jockey & Win%" in raw or "Trainer & Win%" in raw or "No L3" in raw):
+                return True
         return False
 
     async def get_latest_racing_intelligence(
@@ -1323,7 +1333,8 @@ class PDFHarvester:
             race_slot = self._ensure_race_slot(races, rn)
 
             # 0. Multi-line "No L3 Name ... Fcst" fallback for trainer/jockey win%
-            nl3_idx = sec.find("No L3")
+            nl3_match = re.search(r"No\s+L3\s+Name", sec)
+            nl3_idx = nl3_match.start() if nl3_match else -1
             ff_idx = sec.find("FAST FORM")
             if nl3_idx != -1:
                 exp_end = ff_idx if ff_idx != -1 else len(sec)

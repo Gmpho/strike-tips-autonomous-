@@ -246,20 +246,27 @@ export function insightFor(runner: Runner): { text: string; kind: InsightKind | 
   return { text: '', kind: null };
 }
 
-function angleFor(pick: Runner | undefined): string {
+function angleFor(pick: Runner | undefined, danger?: Runner | undefined): string {
   // The overview ANGLE column carries only our measured model edge. Published
   // form commentary is per-runner prose (it belongs to one horse, not the
   // race) and already prints under FORM NOTES next to that runner's name; a
   // nameless extract in this column left readers unable to tell whose comment
   // it was.
+  // The text must name either the Top selection or the Value danger so the
+  // reader knows which runner the angle refers to.
   const edge = edgeOf(pick);
   const price = realOdds(pick?.odds);
+  const name = pick?.name?.trim();
   if (edge !== null && price !== null) {
-    return `Model edge ${edge > 0 ? '+' : ''}${edge.toFixed(1)}% against a captured price of ${price.toFixed(2)}.`;
+    const who = name ? `Top selection ${name}` : 'Top selection';
+    return `${who}: model edge ${edge > 0 ? '+' : ''}${edge.toFixed(1)}% against a captured price of ${price.toFixed(2)}.`;
   }
   if (edge !== null) {
-    return `Model edge ${edge > 0 ? '+' : ''}${edge.toFixed(1)}%; no price captured.`;
+    const who = name ? `Top selection ${name}` : 'Top selection';
+    return `${who}: model edge ${edge > 0 ? '+' : ''}${edge.toFixed(1)}%; no price captured.`;
   }
+  const dangerName = danger?.name?.trim();
+  if (dangerName) return `Value danger ${dangerName}: no measured edge on this race.`;
   return 'No measured edge on this race.';
 }
 
@@ -503,7 +510,7 @@ export function buildRacecardData(
       // Exotic construction lives in the exotics board, not the race board.
       // Leaving it blank prints "—" rather than guessing a pool.
       exotic_play: '',
-      angle: angleFor(pick),
+      angle: angleFor(pick, danger),
       edge_pct: edgeOf(pick),
       probability: probabilityOf(pick),
       top_speed_horse: topSpeedHorse,

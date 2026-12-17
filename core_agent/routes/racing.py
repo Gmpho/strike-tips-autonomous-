@@ -390,6 +390,12 @@ def _find_cached_enrichment(
             try:
                 with open(fpath, "w") as wf:
                     json.dump(data, wf, indent=2)
+                try:
+                    from core_agent.core.volume_sync import commit_volume
+
+                    commit_volume()
+                except Exception:
+                    pass
             except OSError:
                 pass
 

@@ -43,6 +43,9 @@ export const FORM_LEGEND =
   'Form: 1 = won, 2 = second, 3 = third, 0 = unplaced; / marks a season break.';
 
 const DECODABLE = /^[0-9/]+$/;
+// SA/UK cards sometimes append a trailing '-' (no further recorded run). Decode
+// the digit part so the PDF reads "7th, 8th..." not "785074- (as published)".
+const DECODABLE_TRAILING_DASH = /^[0-9/]+-+$/;
 
 /**
  * Decode a form string.
@@ -62,9 +65,16 @@ export function decodeFormCode(raw: string | null | undefined): FormCodeReading 
     seasons: 0,
   };
 
-  if (!code || !DECODABLE.test(code)) return empty;
+  if (!code) return empty;
+  // A bare dash means "no form published" (handled by formCell too).
+  if (/^-+$/.test(code)) return empty;
 
-  const groups = code.split('/').filter((group) => group.length > 0);
+  const decodable = DECODABLE.test(code) || DECODABLE_TRAILING_DASH.test(code);
+  if (!decodable) return empty;
+
+  // Strip trailing dashes only for decoding; keep the raw code for audit.
+  const decodeCode = code.replace(/-+$/, '');
+  const groups = decodeCode.split('/').filter((group) => group.length > 0);
   if (groups.length === 0) return empty;
 
   let runs = 0;

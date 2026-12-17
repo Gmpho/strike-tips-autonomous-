@@ -749,6 +749,14 @@ def _atomic_write(path: Path, payload: Dict[str, Any]) -> None:
         os.replace(tmp, path)
     except OSError as exc:
         logger.debug("Winning Form cache write failed: %s", exc)
+        return
+    # Best-effort: make the cache visible to sibling Modal containers.
+    try:
+        from core_agent.core.volume_sync import commit_volume
+
+        commit_volume()
+    except Exception:
+        pass
 
 
 def _decode(raw: bytes) -> str:
