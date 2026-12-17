@@ -1,5 +1,5 @@
-// v2.16.9 — PDF Picks: normal browser download (share kept as secondary action).
-const CACHE_VERSION = 'v2.16.9';
+// v2.17.0 — PDF polish + cache safety: never cache HTML fallback as JS asset.
+const CACHE_VERSION = 'v2.17.0';
 const STATIC_CACHE = `strike-static-${CACHE_VERSION}`;
 const DYNAMIC_CACHE = `strike-dynamic-${CACHE_VERSION}`;
 
@@ -201,9 +201,14 @@ async function cacheFirst(request) {
   if (cached) return cached;
   try {
     const response = await fetch(request);
-    const cache = await caches.open(STATIC_CACHE);
-    // Cache the retrieved resource
-    cache.put(request, response.clone());
+    const contentType = (response.headers.get('content-type') || '').toLowerCase();
+    const isScriptOrStyle = /\.(css|js|mjs|woff2?)(\?|$)/i.test(new URL(request.url).pathname);
+    const looksLikeHtmlFallback = contentType.includes('text/html') && isScriptOrStyle;
+    // Never cache SPA HTML fallbacks as JS/CSS assets (causes MIME module errors).
+    if (response && response.status === 200 && !looksLikeHtmlFallback) {
+      const cache = await caches.open(STATIC_CACHE);
+      cache.put(request, response.clone());
+    }
     return response;
   } catch (err) {
     return new Response('Asset unavailable offline', { status: 503 });
