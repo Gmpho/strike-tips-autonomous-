@@ -20,10 +20,20 @@ export interface BetfairFormEnv {
 export const BETFAIR_FORM_KEY = "betfair:form:v1";
 export const BETFAIR_MIN_REFRESH_MS = 55 * 60_000;
 const TTL_SECS = 3 * 3600;
-/** Detail fetches per run — the cursor rotates through the meeting list. */
-const DETAILS_PER_RUN = 40;
+/**
+ * Detail fetches per run. South African markets are always refreshed first
+ * (every run); remaining slots rotate through the rest of the card.
+ */
+const DETAILS_PER_RUN = 28;
 const MAX_LISTED_MARKETS = 400;
 const MAX_DETAIL_BYTES = 120_000;
+/** Polite parallel fan-out — 40 at once tripped Cloudflare 403 waves. */
+const FETCH_CONCURRENCY = 4;
+/** One extra attempt for transient failures (SA failures tried first). */
+const RETRY_BUDGET = 6;
+
+const SA_TRACK_RE =
+  /^(?:fairview|greyville|kenilworth|durbanville|scottsville|vaal(?:\s+classic)?|turffontein|arlington|flamingo park|pei|mauritius)\b/i;
 
 const BASE = "https://exchange.betfairsa.co.za";
 
@@ -53,6 +63,8 @@ export interface BetfairFormPayload {
   cursor: number;
   /** Market ids seen on the last list fetch (for rotation bounds). */
   ids?: string[];
+  /** Markets whose detail fetch failed this run (diagnostics). */
+  failedIds?: string[];
   error?: string;
 }
 
@@ -77,9 +89,12 @@ async function getJson(url: string, timeoutMs = 20_000): Promise<unknown | null>
   }
 }
 
-interface MarketRef {
+export interface MarketRef {
   id: string;
+  /** Off-time in epoch milliseconds (normalised from seconds if needed). */
   start?: number;
+  /** True for South African meetings — always prioritised for detail fetch. */
+  sa?: boolean;
 }
 
 /** Market ids from the `/all` payload — same shape `BetfairSA` walks. */
@@ -89,10 +104,14 @@ export function marketRefs(all: unknown): MarketRef[] {
   if (!Array.isArray(all)) return out;
   for (const group of all) {
     if (!group || typeof group !== "object") continue;
+    const groupName = String((group as { name?: unknown }).name ?? "").trim();
+    const groupIsSa = /^(?:rsa|south africa)$/i.test(groupName);
     const events = (group as { events?: unknown }).events;
     if (!Array.isArray(events)) continue;
     for (const event of events) {
       if (!event || typeof event !== "object") continue;
+      const eventName = String((event as { name?: unknown }).name ?? "").trim();
+      const isSa = groupIsSa || SA_TRACK_RE.test(eventName);
       const markets = (event as { markets?: unknown }).markets;
       if (!Array.isArray(markets)) continue;
       for (const market of markets) {
@@ -101,12 +120,69 @@ export function marketRefs(all: unknown): MarketRef[] {
         const id = String(raw.marketId ?? raw.id ?? "");
         if (!id || seen.has(id)) continue;
         seen.add(id);
-        const start = Number(raw.startTime) || undefined;
-        out.push({ id, start });
+        const rawStart = Number(raw.startTime);
+        const startMs = Number.isFinite(rawStart) && rawStart > 0
+          ? (rawStart < 1e11 ? rawStart * 1000 : rawStart)
+          : undefined;
+        out.push({ id, start: startMs, sa: isSa || undefined });
       }
     }
   }
   return out.slice(0, MAX_LISTED_MARKETS);
+}
+
+/**
+ * Pick this run's detail batch: every live SA market first (earliest off
+ * first), then a rotating slice of the rest. Keeps Fairview/Greyville from
+ * waiting hours behind a global rotation when a fetch wave fails.
+ */
+export function selectBetfairBatch(
+  live: MarketRef[],
+  cursor: number,
+  limit: number = DETAILS_PER_RUN,
+): { batch: MarketRef[]; nextCursor: number } {
+  const sa = live
+    .filter((r) => r.sa)
+    .sort((a, b) => (a.start ?? Number.MAX_SAFE_INTEGER) - (b.start ?? Number.MAX_SAFE_INTEGER));
+  const saBatch = sa.slice(0, limit);
+  const rest = live.filter((r) => !r.sa);
+  const remaining = Math.max(0, limit - saBatch.length);
+  const start = rest.length ? Math.abs(Number(cursor) || 0) % rest.length : 0;
+  const restBatch: MarketRef[] = [];
+  for (let i = 0; i < Math.min(remaining, rest.length); i += 1) {
+    restBatch.push(rest[(start + i) % rest.length]);
+  }
+  const nextCursor = rest.length ? (start + restBatch.length) % rest.length : 0;
+  return { batch: [...saBatch, ...restBatch], nextCursor };
+}
+
+async function fetchMarketBatch(
+  batch: MarketRef[],
+  concurrency: number = FETCH_CONCURRENCY,
+): Promise<{ ok: Array<{ id: string; data: unknown }>; failed: MarketRef[] }> {
+  const ok: Array<{ id: string; data: unknown }> = [];
+  const failed: MarketRef[] = [];
+  let next = 0;
+  const workers = Array.from(
+    { length: Math.min(concurrency, batch.length) },
+    async () => {
+      while (next < batch.length) {
+        const ref = batch[next];
+        next += 1;
+        const data = await getJson(`${BASE}/customer/api/market/${ref.id}`, 20_000);
+        if (data) {
+          const size = JSON.stringify(data).length;
+          if (size <= MAX_DETAIL_BYTES) {
+            ok.push({ id: ref.id, data });
+            continue;
+          }
+        }
+        failed.push(ref);
+      }
+    },
+  );
+  await Promise.all(workers);
+  return { ok, failed };
 }
 
 export interface BetfairCronResult {
@@ -149,16 +225,10 @@ export async function cronFetchBetfairForm(
     return { ...empty, error: "list had no markets" };
   }
 
-  // Rotate: only markets whose off-time has not long passed, starting where the
-  // last run stopped so a 300-market card is covered over several runs.
-  const nowSecs = Math.floor(now / 1000);
-  const live = refs.filter((r) => !r.start || r.start > nowSecs - 2 * 3600);
+  // Only markets whose off-time has not long passed (startTime is epoch ms).
+  const live = refs.filter((r) => !r.start || r.start > now - 2 * 3600 * 1000);
   if (!live.length) return { ...empty, ok: true, listed: refs.length, error: "no live markets" };
-  const start = Math.abs(Number(prev?.cursor) || 0) % live.length;
-  const batch: MarketRef[] = [];
-  for (let i = 0; i < Math.min(DETAILS_PER_RUN, live.length); i += 1) {
-    batch.push(live[(start + i) % live.length]);
-  }
+  const { batch, nextCursor } = selectBetfairBatch(live, Number(prev?.cursor) || 0);
 
   // Carry the previous run's parsed payloads so the card fills over the day
   // instead of each run overwriting the last. Drop ones the new list no longer
@@ -172,35 +242,31 @@ export async function cronFetchBetfairForm(
     markets[id] = payload;
   }
 
-  let fetched = 0;
-  let failed = 0;
-  const results = await Promise.allSettled(
-    batch.map(async (ref) => {
-      const data = await getJson(`${BASE}/customer/api/market/${ref.id}`, 20_000);
-      return { id: ref.id, data };
-    }),
-  );
-  for (const result of results) {
-    if (result.status !== "fulfilled" || !result.value.data) {
-      failed += 1;
-      continue;
-    }
-    const serialised = JSON.stringify(result.value.data);
-    if (serialised.length > MAX_DETAIL_BYTES) {
-      failed += 1;
-      continue;
-    }
-    markets[result.value.id] = result.value.data;
-    fetched += 1;
+  const first = await fetchMarketBatch(batch);
+  // One bounded retry for transient Cloudflare refusals; SA races go first so
+  // a meeting cannot lose its whole card to a 403 wave.
+  const retryRefs = [...first.failed]
+    .sort((a, b) => Number(Boolean(b.sa)) - Number(Boolean(a.sa)))
+    .slice(0, RETRY_BUDGET);
+  const retried = retryRefs.length ? await fetchMarketBatch(retryRefs) : { ok: [], failed: [] };
+
+  for (const row of [...first.ok, ...retried.ok]) {
+    markets[row.id] = row.data;
   }
+  const fetched = first.ok.length + retried.ok.length;
+  const stillFailed = first.failed.filter(
+    (r) => !retried.ok.some((row) => row.id === r.id),
+  );
+  const failed = stillFailed.length;
 
   const payload: BetfairFormPayload = {
     ts: new Date(now).toISOString(),
     runs: (Number(prev?.runs) || 0) + 1,
     all,
     markets,
-    cursor: live.length ? (start + batch.length) % live.length : 0,
+    cursor: nextCursor,
     ids: liveIds(live),
+    ...(stillFailed.length ? { failedIds: stillFailed.map((r) => r.id) } : {}),
   };
   if (failed && !fetched) payload.error = `all ${failed} detail fetch(es) refused`;
 
