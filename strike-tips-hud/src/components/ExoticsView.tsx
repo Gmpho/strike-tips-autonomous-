@@ -1,11 +1,16 @@
-import React, { useEffect, useState } from 'react';
-import { Ticket, Coins, Trophy, Calendar, Activity, Loader2, Star } from 'lucide-react';
+import React, { useEffect, useMemo, useState } from 'react';
+import { Ticket, Coins, Trophy, Calendar, Activity, Loader2, Star, MapPin } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { useHUD } from '../hooks/useHUD';
 import { apiFetch } from '../lib/api-fetch';
 import { betStatus, isRefunded } from '../lib/bet-status';
 import { CAMPAIGNS, markSeen } from '../lib/campaigns';
 import { PromoCard } from './promos/PromoCard';
+import {
+  buildTrackOptions,
+  exoticTrackLabel,
+  filterByTrack,
+} from '../lib/exotics-filter';
 
 interface CombinationSelection {
   race: number;
@@ -96,6 +101,8 @@ export const ExoticsView: React.FC = () => {
   const [activePlays, setActivePlays] = useState<ExoticPlay[]>([]);
   const [loading, setLoading] = useState(true);
   const [activeTab, setActiveTab] = useState<'active' | 'history'>('active');
+  // "" = All tracks. Values are normalised track keys ("fairview", "ascot").
+  const [trackFilter, setTrackFilter] = useState('');
 
   useEffect(() => {
     let active = true;
@@ -120,7 +127,32 @@ export const ExoticsView: React.FC = () => {
   }, []);
 
   // Filter historical exotic bets from global ledger
-  const exoticHistory = betHistory.filter(b => b.confidence === 'EXOTIC');
+  const exoticHistory = useMemo(
+    () => betHistory.filter(b => b.confidence === 'EXOTIC'),
+    [betHistory]
+  );
+
+  // Reset the track menu when switching tabs: a track with active pools may
+  // have no settled tickets yet (and vice versa).
+  useEffect(() => {
+    setTrackFilter('');
+  }, [activeTab]);
+
+  // Track menu options and filtered rows for whichever tab is open.
+  const trackOptions = useMemo(
+    () => buildTrackOptions(activeTab === 'active' ? activePlays : exoticHistory),
+    [activeTab, activePlays, exoticHistory]
+  );
+  const filteredActivePlays = useMemo(
+    () => filterByTrack(activePlays, trackFilter),
+    [activePlays, trackFilter]
+  );
+  const filteredHistory = useMemo(
+    () => filterByTrack(exoticHistory, trackFilter),
+    [exoticHistory, trackFilter]
+  );
+  const activeTotal = activePlays.length;
+  const historyTotal = exoticHistory.length;
 
   // First-visit intro: shown until pools render, then marked seen forever.
   const [showIntro, setShowIntro] = useState<boolean>(() => {
@@ -142,7 +174,7 @@ export const ExoticsView: React.FC = () => {
   // back. Counting them in both sides inflates turnover and drags ROI toward
   // zero, which read as "the exotics are bleeding" while 110 tickets were
   // simply voids.
-  const settledHistory = exoticHistory.filter((b) => !isRefunded(b));
+  const settledHistory = filteredHistory.filter((b) => !isRefunded(b));
   const totalStaked = settledHistory.reduce((sum, b) => sum + b.stake, 0);
   const totalPayout = settledHistory.reduce((sum, b) => sum + (b.payout || 0), 0);
   const totalPnL = totalPayout - totalStaked;
@@ -181,28 +213,70 @@ export const ExoticsView: React.FC = () => {
         return c ? <PromoCard campaign={c} compact onAction={() => { markSeen('pools-viewed'); setShowIntro(false); }} /> : null;
       })()}
 
-        {/* Tab Controls */}
-        <div className="flex border border-theme p-1 rounded-2xl bg-theme-panel shrink-0">
-          <button
-            onClick={() => setActiveTab('active')}
-            className={`px-4 py-2 rounded-xl text-xs font-black uppercase tracking-wider transition-all cursor-pointer ${
-              activeTab === 'active'
-                ? 'bg-purple-500/20 text-purple-300 border border-purple-500/30'
-                : 'text-theme-secondary hover:text-theme-primary'
-            }`}
-          >
-            Active Plays
-          </button>
-          <button
-            onClick={() => setActiveTab('history')}
-            className={`px-4 py-2 rounded-xl text-xs font-black uppercase tracking-wider transition-all cursor-pointer ${
-              activeTab === 'history'
-                ? 'bg-purple-500/20 text-purple-300 border border-purple-500/30'
-                : 'text-theme-secondary hover:text-theme-primary'
-            }`}
-          >
-            Settle Ledger
-          </button>
+        {/* Tab Controls + track menu */}
+        <div className="flex flex-col items-stretch sm:items-end gap-2 shrink-0">
+          <div className="flex border border-theme p-1 rounded-2xl bg-theme-panel shrink-0">
+            <button
+              onClick={() => setActiveTab('active')}
+              className={`px-4 py-2 rounded-xl text-xs font-black uppercase tracking-wider transition-all cursor-pointer ${
+                activeTab === 'active'
+                  ? 'bg-purple-500/20 text-purple-300 border border-purple-500/30'
+                  : 'text-theme-secondary hover:text-theme-primary'
+              }`}
+            >
+              Active Plays
+            </button>
+            <button
+              onClick={() => setActiveTab('history')}
+              className={`px-4 py-2 rounded-xl text-xs font-black uppercase tracking-wider transition-all cursor-pointer ${
+                activeTab === 'history'
+                  ? 'bg-purple-500/20 text-purple-300 border border-purple-500/30'
+                  : 'text-theme-secondary hover:text-theme-primary'
+              }`}
+            >
+              Settle Ledger
+            </button>
+          </div>
+          <div className="flex items-center gap-2">
+            <label
+              htmlFor="exotics-track-filter"
+              className="flex items-center gap-1 text-[10px] font-black uppercase tracking-widest text-theme-secondary"
+            >
+              <MapPin className="w-3.5 h-3.5 text-purple-400" />
+              Track
+            </label>
+            <select
+              id="exotics-track-filter"
+              value={trackFilter}
+              onChange={(e) => setTrackFilter(e.target.value)}
+              disabled={trackOptions.length === 0}
+              className="min-w-[150px] bg-theme-panel border border-theme rounded-xl px-3 py-2 text-xs font-bold text-theme-primary focus:outline-none focus:border-purple-500/50 disabled:opacity-50"
+            >
+              <option value="">
+                All tracks ({activeTab === 'active' ? activeTotal : historyTotal})
+              </option>
+              {trackOptions.map((opt) => (
+                <option key={opt.key} value={opt.key}>
+                  {opt.label} ({opt.count})
+                </option>
+              ))}
+            </select>
+            {trackFilter && (
+              <button
+                onClick={() => setTrackFilter('')}
+                className="text-[10px] font-black uppercase tracking-wider text-purple-300 hover:text-purple-200 px-1"
+              >
+                Clear
+              </button>
+            )}
+          </div>
+          {trackFilter && (
+            <p className="text-[10px] font-bold text-theme-secondary sm:text-right">
+              Showing{' '}
+              {activeTab === 'active' ? filteredActivePlays.length : filteredHistory.length} of{' '}
+              {activeTab === 'active' ? activeTotal : historyTotal} · {exoticTrackLabel(trackFilter)}
+            </p>
+          )}
         </div>
       </div>
 
@@ -228,9 +302,25 @@ export const ExoticsView: React.FC = () => {
                   Exotic blueprints are generated by the daily scan and persist per raceday until the event is over — future boards stay pinned with a countdown.
                 </p>
               </div>
+            ) : filteredActivePlays.length === 0 ? (
+              <div className="flex flex-col items-center justify-center p-12 bg-theme-panel border border-theme rounded-3xl min-h-[300px]">
+                <MapPin className="w-12 h-12 text-slate-600 mb-3" />
+                <p className="text-sm font-bold text-theme-primary mb-1 uppercase tracking-wide">
+                  No Pools at {exoticTrackLabel(trackFilter)}
+                </p>
+                <p className="text-xs text-theme-secondary text-center max-w-md font-bold mb-4">
+                  This track has no active exotic boards right now.
+                </p>
+                <button
+                  onClick={() => setTrackFilter('')}
+                  className="px-4 py-2 rounded-xl text-xs font-black uppercase tracking-wider bg-purple-500/20 text-purple-300 border border-purple-500/30 hover:bg-purple-500/30 transition-all"
+                >
+                  Show all tracks
+                </button>
+              </div>
             ) : (
               <div className="space-y-8">
-                {groupPlaysByDay(activePlays).map((group) => (
+                {groupPlaysByDay(filteredActivePlays).map((group) => (
                   <section key={group.key}>
                     <div className="flex items-center gap-2.5 mb-4">
                       <Calendar className="w-4 h-4 text-purple-400 shrink-0" />
@@ -430,8 +520,12 @@ export const ExoticsView: React.FC = () => {
                 <Calendar className="w-4 h-4 text-purple-400" />
                 <h3 className="text-xs font-black text-theme-primary uppercase tracking-widest">Exotic Bet History</h3>
               </div>
-              {exoticHistory.length === 0 ? (
-                <p className="text-xs text-theme-secondary font-bold">No historic exotic bets recorded.</p>
+              {filteredHistory.length === 0 ? (
+                <p className="text-xs text-theme-secondary font-bold">
+                  {exoticHistory.length > 0 && trackFilter
+                    ? `No settled exotic tickets at ${exoticTrackLabel(trackFilter)}.`
+                    : 'No historic exotic bets recorded.'}
+                </p>
               ) : (
                 <div className="overflow-x-auto">
                   <table className="w-full text-left border-collapse text-xs">
@@ -446,7 +540,7 @@ export const ExoticsView: React.FC = () => {
                       </tr>
                     </thead>
                     <tbody className="text-theme-primary font-mono font-bold">
-                      {exoticHistory.map(bet => (
+                      {filteredHistory.map(bet => (
                         <tr key={bet.id} className="border-b border-theme/50 hover:bg-white/2 transition-colors">
                           <td className="py-3 px-2 truncate max-w-[120px]">{bet.id}</td>
                           <td className="py-3 px-2 uppercase">{bet.track}</td>

@@ -49,6 +49,7 @@ interface Row {
   /** Rolling strike rate for the current week — moves as tips settle. */
   weekly_strike_rate?: number;
   weekly_settled?: number;
+  weekly_wins?: number;
   total_points: number;
   weekly_points: number;
   avg_points_per_tip: number;
@@ -87,7 +88,7 @@ export const LeaderboardView: React.FC = () => {
   // the punter. They get their own board and never share a rank.
   const [board, setBoard] = useState<'punters' | 'system'>('punters');
   const [sort, setSort] = useState<'form' | 'value' | 'strike' | 'weekly' | 'total'>('form');
-  const [playerSort, setPlayerSort] = useState<'settled' | 'form' | 'points' | 'strike'>('settled');
+  const [playerSort, setPlayerSort] = useState<'settled' | 'form' | 'points' | 'strike' | 'weekly'>('settled');
   const [tab, setTab] = useState<'record' | 'players' | 'meetings' | 'formula'>('record');
   const [expandedPlayer, setExpandedPlayer] = useState<string | null>(null);
   const [playerPicks, setPlayerPicks] = useState<Record<string, any[]>>({});
@@ -170,7 +171,10 @@ export const LeaderboardView: React.FC = () => {
   }, [expandedPlayer]);
   // Every player row, including unranked ones (<5 settled tips). The ranked
   // board filters those out, but community tips should still be visible.
-  const playerRows: Row[] = (puntersData?.all_rows || []).filter((r: Row) => r.entity_type === 'player');
+  const playerRows: Row[] = useMemo(
+    () => (puntersData?.all_rows || []).filter((r: Row) => r.entity_type === 'player'),
+    [puntersData]
+  );
   // Ranked punters first, then sorted by the chosen column.
   // Unranked-but-active punters must never be buried under an empty board.
   const sortedPlayers = useMemo(() => [...playerRows].sort((a, b) => {
@@ -178,10 +182,17 @@ export const LeaderboardView: React.FC = () => {
     if (playerSort === 'form' && b.form_rating !== a.form_rating) return b.form_rating - a.form_rating;
     if (playerSort === 'points' && b.total_points !== a.total_points) return b.total_points - a.total_points;
     if (playerSort === 'strike' && b.strike_rate !== a.strike_rate) return b.strike_rate - a.strike_rate;
+    if (playerSort === 'weekly') {
+      // Players with no settled tips in the last 7 days sort below anyone with
+      // a live weekly sample (their 0.0 rate is "no sample", not a cold streak).
+      const aw = (a.weekly_settled ?? 0) > 0 ? a.weekly_strike_rate ?? 0 : -1;
+      const bw = (b.weekly_settled ?? 0) > 0 ? b.weekly_strike_rate ?? 0 : -1;
+      if (bw !== aw) return bw - aw;
+    }
     if (b.settled !== a.settled) return b.settled - a.settled;
     if (b.total_points !== a.total_points) return b.total_points - a.total_points;
     return a.handle.localeCompare(b.handle);
-  }), [data, playerSort]);
+  }), [playerRows, playerSort]);
 
   // One card per meeting, ordered by first race off time.
   const meetings = useMemo(() => {
@@ -324,15 +335,17 @@ export const LeaderboardView: React.FC = () => {
               { label: 'Best Value', row: bestValue, val: (r: Row | undefined) => r?.value_index.toFixed(0), sub: 'value index' },
               { label: 'Top Strike Rate', row: topStrike, val: (r: Row | undefined) => r
                 ? `${((hasWeeklyStrike ? (r.weekly_strike_rate ?? 0) : r.strike_rate) * 100).toFixed(0)}%`
-                : '—', sub: !topStrike ? 'no tips settled this week'
-                  : hasWeeklyStrike ? 'strike rate this week' : 'settled-tip strike rate' },
+                : '—', sub: !topStrike ? 'no tips settled in the last 7 days'
+                  : hasWeeklyStrike
+                    ? `last 7 days · ${topStrike.weekly_wins ?? 0}/${topStrike.weekly_settled ?? 0} settled`
+                    : 'settled-tip strike rate' },
               {
                 label: 'Weekly Leader',
                 row: weekHasPoints ? weeklyLeader : undefined,
                 val: (r: Row | undefined) => r ? r.weekly_points.toLocaleString() : '—',
                 // Crowning someone with "0 points this week" made the award
                 // look broken. Say there were no settled tips instead.
-                sub: weekHasPoints ? 'points this week' : 'no tips settled this week',
+                sub: weekHasPoints ? 'points · last 7 days' : 'no tips settled in the last 7 days',
               },
               { label: 'Rising Star', row: rising, val: () => 'New', sub: 'under 20 settled tips' },
             ].map(c => (
@@ -509,8 +522,8 @@ export const LeaderboardView: React.FC = () => {
                         <th className="px-4 py-3 text-left text-xs font-semibold uppercase text-slate-300">{board === 'system' ? 'System' : 'Punter'}</th>
                         <th className="px-4 py-3 text-left text-xs font-semibold uppercase text-slate-300">Form</th>
                         <th className="px-4 py-3 text-left text-xs font-semibold uppercase text-slate-300 hidden md:table-cell">Value</th>
-                        <th className="px-4 py-3 text-left text-xs font-semibold uppercase text-slate-300 hidden md:table-cell">Strike</th>
-                        <th className="px-4 py-3 text-left text-xs font-semibold uppercase text-slate-300 hidden md:table-cell">Weekly</th>
+                        <th className="px-4 py-3 text-left text-xs font-semibold uppercase text-slate-300 hidden md:table-cell" title="Lifetime: wins ÷ settled tips">Strike (all)</th>
+                        <th className="px-4 py-3 text-left text-xs font-semibold uppercase text-slate-300 hidden md:table-cell" title="Points from settled tips in the last 7 days">Weekly pts</th>
                         <th className="px-4 py-3 text-left text-xs font-semibold uppercase text-slate-300 hidden md:table-cell">Total</th>
                       </tr>
                     </thead>
@@ -603,7 +616,7 @@ export const LeaderboardView: React.FC = () => {
               <div className="flex items-center gap-2 flex-wrap">
                 <div className="flex items-center gap-1 text-[11px]">
                   <span className="text-slate-500 mr-1">Sort:</span>
-                  {(['settled', 'form', 'points', 'strike'] as const).map(k => (
+                  {(['settled', 'form', 'points', 'strike', 'weekly'] as const).map(k => (
                     <button
                       key={k}
                       onClick={() => setPlayerSort(k)}
@@ -622,6 +635,9 @@ export const LeaderboardView: React.FC = () => {
                 </p>
               </div>
             </div>
+            <p className="text-[10px] text-slate-500 mb-3">
+              Strike = lifetime wins ÷ settled · This week = rolling last 7 days (wins ÷ settled)
+            </p>
 
             {sortedPlayers.length === 0 ? (
               <div className="text-center py-10 text-slate-400 bg-slate-800/40 border border-slate-700 rounded-xl">
@@ -637,7 +653,8 @@ export const LeaderboardView: React.FC = () => {
                       <th className="px-2 md:px-4 py-3 text-right text-xs font-semibold uppercase text-slate-300">Settled</th>
                       <th className="px-2 md:px-4 py-3 text-right text-xs font-semibold uppercase text-slate-300 hidden sm:table-cell">Pending</th>
                       <th className="px-2 md:px-4 py-3 text-right text-xs font-semibold uppercase text-slate-300 hidden md:table-cell">1st</th>
-                      <th className="px-2 md:px-4 py-3 text-right text-xs font-semibold uppercase text-slate-300">Strike</th>
+                      <th className="px-2 md:px-4 py-3 text-right text-xs font-semibold uppercase text-slate-300" title="Lifetime: wins ÷ settled tips">Strike</th>
+                      <th className="px-2 md:px-4 py-3 text-right text-xs font-semibold uppercase text-slate-300" title="Rolling last 7 days: wins ÷ settled tips">This week</th>
                       <th className="px-2 md:px-4 py-3 text-right text-xs font-semibold uppercase text-slate-300">Points</th>
                       <th className="px-2 md:px-4 py-3 text-right text-xs font-semibold uppercase text-slate-300">Form</th>
                       <th className="px-1 md:px-2 py-3" />
@@ -671,8 +688,22 @@ export const LeaderboardView: React.FC = () => {
                             <td className="px-2 md:px-4 py-3 text-right text-slate-300">{r.settled}</td>
                             <td className="px-2 md:px-4 py-3 text-right text-slate-300 hidden sm:table-cell">{r.pending || 0}</td>
                             <td className="px-2 md:px-4 py-3 text-right text-slate-300 hidden md:table-cell">{r.wins}</td>
-                            <td className="px-2 md:px-4 py-3 text-right text-slate-300">
+                            <td className="px-2 md:px-4 py-3 text-right text-slate-300" title="Lifetime wins ÷ settled">
                               {r.settled > 0 ? `${Math.round(r.strike_rate * 100)}%` : '—'}
+                            </td>
+                            <td className="px-2 md:px-4 py-3 text-right text-slate-300">
+                              {(r.weekly_settled ?? 0) > 0 && typeof r.weekly_strike_rate === 'number' ? (
+                                <>
+                                  <span title={`${r.weekly_wins ?? 0} wins from ${r.weekly_settled} settled in the last 7 days`}>
+                                    {Math.round(r.weekly_strike_rate * 100)}%
+                                  </span>
+                                  <span className="block text-[9px] text-slate-500">
+                                    {r.weekly_wins ?? 0}/{r.weekly_settled}
+                                  </span>
+                                </>
+                              ) : (
+                                <span className="text-slate-600" title="No tips settled in the last 7 days">—</span>
+                              )}
                             </td>
                             <td className="px-2 md:px-4 py-3 text-right text-slate-200 font-semibold">{r.total_points}</td>
                             <td className="px-2 md:px-4 py-3 text-right text-yellow-400 font-bold">
@@ -682,7 +713,7 @@ export const LeaderboardView: React.FC = () => {
                           </tr>
                           {open && (
                             <tr className="bg-theme-secondary/20 border-t border-theme">
-                              <td colSpan={8} className="p-2 sm:p-4">
+                              <td colSpan={9} className="p-2 sm:p-4">
                                 {loadingPicks === r.entity_id && picks.length === 0 ? (
                                   <div className="flex items-center justify-center py-6">
                                     <div className="w-5 h-5 border-2 border-purple-500/20 border-t-purple-500 rounded-full animate-spin" />
