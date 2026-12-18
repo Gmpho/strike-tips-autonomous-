@@ -10,6 +10,7 @@ Call `send_message(text, admin_only=True)` for sensitive messages (errors).
 
 import logging
 import os
+from html import escape
 import httpx
 import asyncio
 from typing import Dict, List, Optional
@@ -80,6 +81,85 @@ def _analysis_unavailable_reason(races: List[Dict]) -> str:
     if dict_runners and priced == 0:
         return "no live prices"
     return "model returned nothing"
+
+
+def _clean_digest_text(text) -> str:
+    """Make dynamic digest text safe for Telegram HTML.
+
+    Drops unpaired surrogates/control characters (which Telegram clients
+    render as a replacement glyph), normalises narrow/non-breaking spaces and
+    hyphens to ASCII, and collapses whitespace so an insight stays on one line.
+    """
+    if text is None:
+        return ""
+    raw = str(text)
+    try:
+        raw = raw.encode("utf-8", "ignore").decode("utf-8")
+    except Exception:
+        pass
+    raw = (
+        raw.replace("\u202f", " ")
+        .replace("\u00a0", " ")
+        .replace("\u2011", "-")
+        .replace("\u2010", "-")
+    )
+    raw = "".join(
+        ch
+        for ch in raw
+        if ch in (" ", "\n", "\t")
+        or (ord(ch) >= 32 and not (0xD800 <= ord(ch) <= 0xDFFF))
+    )
+    return " ".join(raw.split())
+
+
+def _truncate_insight(text, limit: int = 150) -> str:
+    """Clip an insight at a sentence/word boundary instead of mid-word."""
+    s = _clean_digest_text(text)
+    if len(s) <= limit:
+        return s
+    cut = s[:limit]
+    # Prefer the last complete sentence that fits in the budget.
+    sentence_end = max(cut.rfind(". "), cut.rfind("! "), cut.rfind("? "))
+    if sentence_end >= limit // 2:
+        return cut[: sentence_end + 1].rstrip()
+    # Otherwise end on a whole word and mark the clip.
+    space = cut.rfind(" ")
+    if space >= limit // 2:
+        cut = cut[:space]
+    cut = cut.rstrip(" ,;:-")
+    return (cut + "…") if cut else s[:limit].rstrip() + "…"
+
+
+def _race_sort_key(race: Dict) -> tuple:
+    try:
+        rn = int(race.get("race_number") or race.get("raceNumber") or 0)
+    except (TypeError, ValueError):
+        rn = 0
+    return (0, rn) if rn > 0 else (1, 0)
+
+
+def _best_below_floor(races: List[Dict]) -> Optional[Dict]:
+    """Best priced selection that missed the scan's edge floor."""
+    best = None
+    for race in races:
+        cand = race.get("below_floor_best")
+        if not isinstance(cand, dict):
+            continue
+        try:
+            edge = float(cand.get("edge_percent") or cand.get("edge") or 0)
+        except (TypeError, ValueError):
+            continue
+        if 0 < edge < 1:
+            edge *= 100
+        if edge <= 0:
+            continue
+        if best is None or edge > best["edge_percent"]:
+            best = {
+                "horse": _clean_digest_text(cand.get("horse") or ""),
+                "edge_percent": edge,
+                "race_number": race.get("race_number"),
+            }
+    return best
 
 
 def _quarantine_path() -> Optional[str]:
@@ -453,21 +533,56 @@ class TelegramNotifier:
                     logger.warning("Telegram broadcast to %s failed: %s", t, e)
         return ok
 
-    async def send_daily_tips(self, scan_results: Dict[str, List[Dict]], title: str = "Daily Intelligence Report") -> bool:
-        """Send a daily summary of all value bets found asynchronously"""
-        total_value_bets = sum(
-            len(r.get("value_bets", []))
-            for races in scan_results.values()
-            for r in (races or [])
-            if isinstance(r, dict)
-        )
+    async def send_daily_tips(
+        self,
+        scan_results: Dict[str, List[Dict]],
+        title: str = "Daily Intelligence Report",
+        scan_time: Optional[str] = None,
+        min_edge: Optional[float] = None,
+        stake_min_edge: Optional[float] = None,
+    ) -> bool:
+        """Send a daily summary of all value bets found asynchronously.
+
+        Optional scan metadata keeps the region digest honest about what the
+        reader is looking at: when the scan ran, the edge floor it applied,
+        and how many of the displayed picks actually passed the paper-stake
+        gate (a 5.0-5.5% pick is watch-list only, never a staked ticket).
+        """
+        total_value_bets = 0
+        staked_total = 0
+        for races in scan_results.values():
+            for r in (races or []):
+                if not isinstance(r, dict):
+                    continue
+                for vb in (r.get("value_bets") or []):
+                    if not isinstance(vb, dict):
+                        continue
+                    total_value_bets += 1
+                    try:
+                        if float(vb.get("stake_placed") or 0.0) > 0:
+                            staked_total += 1
+                    except (TypeError, ValueError):
+                        pass
 
         lines = [f"🏇 <b>STRIKE TIPS - {title}</b>\n"]
+        _meta = []
+        if scan_time:
+            _meta.append(f"🕒 {escape(_clean_digest_text(scan_time), quote=False)}")
+        if min_edge is not None:
+            _meta.append(f"edge floor ≥{min_edge:.1f}%")
+        if stake_min_edge is not None:
+            _meta.append(f"{staked_total} paper-staked")
+        if _meta:
+            lines.append(" · ".join(_meta) + "\n")
         lines.append(f"📊 Found <b>{total_value_bets}</b> value bet(s)\n")
 
         for track, races in scan_results.items():
-            races = [r for r in (races or []) if isinstance(r, dict)]
+            races = sorted(
+                (r for r in (races or []) if isinstance(r, dict)),
+                key=_race_sort_key,
+            )
             vb_count = sum(len(r.get("value_bets", [])) for r in races)
+            best_below = _best_below_floor(races)
             # Oct-2026: every scanned meeting is listed with its status. A
             # meeting whose AI analysis silently failed (provider quota
             # exhausted → empty responses) used to vanish from the digest
@@ -475,6 +590,18 @@ class TelegramNotifier:
             # digest showed 1 of 5 meetings while the other 4 returned nothing.
             if vb_count > 0:
                 lines.append(f"\n📍 <b>{_meeting_label(track)}</b> — {vb_count} selections")
+            elif best_below:
+                _floor_txt = f"{min_edge:.1f}%" if min_edge is not None else "5.0%"
+                _best_txt = (
+                    f"best +{best_below['edge_percent']:.1f}% "
+                    f"R{best_below['race_number']}"
+                )
+                if best_below.get("horse"):
+                    _best_txt += f" {escape(best_below['horse'], quote=False)}"
+                lines.append(
+                    f"\n📍 <b>{_meeting_label(track)}</b> — 0 matched ≥{_floor_txt} "
+                    f"({_best_txt})"
+                )
             elif any(str(r.get("ai_insight") or "").strip() for r in races):
                 lines.append(f"\n📍 <b>{_meeting_label(track)}</b> — no value found")
             else:
@@ -507,7 +634,11 @@ class TelegramNotifier:
                             pass
                     insight = _s
                 if insight:
-                    lines.append(f"  R{race['race_number']}: 💡 {insight[:150]}")
+                    _shown = _truncate_insight(insight, 150)
+                    if _shown:
+                        lines.append(
+                            f"  R{race['race_number']}: 💡 {escape(_shown, quote=False)}"
+                        )
                 for vb in race.get("value_bets", [])[:2]:
                     horse_name = (
                         vb.get("horse")
@@ -530,6 +661,15 @@ class TelegramNotifier:
                     _stake_note = (
                         f" | 📝 paper R{_staked_now:.2f}" if _staked_now > 0 else ""
                     )
+                    _watch_note = ""
+                    if vb.get("watchlist_only") and _staked_now <= 0:
+                        if stake_min_edge is not None:
+                            _watch_note = (
+                                f" | 👀 watch-list (under {stake_min_edge:.1f}% "
+                                f"— not staked)"
+                            )
+                        else:
+                            _watch_note = " | 👀 watch-list (not staked)"
                     # A TAB "price" is the meeting's forecast line, not a book
                     # quote. Say so, so nobody treats it as takeable.
                     _price_note = (
@@ -538,10 +678,21 @@ class TelegramNotifier:
                         else ""
                     )
                     lines.append(
-                        f"  R{race['race_number']}: {badge} {horse_name} @ {vb.get('odds_decimal', '?')} "
-                        f"(+{edge:.1f}%){_price_note}{_stake_note}"
+                        f"  R{race['race_number']}: {badge} "
+                        f"{escape(_clean_digest_text(horse_name), quote=False)} @ "
+                        f"{vb.get('odds_decimal', '?')} "
+                        f"(+{edge:.1f}%){_price_note}{_stake_note}{_watch_note}"
                     )
 
+        if (
+            stake_min_edge is not None
+            and min_edge is not None
+            and stake_min_edge > min_edge
+        ):
+            lines.append(
+                f"\n👀 Watch-list = {min_edge:.1f}–{stake_min_edge:.1f}% edge "
+                f"(below the {stake_min_edge:.1f}% paper-stake gate) — not staked."
+            )
         lines.append("\n⚠️ Always bet responsibly.")
         await self.broadcast("\n".join(lines))
         return True

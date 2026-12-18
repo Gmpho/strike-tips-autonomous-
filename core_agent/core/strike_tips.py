@@ -4280,6 +4280,23 @@ class StrikeTips:
             })
         return plays
 
+    def _region_paper_staking_config(self) -> tuple:
+        """``(auto_bet_enabled, auto_bet_min_edge)`` for UK/IRE paper staking."""
+        import json as _json
+        import os as _os
+
+        enabled, min_edge = True, 5.5
+        try:
+            settings_path = _os.path.join(self.data_dir, "settings.json")
+            if _os.path.exists(settings_path):
+                with open(settings_path) as f:
+                    _settings = _json.load(f)
+                enabled = bool(_settings.get("auto_bet_enabled", True))
+                min_edge = float(_settings.get("auto_bet_min_edge", 5.5) or 5.5)
+        except Exception as e:
+            print(f"[WARN] Could not read staking settings: {e}")
+        return enabled, min_edge
+
     def _stake_region_paper_bets(
         self,
         all_results: Dict,
@@ -4312,9 +4329,6 @@ class StrikeTips:
             that was actually placed. A missing key means "not staked", which
             is exactly what the alert must then say.
         """
-        import json as _json
-        import os as _os
-
         if getattr(self, "bankroll", None) is None:
             print("[REGION] No bankroll manager — UK/IRE value bets will not be staked")
             return {}
@@ -4327,22 +4341,13 @@ class StrikeTips:
             for k, v in (jurisdictions or {}).items()
         }
 
-        min_edge = 5.5
-        try:
-            settings_path = _os.path.join(self.data_dir, "settings.json")
-            if _os.path.exists(settings_path):
-                with open(settings_path) as f:
-                    _settings = _json.load(f)
-                if not bool(_settings.get("auto_bet_enabled", True)):
-                    print(
-                        "[REGION] auto_bet_enabled is off — UK/IRE value bets "
-                        "are reported but not staked"
-                    )
-                    return {}
-                min_edge = float(_settings.get("auto_bet_min_edge", 5.5) or 5.5)
-        except Exception as e:
-            print(f"[WARN] Could not read staking settings: {e}")
-
+        _enabled, min_edge = self._region_paper_staking_config()
+        if not _enabled:
+            print(
+                "[REGION] auto_bet_enabled is off — UK/IRE value bets "
+                "are reported but not staked"
+            )
+            return {}
         placed: Dict[tuple, float] = {}
         total_staked = 0.0
         staked = 0
@@ -4533,7 +4538,11 @@ class StrikeTips:
             fetch_manifest,
             meetings_for_regions,
         )
+        from datetime import timedelta, timezone
 
+        _scan_time = datetime.now(
+            timezone(timedelta(hours=2))
+        ).strftime("%d %b %Y, %H:%M SAST")
         print("\n" + "=" * 60)
         print("STRIKE TIPS - Regional Scan: " + ",".join(regions))
         print("=" * 60)
@@ -4551,13 +4560,29 @@ class StrikeTips:
             name = m["meeting"]
             try:
                 races = await self.scrape_and_analyze_track(name)
+                # Report order must follow the card: the live feeds return
+                # races in event-insertion order (Ascot R1,R2,R3,R6,R4,R5).
+                races = [r for r in (races or []) if isinstance(r, dict)]
+
+                def _race_num_key(_r: Dict) -> tuple:
+                    try:
+                        _n = int(_r.get("race_number") or 0)
+                    except (TypeError, ValueError):
+                        _n = 0
+                    return (0, _n) if _n > 0 else (1, 0)
+
+                races.sort(key=_race_num_key)
                 # Quality gate: floor + top-N per race (uncalibrated edges).
-                for race in races or []:
-                    if not isinstance(race, dict):
-                        continue
+                # Keep the best below-floor flag as metadata so the digest can
+                # say "0 matched ≥5% (best +4.2% R2 Big Win)" instead of a bare
+                # "no value found".
+                for race in races:
                     vbs = race.get("value_bets", []) or []
                     kept = []
+                    _below = []
                     for vb in vbs:
+                        if not isinstance(vb, dict):
+                            continue
                         try:
                             _e = float(vb.get("edge_percent") or vb.get("edge") or 0)
                         except (ValueError, TypeError):
@@ -4566,10 +4591,31 @@ class StrikeTips:
                             _e *= 100
                         if _e >= min_edge:
                             kept.append(vb)
+                        elif _e > 0:
+                            _below.append((_e, vb))
                     kept.sort(key=lambda vb: float(
                         vb.get("edge_percent") or vb.get("edge") or 0),
                         reverse=True)
                     race["value_bets"] = kept[:max_per_race]
+                    if _below:
+                        _best_e, _best_vb = max(_below, key=lambda pair: pair[0])
+                        race["below_floor_best"] = {
+                            "horse": (
+                                _best_vb.get("horse")
+                                or _best_vb.get("name")
+                                or _best_vb.get("horse_name")
+                                or ""
+                            ),
+                            "edge_percent": round(_best_e, 2),
+                            "odds_decimal": (
+                                _best_vb.get("odds_decimal")
+                                or _best_vb.get("odds")
+                            ),
+                        }
+                        race["below_floor_count"] = len(_below)
+                    else:
+                        race.pop("below_floor_best", None)
+                        race.pop("below_floor_count", None)
                 # Oct-2026: always record the meeting, even when the scrape
                 # returns nothing. Omitting it here meant a totally-failed
                 # meeting (provider quota → empty response) never reached the
@@ -4606,6 +4652,37 @@ class StrikeTips:
             )
         except Exception as e:
             print(f"[WARN] UK/IRE paper staking failed: {e}")
+        # A UK/IRE flag that kept its ≥5.0% scan floor but sits under the
+        # paper-stake gate (5.5% by default) is a watch-list candidate, not a
+        # ticket. Mark it so the digest says so instead of leaving the reader
+        # to wonder why "3 selections" produced no paper stake.
+        _, _stake_min_edge = self._region_paper_staking_config()
+        for _track, _races in all_results.items():
+            _jur = (
+                _region_by_track.get(str(_track).strip().lower())
+                or _jurisdiction_for_track(_track)
+                or ""
+            )
+            if _jur not in ("UK", "IRE", "GB"):
+                continue
+            for _race in _races or []:
+                if not isinstance(_race, dict):
+                    continue
+                for _vb in _race.get("value_bets", []) or []:
+                    if not isinstance(_vb, dict):
+                        continue
+                    try:
+                        _e = float(_vb.get("edge_percent") or _vb.get("edge") or 0)
+                    except (ValueError, TypeError):
+                        _e = 0.0
+                    if 0 < _e < 1:
+                        _e *= 100
+                    try:
+                        _placed_now = float(_vb.get("stake_placed") or 0.0)
+                    except (ValueError, TypeError):
+                        _placed_now = 0.0
+                    if _e < _stake_min_edge and _placed_now <= 0:
+                        _vb["watchlist_only"] = True
         # Persist the regional card's off-times for the settlement tracker.
         # result_tracker cannot see a UK/IRE race in the SA market snapshot or
         # the SA daily scan, so its off-time gate failed closed and every
@@ -4701,7 +4778,12 @@ class StrikeTips:
             )
             try:
                 await self.telegram.send_daily_tips(
-                    all_results, title=_title)
+                    all_results,
+                    title=_title,
+                    scan_time=_scan_time,
+                    min_edge=min_edge,
+                    stake_min_edge=_stake_min_edge,
+                )
             except Exception as e:
                 print(f"[ERR] Europe report send failed: {e}")
             # Individual value alerts. UK/IRE flags were staked above, so the
@@ -4780,6 +4862,9 @@ class StrikeTips:
                 print(f"[ERR] Europe individual alerts failed: {e}")
         return {
             "date": date.today().isoformat(),
+            "scanned_at": _scan_time,
+            "min_edge": min_edge,
+            "stake_min_edge": _stake_min_edge,
             "regions": regions,
             "meetings_scanned": len(all_results),
             "total_value_bets": total_value_bets,
