@@ -237,3 +237,40 @@ async def test_pdf_enrichment_reads_winning_form_cache_without_live_fetch(
     printed = json.dumps(block).lower()
     for name in ("betway", "hollywoodbets", "tabgold", "supabets"):
         assert name not in printed
+
+
+def test_reserve_jockey_rows_are_filtered_from_winning_form_tables():
+    predicts = wf.parse_predicts(_fixture("predicts.htm"))
+    assert predicts["races"]
+    assert all(
+        not wf._is_reserve_jockey(entry.get("jockey"))
+        for rows in predicts["races"].values()
+        for entry in rows
+    )
+
+    magic_html = (
+        "<table>"
+        "<tr><td>RACE</td><td>*****</td><td>****</td><td>***</td><td>**</td><td>*</td></tr>"
+        "<tr><td>1</td>"
+        "<td>REAL HORSE<br>3<br>Jockey A</td>"
+        "<td>RESERVE HORSE<br>4<br>*Reserve</td>"
+        "<td></td><td></td><td></td></tr>"
+        "</table>"
+    )
+    parsed = wf.parse_magic_tips(magic_html)
+    picks = parsed["races"]["1"]
+    assert [p["horse"] for p in picks] == ["REAL HORSE"]
+
+    jt_html = (
+        "<table>"
+        "<tr><td colspan='9'>Trainer/Jockey Combinations for RACE 1</td></tr>"
+        "<tr><td>NO</td><td>TRAINER</td><td>JOCKEY</td><td>RUNS</td><td>WINS</td>"
+        "<td>2NDS</td><td>3RDS</td><td>WIN%</td><td>PLC%</td></tr>"
+        "<tr><td>1</td><td>Tarry S G</td><td>*Reserve</td><td>0</td><td>0</td>"
+        "<td>0</td><td>0</td><td>0</td><td>0</td></tr>"
+        "<tr><td>2</td><td>Habib F</td><td>Michel M</td><td>14</td><td>1</td>"
+        "<td>2</td><td>1</td><td>7.0</td><td>28.0</td></tr>"
+        "</table>"
+    )
+    combos = wf.parse_jt_combos(jt_html)
+    assert [c["jockey"] for c in combos] == ["Michel M"]

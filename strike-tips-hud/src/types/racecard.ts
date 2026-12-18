@@ -281,9 +281,17 @@ export interface RacecardHeadline {
 }
 
 /** Minimal exotic play for PDF (real API data only). */
+export interface RacecardExoticCombination {
+  race: number;
+  banker?: string | number | null;
+  savers?: Array<string | number> | null;
+  distance_m?: number | null;
+}
+
 export interface RacecardExoticPlay {
   pool: string;
   legs: number[];
+  combinations?: RacecardExoticCombination[] | null;
   estimated_combinations?: number | null;
   estimated_dividend?: number | null;
   reasoning?: string | null;

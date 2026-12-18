@@ -253,6 +253,11 @@ def pick_meeting(
     return candidates[0] if candidates else None
 
 
+def _is_reserve_jockey(jockey: Optional[str]) -> bool:
+    """True for placeholder fluid-jockey rows ('*Reserve'), never real riders."""
+    return bool(jockey) and str(jockey).lstrip("*").strip().lower().startswith("reserve")
+
+
 def parse_magic_tips(html: str) -> Dict[str, Any]:
     soup = _soup(html)
     if soup is None:
@@ -356,6 +361,8 @@ def parse_magic_tips(html: str) -> Dict[str, Any]:
                         jockey = _clean(m.group(3)).lstrip("!").strip() or None
                 if not horse or number is None:
                     continue
+                if _is_reserve_jockey(jockey):
+                    continue
                 picks.append(
                     {
                         "stars": stars,
@@ -413,6 +420,8 @@ def parse_money_horses(html: str) -> Dict[str, Any]:
             klass = cells[10] if len(cells) > 10 else ""
             dist = cells[11] if len(cells) > 11 else ""
             jockey = _join_name_with_claim(cells[12]) if len(cells) > 12 else ""
+            if _is_reserve_jockey(jockey):
+                continue
             runners.append(
                 {
                     "race": race_no,
@@ -599,8 +608,8 @@ def parse_predicts(html: str) -> Dict[str, Any]:
             if number is None or not horse:
                 continue
             jockey = cells[3].lstrip("!").strip()
-            if jockey.lower().startswith("*reserve"):
-                jockey = jockey
+            if _is_reserve_jockey(jockey):
+                continue
             entries.append(
                 {
                     "number": number,
@@ -649,7 +658,7 @@ def parse_jt_combos(html: str) -> List[Dict[str, Any]]:
                 if not trainer or not jockey:
                     continue
                 # Reserve declarations have no real rider/stats and clutter the PDF.
-                if jockey.lower().lstrip("*").strip().startswith("reserve"):
+                if _is_reserve_jockey(jockey):
                     continue
                 entries.append(
                     {

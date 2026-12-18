@@ -890,6 +890,67 @@ function drawWfTable(
  * jockey strike rates). Kept strictly in its own attributed section: these are
  * publisher picks and figures, never blended into the model's EDGE / WIN% columns.
  */
+function drawExotics(doc: jsPDF, data: RacecardPdfData, y: number): number {
+  const exotics = (data.exotics ?? []).filter((p) => p && p.pool);
+  if (exotics.length === 0) return y;
+
+  if (y + 22 > BODY_BOTTOM) {
+    doc.addPage();
+    drawRunningHeader(doc, data);
+    y = 22;
+  }
+
+  const hasTabRef = exotics.some(
+    (p) => Boolean(p.official && Object.keys(p.official).length > 0),
+  );
+  y = drawSectionTitle(
+    doc,
+    y,
+    'AI Exotics',
+    hasTabRef ? 'PDF + AI · TAB reference' : 'Exotics board',
+  );
+
+  doc.setFont('helvetica', 'italic');
+  doc.setFontSize(6.8);
+  doc.setTextColor(...SLATE);
+  doc.text(
+    pdfSafe(
+      'Pool tickets from the exotics board with official TAB leg numbers where published. Separate from the measured model edge.',
+    ),
+    M,
+    y,
+  );
+  y += 5.5;
+
+  const rows: Array<Array<string | number>> = exotics.map((p) => {
+    const legs = (p.legs ?? []).join('-');
+    const combos = p.estimated_combinations ? String(p.estimated_combinations) : DASH;
+    const div = p.estimated_dividend ? `R${p.estimated_dividend}` : DASH;
+    const official = p.official && Object.keys(p.official).length > 0
+      ? Object.entries(p.official)
+          .map(([race, nums]) => `R${race}:${((nums as unknown[]) ?? []).join(',')}`)
+          .join(' | ')
+      : '';
+    const src = [p.source ? String(p.source).toUpperCase() : '', official]
+      .filter(Boolean)
+      .join(' · ');
+    return [p.pool, legs || DASH, combos, div, src || DASH];
+  });
+
+  y = drawWfTable(
+    doc,
+    data,
+    y,
+    'POOL TICKETS',
+    ['POOL', 'LEGS', 'COMBOS', 'EST DIV', 'SOURCE / TAB REF'],
+    rows,
+    [42, 28, 20, 22, 70],
+    ['left', 'center', 'right', 'right', 'left'],
+  );
+
+  return y + 3;
+}
+
 function drawWinningForm(doc: jsPDF, data: RacecardPdfData, y: number): number {
   const wf = data.winning_form;
   if (!wf?.available) return y;
@@ -936,12 +997,15 @@ function drawWinningForm(doc: jsPDF, data: RacecardPdfData, y: number): number {
   );
   y += 5.5;
 
+  const isReserveJockey = (jockey: string | null | undefined): boolean =>
+    /^\*?\s*reserve\b/i.test(String(jockey ?? '').trim());
+
   const findJockey = (race: number, horse: string, number: number): string => {
     const picks = starRaces[String(race)] ?? [];
     const match = picks.find(
       (p) => sameHorse(p.horse, horse) || p.number === number,
     );
-    return match?.jockey || DASH;
+    return match?.jockey && !isReserveJockey(match.jockey) ? match.jockey : DASH;
   };
 
   // 1) Top Bet / Value Bet / Best Bets
@@ -973,34 +1037,11 @@ function drawWinningForm(doc: jsPDF, data: RacecardPdfData, y: number): number {
     ['left', 'center', 'left', 'center', 'left'],
   );
 
-  // 1b) AI Exotics / TAB reference (real exotics board data only; no fabrication)
-  const exotics = (data.exotics ?? []).filter((p) => p && p.pool);
-  if (exotics.length > 0) {
-    y = drawWfTable(
-      doc,
-      data,
-      y,
-      'AI EXOTICS (TAB REFERENCE)',
-      ['POOL', 'LEGS', 'COMBOS', 'EST DIV', 'SOURCE / TAB REF'],
-      exotics.map((p) => {
-        const legs = (p.legs ?? []).join('-');
-        const combos = p.estimated_combinations ? String(p.estimated_combinations) : DASH;
-        const div = p.estimated_dividend ? `R${p.estimated_dividend}` : DASH;
-        const official = p.official && Object.keys(p.official).length > 0
-          ? Object.entries(p.official).map(([race, nums]) => `R${race}:${((nums as unknown[]) ?? []).join(',')}`).join(' | ')
-          : '';
-        const src = [p.source ? String(p.source).toUpperCase() : '', official].filter(Boolean).join(' · ');
-        return [p.pool, legs || DASH, combos, div, src || DASH];
-      }),
-      [42, 28, 20, 22, 70],
-      ['left', 'center', 'right', 'right', 'left'],
-    );
-  }
-
   // 2) Magic Tips: per-race star picks with horse names, numbers and jockeys
   const starRows: Array<Array<string | number>> = [];
   for (const raceKey of Object.keys(starRaces).sort((a, b) => Number(a) - Number(b))) {
     for (const pick of starRaces[raceKey] ?? []) {
+      if (isReserveJockey(pick.jockey)) continue;
       starRows.push([
         raceKey,
         pick.stars != null ? `${pick.stars}/5` : DASH,
@@ -1022,7 +1063,9 @@ function drawWinningForm(doc: jsPDF, data: RacecardPdfData, y: number): number {
   );
 
   // 3) Money Horses: backed/beaten comments
-  const moneyRows: Array<Array<string | number>> = (mh?.runners ?? []).map((runner) => [
+  const moneyRows: Array<Array<string | number>> = (mh?.runners ?? [])
+    .filter((runner) => !isReserveJockey(runner.jockey))
+    .map((runner) => [
     runner.race,
     runner.horse,
     runner.number,
@@ -1100,7 +1143,7 @@ function drawWinningForm(doc: jsPDF, data: RacecardPdfData, y: number): number {
   for (const raceKey of Object.keys(jtRaces).sort((a, b) => Number(a) - Number(b))) {
     for (const combo of jtRaces[raceKey] ?? []) {
       const jockey = String(combo.jockey ?? '').trim();
-      if (!jockey || /^\*?\s*reserve\b/i.test(jockey)) continue;
+      if (!jockey || isReserveJockey(jockey)) continue;
       jtRows.push([
         raceKey,
         combo.trainer,
@@ -1346,6 +1389,9 @@ export function buildRacecardPdf(
       y += 4;
     }
   }
+
+  // ------------------------------------------- AI Exotics (separate board)
+  y = drawExotics(doc, data, y);
 
   // ------------------------------------------- Winning Form (separate source)
   y = drawWinningForm(doc, data, y);

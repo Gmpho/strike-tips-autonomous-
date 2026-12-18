@@ -444,6 +444,7 @@ describe('PDF enrichment contract & renderer', () => {
             '1': [
               { stars: 5, horse: 'NIXIE GIRL', number: 7, jockey: 'Valjalo S' },
               { stars: 4, horse: "DESTINY'S DREAM", number: 2, jockey: 'Sithetho V' },
+              { stars: 1, horse: 'RED GENTA', number: 15, jockey: '*Reserve' },
             ],
           },
         },
@@ -488,6 +489,14 @@ describe('PDF enrichment contract & renderer', () => {
           races: {
             '1': [
               {
+                trainer: 'Tarry S G',
+                jockey: '*Reserve',
+                runs: 0,
+                wins: 0,
+                win_pct: 0,
+                place_pct: 0,
+              },
+              {
                 trainer: 'Habib F',
                 jockey: 'Michel M',
                 runs: 14,
@@ -528,10 +537,37 @@ describe('PDF enrichment contract & renderer', () => {
     const doc = buildRacecardPdf(data);
     assert.ok(doc.getNumberOfPages() >= 1);
 
+    const pdfText = doc.output();
+    assert.ok(pdfText.includes('NIXIE GIRL'), 'expected Winning Form content in PDF');
+    assert.equal(pdfText.includes('*Reserve'), false, 'reserve jockey rows must not print');
+    assert.equal(pdfText.includes('RED GENTA'), false, 'reserve runner picks must not print');
+
     const printed = JSON.stringify(data).toLowerCase();
     for (const name of ['betway', 'hollywoodbets', 'tabgold', 'supabets']) {
       assert.equal(printed.includes(name), false, `bookmaker name leaked: ${name}`);
     }
+  });
+
+  it('renders AI Exotics on the PDF even without Winning Form enrichment', () => {
+    const data = buildRacecardData([makeEvent()], 'Kenilworth::2026-12-16', {
+      generatedAt: '2026-12-16T06:00:00+02:00',
+      exotics: [
+        {
+          pool: 'BIPOT',
+          legs: [1, 2],
+          source: 'pdf+ai',
+          estimated_combinations: 4,
+          estimated_dividend: 4500,
+          official: { '1': [2, 3], '2': [1] },
+        },
+      ],
+    });
+    assert.ok(data);
+    assert.equal(data.exotics?.length, 1);
+    const doc = buildRacecardPdf(data);
+    const text = doc.output();
+    assert.ok(text.includes('AI Exotics'), 'expected exotics section heading');
+    assert.ok(text.includes('BIPOT'), 'expected exotics pool row');
   });
 
   it('omits Winning Form when the enrichment cache has none', () => {

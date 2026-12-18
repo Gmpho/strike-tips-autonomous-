@@ -285,6 +285,21 @@ describe("board to card mapping", () => {
     assert.equal(meetings.find((m) => m.track === "Greyville")?.races, 1);
   });
 
+  it("merges duplicate course entries with stray whitespace into one card", () => {
+    const split = [
+      event({ id: "fairview-r1", course: "Fairview", raceNumber: "1" }),
+      event({ id: "fairview-r2", course: " Fairview", raceNumber: "2" }),
+      event({ id: "fairview-r3", course: "Fairview ", raceNumber: "3" }),
+    ];
+    const meetings = listRacecardMeetings(split);
+    const fairview = meetings.filter((m) => m.track === "Fairview");
+    assert.equal(fairview.length, 1);
+    assert.equal(fairview[0].races, 3);
+    const data = buildRacecardData(split, fairview[0].key);
+    assert.ok(data);
+    assert.deepEqual(data.summaryRows.map((r) => r.race), [1, 2, 3]);
+  });
+
   it("builds a card from the published board only", () => {
     const data = buildRacecardData(events, "Kenilworth::2026-12-16");
     assert.ok(data);

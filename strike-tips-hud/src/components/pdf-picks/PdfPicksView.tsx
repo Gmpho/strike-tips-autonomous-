@@ -148,18 +148,39 @@ export const PdfPicksView: React.FC = () => {
       .then((res) => (res.ok ? (res.json() as Promise<any[]>) : []))
       .then((rows) => {
         if (controller.signal.aborted) return;
-        const track = activeMeeting.track.toLowerCase();
+        const track = String(activeMeeting.track ?? '').trim().toLowerCase();
         const day = activeMeeting.raceDay;
-        const filtered = (Array.isArray(rows) ? rows : []).filter((p: any) => {
-          const pTrack = String(p?._track ?? '').toLowerCase();
-          const sameTrack = pTrack === track || pTrack.includes(track) || track.includes(pTrack);
+        const candidates = (Array.isArray(rows) ? rows : []).filter((p: any) => {
+          const pTrack = String(p?._track ?? '').trim().toLowerCase();
+          const sameTrack = Boolean(pTrack) && (
+            pTrack === track || pTrack.includes(track) || track.includes(pTrack)
+          );
           const sameDay = !p?.event_date || p.event_date === day;
           const hasTabRef = Boolean(p?.official && Object.keys(p.official).length > 0);
           const isAi = ['ai', 'pdf+ai', 'pdf'].includes(String(p?.source ?? '').toLowerCase());
           return sameTrack && sameDay && (hasTabRef || isAi);
-        }).map((p: any) => ({
+        });
+        // One play per pool, preferring the official TAB-referenced PDF+AI ticket
+        // over lower-confidence duplicates the board may also carry.
+        const score = (p: any): number => {
+          const hasTabRef = Boolean(p?.official && Object.keys(p.official).length > 0);
+          const source = String(p?.source ?? '').toLowerCase();
+          if (hasTabRef && source === 'pdf+ai') return 4;
+          if (hasTabRef) return 3;
+          if (source === 'pdf+ai') return 2;
+          return 1;
+        };
+        const byPool = new Map<string, any>();
+        for (const p of candidates) {
+          const key = String(p?.pool ?? '').trim().toLowerCase();
+          if (!key) continue;
+          const prev = byPool.get(key);
+          if (!prev || score(p) > score(prev)) byPool.set(key, p);
+        }
+        const filtered = [...byPool.values()].map((p: any) => ({
           pool: String(p?.pool ?? ''),
           legs: Array.isArray(p?.legs) ? p.legs : [],
+          combinations: Array.isArray(p?.combinations) ? p.combinations : null,
           estimated_combinations: typeof p?.estimated_combinations === 'number' ? p.estimated_combinations : null,
           estimated_dividend: typeof p?.estimated_dividend === 'number' ? p.estimated_dividend : null,
           reasoning: p?.reasoning ?? null,

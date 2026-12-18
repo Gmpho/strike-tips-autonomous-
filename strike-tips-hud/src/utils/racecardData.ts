@@ -113,8 +113,14 @@ function raceDayOf(event: RaceEvent): string {
   return event.race_day && /^\d{4}-\d{2}-\d{2}$/.test(event.race_day) ? event.race_day : DAY_UNKNOWN;
 }
 
+function normalizedCourse(course: string | null | undefined): string {
+  return String(course ?? '').replace(/\s+/g, ' ').trim();
+}
+
 function meetingKey(event: RaceEvent): string {
-  return `${event.course}::${raceDayOf(event)}`;
+  // The live board can emit the same course with stray whitespace (e.g.
+  // "Fairview" and " Fairview" on 18 Dec 2026). One meeting must be one card.
+  return `${normalizedCourse(event.course)}::${raceDayOf(event)}`;
 }
 
 /** A non-runner can be flagged by the feed or only in the published note. */
@@ -296,7 +302,7 @@ export function listRacecardMeetings(events: RaceEvent[]): RacecardMeeting[] {
     } else {
       byKey.set(key, {
         key,
-        track: event.course,
+        track: normalizedCourse(event.course),
         raceDay: raceDayOf(event),
         races: 1,
         runners,
