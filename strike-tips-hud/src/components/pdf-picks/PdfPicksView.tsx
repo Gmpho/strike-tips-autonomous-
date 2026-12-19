@@ -392,10 +392,10 @@ export const PdfPicksView: React.FC = () => {
 
           {data && data.summaryRows.length > 0 ? (
             <div className="overflow-x-auto -mx-1 px-1">
-              <table className="w-full text-left border-collapse min-w-[520px]">
+              <table className="w-full text-left border-collapse min-w-[560px]">
                 <thead>
                   <tr className="bg-emerald-900/80 dark:bg-emerald-950">
-                    {['Race', 'Top selection', 'Value danger', 'Angle', 'Edge'].map((h) => (
+                    {['Race', 'Top selection', 'Value danger', 'Angle', 'Edge', 'Top win%'].map((h) => (
                       <th
                         key={h}
                         className="px-2 py-1.5 text-[9px] font-black uppercase tracking-wider text-emerald-50 first:rounded-l-md last:rounded-r-md"
@@ -433,6 +433,9 @@ export const PdfPicksView: React.FC = () => {
                           ? '—'
                           : `${row.edge_pct > 0 ? '+' : ''}${row.edge_pct.toFixed(1)}%`}
                       </td>
+                      <td className="px-2 py-1.5 text-[11px] font-black tabular-nums text-theme-primary">
+                        {row.probability === null ? '—' : `${Math.round(row.probability * 100)}%`}
+                      </td>
                     </tr>
                   ))}
                 </tbody>
@@ -462,6 +465,16 @@ export const PdfPicksView: React.FC = () => {
               Published Winning Form tips and strike rates included in the PDF · source: Winning
               Form · as of {sastStamp(data.winning_form.as_of)}
               {data.winning_form.stale ? ' · stale cache' : ''}
+            </p>
+          )}
+          {enrichment?.winning_form && !enrichment.winning_form.available && (
+            <p className="mt-1 text-[10px] text-amber-500/90">
+              Winning Form: not cached for this meeting yet
+              {enrichment.winning_form.refresh_queued ? ' (refresh queued — reopen/retry shortly)' : ''}
+              {enrichment.winning_form.reason && enrichment.winning_form.reason !== 'not_cached'
+                ? ` · ${String(enrichment.winning_form.reason)}`
+                : ''}
+              .
             </p>
           )}
         </div>

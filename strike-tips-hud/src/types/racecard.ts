@@ -25,7 +25,7 @@ export interface RacecardSummaryRow {
   angle: string;
   /** Edge in percent (e.g. 8.4 = +8.4%). null when the model has no edge. */
   edge_pct: number | null;
-  /** Model win probability 0..1. null when unknown. */
+  /** Top selection model win probability 0..1. null when unknown. */
   probability: number | null;
   /** Computaform top speed horse for this race, when available. */
   top_speed_horse?: string | null;
@@ -242,6 +242,10 @@ export interface WinningFormEnrichment {
   as_of?: string | null;
   stale?: boolean;
   degraded_sections?: string[];
+  /** Present when unavailable (e.g. "not_cached"). */
+  reason?: string | null;
+  /** True when a background refresh was queued after a cache miss. */
+  refresh_queued?: boolean;
   magic_tips?: WinningFormMagicTips;
   money_horses?: WinningFormMoneyHorses;
   whos_hot?: WinningFormWhosHot;

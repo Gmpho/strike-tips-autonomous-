@@ -5,6 +5,7 @@ API endpoints for scanning tracks and gathering racing intelligence.
 
 import os
 import asyncio
+import time
 from fastapi import APIRouter, HTTPException, Query
 from typing import List, Optional
 import logging
@@ -295,6 +296,8 @@ _WINNING_FORM_SECTIONS = (
     "wf_predicts",
     "jt_combos",
 )
+_WF_REFRESH_ATTEMPTS: dict[str, float] = {}
+_WF_REFRESH_COOLDOWN_S = 30 * 60
 
 
 def _format_winning_form_payload(cached: dict) -> Optional[dict]:
@@ -323,17 +326,74 @@ def _format_winning_form_payload(cached: dict) -> Optional[dict]:
     }
 
 
+def _queue_winning_form_refresh(track: str, race_day: str, cache_dir: str) -> bool:
+    """Queue a one-off Winning Form refresh for SA tracks when cache is missing.
+
+    Cache-only reads stay fast; the refresh runs in the background and the next
+    PDF enrichment request picks up the written cache.
+    """
+    try:
+        from core_agent.skills.parsers.winning_form_legacy import (
+            _region_for_track,
+            fetch_winning_form_intel,
+        )
+
+        if not _region_for_track(track):
+            return False
+        key = f"{track.lower().strip()}::{race_day}"
+        now = time.time()
+        last = _WF_REFRESH_ATTEMPTS.get(key, 0)
+        if now - last < _WF_REFRESH_COOLDOWN_S:
+            return False
+        _WF_REFRESH_ATTEMPTS[key] = now
+
+        async def _run() -> None:
+            try:
+                await fetch_winning_form_intel(track, race_day, cache_dir=cache_dir)
+                logger.info("Winning Form background refresh completed for %s %s", track, race_day)
+            except Exception as exc:
+                logger.debug("Winning Form background refresh failed for %s %s: %s", track, race_day, exc)
+
+        asyncio.get_running_loop().create_task(_run())
+        return True
+    except Exception as exc:
+        logger.debug("Winning Form refresh queue failed for %s %s: %s", track, race_day, exc)
+        return False
+
+
 def _read_cached_winning_form(
     track: str, race_day: str, cache_dir: str
 ) -> Optional[dict]:
-    """Read Winning Form enrichment from cache only. Never fetches live."""
+    """Read Winning Form enrichment from cache only. Never fetches live.
+
+    On a cache miss for a supported SA track, queue a background refresh so the
+    next request can serve the cached result without blocking this response.
+    """
     try:
         from core_agent.skills.parsers.winning_form_legacy import (
+            _region_for_track,
             get_cached_meeting_intel,
         )
 
         cached = get_cached_meeting_intel(track, race_day, cache_dir=cache_dir)
-        return _format_winning_form_payload(cached) if cached else None
+        formatted = _format_winning_form_payload(cached) if cached else None
+        if formatted:
+            return formatted
+
+        supported = bool(_region_for_track(track))
+        if not supported:
+            return None
+
+        refresh_queued = _queue_winning_form_refresh(track, race_day, cache_dir)
+        return {
+            "available": False,
+            "source": "Winning Form",
+            "as_of": None,
+            "stale": False,
+            "degraded_sections": [],
+            "reason": "not_cached",
+            "refresh_queued": refresh_queued,
+        }
     except Exception as exc:
         logger.debug("Winning Form cache read failed for %s %s: %s", track, race_day, exc)
         return None
@@ -466,7 +526,7 @@ async def get_pdf_enrichment(
         or payload.get("source") == "stub"
         or (not payload.get("races") and not payload.get("runners"))
     ):
-        if winning_form:
+        if winning_form and winning_form.get("available"):
             # No Computaform card yet, but the cached Winning Form intel is a
             # real published source and must still reach the PDF.
             return _with_winning_form(
@@ -483,6 +543,8 @@ async def get_pdf_enrichment(
                     },
                 }
             )
+        if winning_form:
+            return {"available": False, "winning_form": winning_form}
         return {"available": False}
 
     return _with_winning_form(_format_enrichment_payload(payload, target_day))

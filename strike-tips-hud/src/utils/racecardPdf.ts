@@ -1225,7 +1225,7 @@ export function buildRacecardPdf(
     startY: y,
     margin: { top: 20, left: M, right: M, bottom: 20 },
     tableWidth: CONTENT_W,
-    head: [['RACE', 'TOP SELECTION', 'VALUE DANGER', 'EXOTIC PLAY', 'TOP SPEED / CF', 'ANGLE', 'EDGE', 'WIN%']],
+    head: [['RACE', 'TOP SELECTION', 'VALUE DANGER', 'EXOTIC PLAY', 'TOP SPEED / CF', 'ANGLE', 'EDGE', 'TOP WIN%']],
     body: overviewBody,
     theme: 'grid',
     styles: {
@@ -1248,13 +1248,13 @@ export function buildRacecardPdf(
     alternateRowStyles: { fillColor: LIGHT },
     columnStyles: {
       0: { cellWidth: 11, halign: 'center', fontStyle: 'bold' },
-      1: { cellWidth: 30 },
+      1: { cellWidth: 29 },
       2: { cellWidth: 25 },
       3: { cellWidth: 24 },
       4: { cellWidth: 28, fontSize: 6.4 },
-      5: { cellWidth: 36 },
+      5: { cellWidth: 35 },
       6: { cellWidth: 14, halign: 'right' },
-      7: { cellWidth: 14, halign: 'right' },
+      7: { cellWidth: 16, halign: 'right' },
     },
     didParseCell: (hook) => {
       if (hook.section !== 'body' || hook.column.index !== 6) return;
