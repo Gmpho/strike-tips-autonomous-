@@ -124,7 +124,7 @@ def test_settle_open_picks_keeps_a_pick_pending_on_winner_only_evidence(tmp_path
     ])
     _write_jsonl(os.path.join(tmp_path, "league_picks.jsonl"), [_pick()])
 
-    stats = settle_open_picks(str(tmp_path))
+    stats = settle_open_picks(str(tmp_path), now_iso="2026-11-05T12:00:00+00:00")
     assert stats["settled"] == 0
     assert stats["pending"] == 1
     row = _read_jsonl(os.path.join(tmp_path, "league_picks.jsonl"))[0]
@@ -145,11 +145,50 @@ def test_settle_open_picks_keeps_a_pick_pending_on_a_partial_card(tmp_path):
     open(os.path.join(tmp_path, "settled_winners.jsonl"), "w").close()
     _write_jsonl(os.path.join(tmp_path, "league_picks.jsonl"), [_pick()])
 
-    stats = settle_open_picks(str(tmp_path))
+    stats = settle_open_picks(str(tmp_path), now_iso="2026-11-05T12:00:00+00:00")
     assert stats["settled"] == 0
     assert stats["pending"] == 1
     row = _read_jsonl(os.path.join(tmp_path, "league_picks.jsonl"))[0]
     assert row["settled"] is False
+
+
+def test_settle_open_picks_expires_a_stale_partial_card(tmp_path):
+    """A truncated card must not pin a pick PENDING forever.
+
+    Dec-2026: Kempton R8 was >7 days old on a partial ATR card that could not
+    prove the top 4. Expiry used to run only when no evidence existed at all,
+    so partial evidence left the pick unverifiable and pending indefinitely.
+    """
+    _write_atr(tmp_path, [_atr_race(7, [
+        {"name": "The Wolf", "position": "1st", "odds_decimal": 6.5},
+        {"name": "Second Horse", "position": "2nd", "odds_decimal": 3.0},
+    ])])
+    open(os.path.join(tmp_path, "settled_winners.jsonl"), "w").close()
+    _write_jsonl(os.path.join(tmp_path, "league_picks.jsonl"), [_pick()])
+
+    stats = settle_open_picks(str(tmp_path), now_iso="2026-11-12T12:00:00+00:00")
+    assert stats == {"settled": 0, "won": 0, "pending": 0, "void": 0, "expired": 1}
+    row = _read_jsonl(os.path.join(tmp_path, "league_picks.jsonl"))[0]
+    assert row["settled"] is True
+    assert row["void"] is True
+    assert row["void_reason"] == "expired"
+    assert row["points"] == 0
+    assert row["finish_position"] is None
+
+
+def test_settle_open_picks_expires_stale_winner_only_evidence(tmp_path):
+    """Winner-only evidence that never names the pick expires honestly."""
+    _write_jsonl(os.path.join(tmp_path, "settled_winners.jsonl"), [
+        {"date": "2026-11-04", "track": "greyville", "race": "7", "winner": "Some Other Horse"},
+    ])
+    _write_jsonl(os.path.join(tmp_path, "league_picks.jsonl"), [_pick()])
+
+    stats = settle_open_picks(str(tmp_path), now_iso="2026-11-12T12:00:00+00:00")
+    assert stats == {"settled": 0, "won": 0, "pending": 0, "void": 0, "expired": 1}
+    row = _read_jsonl(os.path.join(tmp_path, "league_picks.jsonl"))[0]
+    assert row["settled"] is True
+    assert row["void"] is True
+    assert row["void_reason"] == "expired"
 
 
 def test_settle_open_picks_scores_a_pick_found_on_a_partial_card(tmp_path):

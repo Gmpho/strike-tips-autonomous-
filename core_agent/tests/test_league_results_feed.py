@@ -249,6 +249,64 @@ def test_confirmed_card_exposes_the_price_the_hud_reads(tmp_path):
     assert runner["position"] == "1st"
 
 
+def test_backfill_otb_recovers_a_uk_meeting_and_settles_its_pick(tmp_path, monkeypatch):
+    """Regression for Dec-2026 UK picks stuck pending for days.
+
+    Offtrackbetting's live archive uses snake_case and an embedded course
+    catalogue. The backfill must resolve Wolverhampton with the UK region,
+    parse the card, persist it and let settlement score the pick.
+    """
+    import core_agent.skills.league.results_feed as rf
+    from core_agent.skills.parsers import offtrackbetting as otb
+
+    monkeypatch.setattr(rf, "_atr_cards_by_key", lambda: {})
+    monkeypatch.setattr(otb, "_data_dir", lambda: str(tmp_path))
+    monkeypatch.setattr(otb, "course_index", lambda refresh=False: [
+        {"id": 1051, "name": "Wolverhampton", "base": "wolverhampton", "country": "uk"},
+        {"id": 357, "name": "Wolverhampton", "base": "wolverhampton", "country": "uk"},
+    ])
+    payload = {
+        "events": [{
+            "event_no": "2",
+            "post_time": "2026-12-14 16:40:00",
+            "results": {
+                "finisher": [
+                    {"runner_name": "WINNER HORSE", "finish_position": "1"},
+                    {"runner_name": "MACAU", "finish_position": "2"},
+                    {"runner_name": "STAR RUN", "finish_position": "3"},
+                    {"runner_name": "FOURTH HORSE", "finish_position": "4"},
+                ],
+                "also_ran": ["UNPLACED HORSE"],
+                "scratches": [],
+            },
+        }],
+    }
+    monkeypatch.setattr(otb, "_fetch_json", lambda url: payload)
+
+    _write_jsonl(os.path.join(tmp_path, "league_picks.jsonl"), [
+        _pick(race_id="uk-1", date="2026-12-14", course="Wolverhampton",
+              race_number=2, runner_name="Macau", field_size=5,
+              entity_id="mpho", entity_name="Mpho", region="UK_IE",
+              dedup_key="uk-1|mpho"),
+    ])
+
+    stats = rf.backfill_missing_results(
+        str(tmp_path), days=14, limit=6, today=__import__("datetime").date(2026, 12, 16)
+    )
+    assert stats["races"] == 1
+    stored = load_confirmed_results(str(tmp_path))
+    assert len(stored) == 1
+    assert stored[0]["course"] == "Wolverhampton"
+    assert stored[0]["source"] == "otb"
+
+    settled = settle_open_picks(str(tmp_path), now_iso="2026-12-16T12:00:00+00:00")
+    assert settled == {"settled": 1, "won": 1, "pending": 0, "void": 0, "expired": 0}
+    row = _read_jsonl(os.path.join(tmp_path, "league_picks.jsonl"))[0]
+    assert row["settled"] is True
+    assert row["won"] is True
+    assert row["finish_position"] == 2
+
+
 # ── settlement integration ──────────────────────────────────────────────────
 
 def test_confirmed_card_beats_winner_only_archive(tmp_path):

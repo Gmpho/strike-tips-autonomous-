@@ -665,7 +665,9 @@ def backfill_missing_results(
 
         for day, course in pending_meetings_otb(data_dir, days=days, today=today)[:limit]:
             try:
-                races = _otb.get_results_for_track(course, day)
+                races = _otb.get_results_for_track(
+                    course, day, region_of(course)
+                )
                 if not races:
                     continue
                 _mark_fetched(data_dir, day, course)

@@ -940,13 +940,19 @@ async def run_odds_monitor():
                 # days). Raceform is the source; only meetings that still
                 # have pending picks are fetched, a couple per cycle, off
                 # the event loop so the monitor cycle is never blocked.
+                #
+                # 14-day lookback (not 3): the Offtrackbetting fallback was
+                # returning zero courses/cards for UK/IRE meetings, so picks
+                # from Dec-9/Dec-14 sat beyond the old 3-day window with no
+                # result at all. A full week past the 7-day expiry lets the
+                # fixed parser recover them before settlement voids them.
                 try:
                     from core_agent.skills.league.results_feed import (
                         backfill_missing_results,
                     )
 
                     _bf = await _asyncio4.to_thread(
-                        backfill_missing_results, "/app/data", 3, 2
+                        backfill_missing_results, "/app/data", 14, 2
                     )
                     if _bf.get("races") or _bf.get("errors"):
                         logger.info("League results backfill: %s", _bf)

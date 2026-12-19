@@ -769,6 +769,37 @@ def rescore_settled_picks(
     return {"checked": checked, "upgraded": upgraded}
 
 
+def _expire_if_stale(
+    pick: Dict[str, Any], now_dt: datetime, now_iso: Optional[str]
+) -> bool:
+    """Void an unverifiable pick once the expiry window has passed.
+
+    Applies to both "no result anywhere" and "only a partial card that
+    cannot prove the top 4" — otherwise a truncated ATR card pins the pick
+    PENDING forever because the old expiry check only ran when ``info`` was
+    absent entirely.
+    """
+    if not PICK_EXPIRY_DAYS:
+        return False
+    try:
+        day = datetime.fromisoformat(str(pick.get("date") or "")[:10])
+    except ValueError:
+        return False
+    if (now_dt - day).days < PICK_EXPIRY_DAYS:
+        return False
+    pick["settled"] = True
+    pick["void"] = True
+    pick["void_reason"] = "expired"
+    pick["won"] = False
+    pick["placed"] = False
+    pick["points"] = 0
+    pick["finish_position"] = None
+    pick["winner_name"] = None
+    pick["winner_sp"] = 0.0
+    pick["settled_at"] = now_iso
+    return True
+
+
 def settle_open_picks(
     data_dir: str,
     now_iso: Optional[str] = None,
@@ -867,25 +898,9 @@ def settle_open_picks(
                 # Nothing on record. An unresolved pick must not sit pending
                 # forever; after the expiry window it is voided as unverifiable
                 # (never guessed as a win or a loss).
-                if PICK_EXPIRY_DAYS:
-                    day = None
-                    try:
-                        day = datetime.fromisoformat(str(p.get("date") or "")[:10])
-                    except ValueError:
-                        day = None
-                    if day is not None and (now_dt - day).days >= PICK_EXPIRY_DAYS:
-                        p["settled"] = True
-                        p["void"] = True
-                        p["void_reason"] = "expired"
-                        p["won"] = False
-                        p["placed"] = False
-                        p["points"] = 0
-                        p["finish_position"] = None
-                        p["winner_name"] = None
-                        p["winner_sp"] = 0.0
-                        p["settled_at"] = now_iso
-                        changed = True
-                        expired_n += 1
+                if _expire_if_stale(p, now_dt, now_iso):
+                    changed = True
+                    expired_n += 1
                 continue
             winner = info["winner"]
             runners = info.get("runners") or []
@@ -943,9 +958,15 @@ def settle_open_picks(
             # re-fetches it).
             if matched:
                 if finish_pos is None and not _card_proves_top4(runners, field_size):
+                    if _expire_if_stale(p, now_dt, now_iso):
+                        changed = True
+                        expired_n += 1
                     continue
             else:
                 if not _card_proves_top4(runners, field_size):
+                    if _expire_if_stale(p, now_dt, now_iso):
+                        changed = True
+                        expired_n += 1
                     continue
 
             scored = finish_pos is not None and 1 <= finish_pos <= 4

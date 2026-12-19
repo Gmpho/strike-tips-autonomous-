@@ -208,25 +208,75 @@ def _slug_parts(slug: str) -> Tuple[str, str]:
     return name, country
 
 
-def _fetch_index() -> List[Dict[str, Any]]:
-    import httpx
+def _parse_embedded_courses(html: str) -> List[Dict[str, Any]]:
+    """Courses from the page's embedded JSON catalogue.
 
+    The results index stopped rendering a thousand-odd "/results/<id>/<slug>"
+    links; the full list now rides inside the HTML as objects shaped like
+    {"e":"Thoroughbred","m":"1051","n":"Wolverhampton UK","s":"wolverhampton-uk","tc":"WLV"}.
+    The handful of nav links left behind are US-only (13 courses), which is
+    why every UK/IRE/HK/USA fallback silently returned no meeting.
+
+    All ids are kept (sorted newest-first) because the catalogue lists
+    historical/alternate ids for the same venue (Wolverhampton 357 and 1051);
+    the caller can fall back to the older id if the newest archive is empty.
+    """
     out: List[Dict[str, Any]] = []
     seen = set()
-    try:
-        with httpx.Client(timeout=_TIMEOUT, follow_redirects=True) as client:
-            resp = client.get(OTB_INDEX_URL, headers=_HTML_HEADERS)
-            if resp.status_code != 200:
-                logger.warning("OTB index HTTP %s", resp.status_code)
-                return out
-            html = resp.text or ""
-    except Exception as exc:
-        logger.warning("OTB index fetch failed: %s", exc)
-        return out
+    for raw in re.findall(r"\{[^{}]*\}", html):
+        if '"m"' not in raw or '"n"' not in raw:
+            continue
+        try:
+            entry = json.loads(raw)
+        except Exception:
+            continue
+        if not isinstance(entry, dict):
+            continue
+        # Dog/harness meetings have their own ids and cannot share a
+        # thoroughbred meeting's card. Only the horse-racing list is useful.
+        if str(entry.get("e") or "").strip().lower() != "thoroughbred":
+            continue
+        cid_num = _num(entry.get("m"))
+        if cid_num is None or cid_num <= 0:
+            continue
+        cid = int(cid_num)
+        slug = str(entry.get("s") or "").strip()
+        name, country = _slug_parts(slug)
+        if not name:
+            display = str(entry.get("n") or "").strip()
+            m = re.search(r"\s*\(([^)]+)\)\s*$", display)
+            if m:
+                country = m.group(1).strip()
+                display = display[: m.start()]
+            else:
+                parts = display.rsplit(" ", 1)
+                if len(parts) == 2 and parts[1].lower() in _COUNTRY_CODES:
+                    display, country = parts[0], parts[1]
+            name = display.strip()
+        if not name:
+            continue
+        base = _norm(name)
+        if not base:
+            continue
+        country = _norm(country)
+        key = (cid, base, country)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append({
+            "id": cid,
+            "name": name.title(),
+            "base": base,
+            "country": country,
+        })
+    out.sort(key=lambda c: (-int(c.get("id") or 0), c.get("base") or ""))
+    return out
 
-    # The full course list is in the page's own data (a thousand-plus
-    # "/results/<id>/<slug>" URLs), not only in the handful of visible
-    # navigation links.
+
+def _parse_nav_courses(html: str) -> List[Dict[str, Any]]:
+    """Fallback: the old visible navigation links (US tracks only)."""
+    out: List[Dict[str, Any]] = []
+    seen = set()
     for mid, slug, _dated in re.findall(
         r'/results/(\d+)/([a-z0-9%()\-]+?)(?:-(\d{8}))?\.html', html
     ):
@@ -244,33 +294,106 @@ def _fetch_index() -> List[Dict[str, Any]]:
             "id": cid,
             "name": name.title(),
             "base": _norm(name),
-            "country": country,
+            "country": _norm(country),
         })
+    return out
+
+
+def _fetch_index() -> List[Dict[str, Any]]:
+    import httpx
+
+    try:
+        with httpx.Client(timeout=_TIMEOUT, follow_redirects=True) as client:
+            resp = client.get(OTB_INDEX_URL, headers=_HTML_HEADERS)
+            if resp.status_code != 200:
+                logger.warning("OTB index HTTP %s", resp.status_code)
+                return []
+            html = resp.text or ""
+    except Exception as exc:
+        logger.warning("OTB index fetch failed: %s", exc)
+        return []
+
+    out = _parse_embedded_courses(html)
+    if not out:
+        out = _parse_nav_courses(html)
     logger.info("OTB course index: %d courses", len(out))
     return out
+
+
+def _course_matches_region(course: Dict[str, Any], region: str) -> bool:
+    """True when a course's country tag belongs to the league region."""
+    r = _norm(region).replace(" ", "_").upper()
+    if not r:
+        return False
+    country = _norm(course.get("country") or "")
+    groups = {
+        "SA": {"saf", "rsa", "zaf", "south africa"},
+        "UK_IE": {"uk", "gb", "ire", "irl"},
+        "UK": {"uk", "gb"},
+        "IRE": {"ire", "irl"},
+        "USA": {"usa", "us", "united states", ""},
+        "AUS": {"aus", "au", "australia"},
+        "HK": {"hkg", "hk", "hong kong"},
+        "JP": {"jpn", "jp", "japan"},
+        "CAN": {"can", "ca", "canada"},
+        "FRA": {"fra", "fr", "france"},
+        "UAE": {"uae", "united arab emirates"},
+        "BHR": {"bhr", "bahrain"},
+    }
+    if r in groups:
+        return country in groups[r]
+    # Older callers may pass the raw country tag instead of a region code.
+    # An empty country must never match (a vacant tag is not a region).
+    return bool(country) and (r.lower() in country or country in r.lower())
+
+
+def _course_ids_for(track: str, region: str = "") -> List[int]:
+    """Candidate numeric course ids for a track, newest first."""
+    base = _norm(track)
+    if not base:
+        return []
+    courses = course_index()
+    hits = [c for c in courses if c.get("base") == base]
+    if not hits:
+        # fall back to a containment match ("kempton" -> "kempton park",
+        # "happy valley" -> "happy valley"), but never pick a longer name
+        # when a shorter exact-ish one exists.
+        hits = [c for c in courses if base and base in (c.get("base") or "")]
+        hits.sort(key=lambda c: (
+            len(c.get("base") or ""),
+            -(_num(c.get("id")) or 0),
+        ))
+    if not hits:
+        return []
+    if region:
+        regional = [c for c in hits if _course_matches_region(c, region)]
+        if regional:
+            hits = regional
+    exact = [c for c in hits if c.get("base") == base]
+    if exact:
+        hits = exact
+    hits.sort(key=lambda c: -(_num(c.get("id")) or 0))
+    ids: List[int] = []
+    for c in hits:
+        try:
+            cid = int(c["id"])
+        except (TypeError, ValueError, KeyError):
+            continue
+        if cid not in ids:
+            ids.append(cid)
+    return ids
 
 
 def course_id_for(track: str, region: str = "") -> Optional[int]:
     """Numeric course id for a track name, or None.
 
-    ``region`` (the league's own tag: SA / UK / IRE / HK ...) disambiguates
-    the few names that exist in more than one country.
+    ``region`` (the league's own tag: SA / UK_IE / HK / USA ...) disambiguates
+    names that exist in more than one country and keeps "Wolverhampton Eve"
+    from matching a plain "Wolverhampton" query. Duplicate venue ids resolve
+    to the newest id (Wolverhampton 1051, not 357).
     """
-    base = _norm(track)
-    if not base:
-        return None
-    region_key = _norm(region)
-    hits = [c for c in course_index() if c.get("base") == base]
-    if not hits:
-        # fall back to a containment match ("happy valley" in "happy valley hk")
-        hits = [c for c in course_index() if base and base in (c.get("base") or "")]
-    if not hits:
-        return None
-    if len(hits) > 1 and region_key:
-        for c in hits:
-            if region_key and region_key in (c.get("country") or ""):
-                return int(c["id"])
-    return int(hits[0]["id"])
+    ids = _course_ids_for(track, region)
+    return ids[0] if ids else None
 
 
 # ── cache ────────────────────────────────────────────────────────────────────
@@ -381,6 +504,17 @@ def _fetch_json(url: str) -> Optional[Dict[str, Any]]:
         return None
 
 
+def _first(mapping: Any, *keys: str) -> Any:
+    """First present value under any alias (snake_case or camelCase)."""
+    if not isinstance(mapping, dict):
+        return None
+    for key in keys:
+        value = mapping.get(key)
+        if value is not None:
+            return value
+    return None
+
+
 def _parse_meeting(payload: Dict[str, Any], day: str) -> List[Dict[str, Any]]:
     events = payload.get("events") or []
     if not isinstance(events, list):
@@ -392,15 +526,15 @@ def _parse_meeting(payload: Dict[str, Any], day: str) -> List[Dict[str, Any]]:
         results = ev.get("results") or {}
         if not isinstance(results, dict):
             continue
-        finishers = results.get("finisher") or []
-        also_ran = results.get("alsoRan") or []
+        finishers = _first(results, "finisher", "finishers") or []
+        also_ran = _first(results, "also_ran", "alsoRan") or []
         scratches = results.get("scratches") or []
         if not finishers:
             continue  # the race has not run yet
-        race_no = _num(ev.get("eventNo"))
+        race_no = _num(_first(ev, "event_no", "eventNo"))
         if not race_no:
             continue
-        post = ev.get("postTime")
+        post = _first(ev, "post_time", "postTime")
         off_time = ""
         if isinstance(post, str):
             off_time = post.split(" ")[-1][:5] if post else ""
@@ -416,13 +550,15 @@ def _parse_meeting(payload: Dict[str, Any], day: str) -> List[Dict[str, Any]]:
         for fin in finishers:
             if not isinstance(fin, dict):
                 continue
-            name = str(fin.get("runnerName") or "").strip()
+            name = str(_first(fin, "runner_name", "runnerName") or "").strip()
             if not name:
                 continue
-            pos = _num(fin.get("finishPosition"))
-            odds = _num(fin.get("winAmount"))
+            pos = _num(_first(fin, "finish_position", "finishPosition"))
+            odds = _num(_first(fin, "win_amount", "winAmount"))
             runners.append({
-                "number": int(_num(fin.get("programNumber")) or 0),
+                "number": int(
+                    _num(_first(fin, "program_number", "programNumber")) or 0
+                ),
                 "name": name,
                 "position": int(pos) if pos else None,
                 "odds_decimal": odds,
@@ -465,11 +601,17 @@ def _parse_meeting(payload: Dict[str, Any], day: str) -> List[Dict[str, Any]]:
 
 
 def get_results_for_track(track: str, date_iso: str, region: str = "") -> List[Dict[str, Any]]:
-    """Confirmed card rows for a track on a date, with the course named."""
-    meetno = course_id_for(track, region)
-    if not meetno:
-        return []
-    races = fetch_meeting(meetno, date_iso)
+    """Confirmed card rows for a track on a date, with the course named.
+
+    Tries every candidate course id (the catalogue carries older duplicate
+    ids for the same venue, e.g. Wolverhampton 357 and 1051), so a stale id
+    on the archive cannot silence a meeting.
+    """
+    races: List[Dict[str, Any]] = []
+    for meetno in _course_ids_for(track, region):
+        races = fetch_meeting(meetno, date_iso)
+        if races:
+            break
     if not races:
         return []
     name = _display_name(track)

@@ -16,12 +16,15 @@ def _write_jsonl(path, rows):
 
 
 def test_ingest_single_race_and_settle(tmp_path):
+    from datetime import date
+
+    day = date.today().isoformat()
     picks_path = tmp_path / "league_picks.jsonl"
     _write_jsonl(str(picks_path), [
         {
             "user_id": "u1",
             "course": "Doncaster",
-            "date": "2026-11-06",
+            "date": day,
             "race_number": "1",
             "runner_name": "Silver Chariot",
             "runner_number": 3,
@@ -30,7 +33,7 @@ def test_ingest_single_race_and_settle(tmp_path):
         {
             "user_id": "u2",
             "course": "Doncaster",
-            "date": "2026-11-06",
+            "date": day,
             "race_number": "1",
             "runner_name": "Bronze Runner",
             "runner_number": 5,
@@ -39,7 +42,7 @@ def test_ingest_single_race_and_settle(tmp_path):
         {
             "user_id": "u3",
             "course": "Doncaster",
-            "date": "2026-11-06",
+            "date": day,
             "race_number": "1",
             "runner_name": "Unplaced Horse",
             "runner_number": 9,
@@ -50,7 +53,7 @@ def test_ingest_single_race_and_settle(tmp_path):
     result = ingest_single_race(
         data_dir=str(tmp_path),
         course="doncaster",
-        date="2026-11-06",
+        date=day,
         race_number="1",
         winner="Silver Chariot",
         sp=4.5,
