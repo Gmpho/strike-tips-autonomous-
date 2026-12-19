@@ -3,8 +3,9 @@
 OpenSpec (v1.11.0) is the **spec-driven source of truth** for this repo. Every
 feature or behavior change flows through a *change proposal* whose spec deltas
 are reviewed, implemented, and then promoted into the canonical `openspec/specs/`
-store. This keeps the 3-layer racing stack (Cloudflare / Modal / Vercel)
-documented as enforceable `SHALL` requirements instead of tribal knowledge.
+store. This keeps the 3-layer racing stack (Cloudflare edge / Modal backend /
+Cloudflare Pages frontend) documented as enforceable `SHALL` requirements
+instead of tribal knowledge.
 
 > **Rule #1 — the spec is truth.** Before proposing or implementing anything,
 > read `openspec/project.md` (the "Brain"): it describes the architecture,
@@ -19,7 +20,7 @@ openspec/
 ├── project.md                      # The Brain — always read first
 ├── config.yaml                     # OpenSpec schema/config
 ├── specs/                          # CANONICAL, accepted specs (one dir per capability)
-│   └── swarm-researcher/spec.md    #   e.g. promoted after archive
+│   └── swarm-researcher/spec.md    #   e.g. promoted after archive (31 specs as of Dec-2026)
 └── changes/                       # ACTIVE + archived change proposals
     ├── <kebab-name>/              #   an open change (delta)
     │   ├── proposal.md            #     Why / What Changes / Impact
@@ -146,11 +147,28 @@ Lifecycle as actually executed:
 
 ---
 
-## 7. Current state
+## 7. Current state (December 2026)
 
-- **Canonical specs:** `swarm-researcher` (archived & accepted).
-- **Active changes:** `core-value-bet-analyzer` (open — propose/apply pending).
-- Run `openspec list` (or `openspec list --specs`) any time for the live view.
+- **Canonical specs:** **31** capability specs in `openspec/specs/`, including
+  `autonomous-swarm-podcast`, `betfair-form-data`, `core-value-bet-analysis`,
+  `racecard-integrity`, `settlement-accounting`, `settlement-voids`,
+  `swarm-researcher`, `cloudflare-hud-hosting` and `text-to-speech`.
+- **Archived changes:** 18 entries under `openspec/changes/archive/`, including
+  `2026-08-29-add-swarm-researcher`, `2026-08-31-add-betfair-form-data` and
+  `2026-08-31-core-value-bet-analyzer` (both earlier "active" notes were
+  stale).
+- **Open / in-progress changes** still under `openspec/changes/` include
+  `pdf-picks-form-insights` (27/30 tasks), `us-racecard-live-prices` (21/27),
+  `league-race-identity-by-offtime` (18/19), `live-intelligence-surface`
+  (17/42), `decompose-monoliths` (0/30), `predictor-league` (0/21),
+  `supabase-ledger-auth` (6/12), `exotics-textbook` (10/13),
+  `racecard-json-feed` (0/14) and `europe-wave` (6/8), plus several smaller
+  completed-task folders awaiting archive.
+- **Never trust a static list over the CLI** — run `openspec list` (changes) or
+  `openspec list --specs` (canonical specs) for the live view.
+- **Related docs:** [`LEAGUE_SETTLEMENT.md`](LEAGUE_SETTLEMENT.md) for the
+  predictor-league results feed/settlement behavior, and
+  [`ARCHITECTURE.md`](ARCHITECTURE.md) for the current data flows.
 
 ---
 
@@ -176,4 +194,4 @@ openspec archive <name> --yes
 openspec update --force
 ```
 
-*Last updated: 2026-08-29 — OpenSpec v1.11.0.*
+*Last updated: 2026-12-19 — OpenSpec v1.11.0.*

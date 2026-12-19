@@ -6,7 +6,7 @@
 
 A modular, AI-powered betting assistant that identifies value bets in South African horse racing using probability edge analysis and disciplined bankroll management.
 
-**3-Layer Architecture:** Cloudflare edge (always-free) → Modal serverless backend → Cloudflare Pages frontend, with an OKF (On-Device Knowledge) bundle of 15 curated SA racing docs.
+**3-Layer Architecture:** Cloudflare edge (always-free) → Modal serverless backend → Cloudflare Pages frontend, with an OKF (On-Device Knowledge) bundle of 25 curated racing docs (SA tracks, UK/IE/international indexes, conditions, strategies).
 
 ![Python](https://img.shields.io/badge/Python-3.9+-3776AB?logo=python&logoColor=white)
 ![FastAPI](https://img.shields.io/badge/FastAPI-009688?logo=fastapi&logoColor=white)
@@ -25,7 +25,7 @@ A modular, AI-powered betting assistant that identifies value bets in South Afri
 ![Docker](https://img.shields.io/badge/Docker-2496ED?logo=docker&logoColor=white)
 ![Redis](https://img.shields.io/badge/Redis-DC382D?logo=redis&logoColor=white)
 ![Supabase](https://img.shields.io/badge/Supabase-3FCF8E?logo=supabase&logoColor=white)
-![OKF](https://img.shields.io/badge/OKF-15_entries-8B5CF6)
+![OKF](https://img.shields.io/badge/OKF-25_entries-8B5CF6)
 ![ChromaDB](https://img.shields.io/badge/ChromaDB-FF4B4B)
 ![Honcho](https://img.shields.io/badge/Honcho-Memory-8B5CF6)
 ![Playwright](https://img.shields.io/badge/Playwright-2EAD33?logo=playwright&logoColor=white)
@@ -63,6 +63,11 @@ Strike Tips is a "God Mode" betting intelligence system built on a modular archi
 - **📱 Telegram `/dream` Command** - `/dream <track> race <num> - <scenario>` runs custom simulations and returns edge change reports directly to chat
 - **📰 Racing News Feed** - Zero-cost live headlines from BBC Sport, The Guardian & Daily Mirror RSS — polled by the Swarm Researcher, streamed to the HUD over SSE with a lazy image proxy (no API keys)
 - **🐝 Swarm Researcher (All-Region Form Insights)** - Backfills form commentary for every region Betway's Timeform doesn't cover (USA, Japan, South Africa, Australia, NZ, Hong Kong…): free deterministic field blurbs for all runners, web-grounded Groq summaries gated to aiSelections/movers/short-priced (max 6 calls/cycle), persisted to ChromaDB learning memory and surfaced in the HUD with region chips + reliability badges
+- **🎙️ Swarm Podcast** - Autonomous daily multi-region racing podcast (SA + UK + USA, or UK + USA on SA dark days) plus manual episode generation from the HUD; multi-engine scripts (Gemini 3.8 Flash with 2.5 Flash fallback, Gemma 4, Groq), line-by-line studio TTS with automatic device-voice fallback, lookahead pre-buffering and a saved episode library
+- **📄 PDF Picks** - Client-side A4 racecard PDF builder with on-screen KPI preview (NAP / Next Best / Best Exotic), full meeting overview and per-race runner tables, cached Computaform SA/UK + Winning Form enrichment, source-labelled evidence blocks, and download / Web Share export
+- **🎯 Picks — Predictor League** - Google sign-in, one pick per race per punter, locks 5 minutes before the off, today's cards across SA / UK & Ireland / USA / Australia / Hong Kong / Japan, crowd strip ("What others picked"), season record and avatar picker
+- **🏆 Leaderboard** - Public punter board with human and system boards kept separate, Record / Players / Meetings / Formula tabs, qualification (5 settled tips) and 7-day inactivity decay, rolling weekly strike-rate / points highlights, expandable tipster history, and a published scoring formula
+- **🏁 Honest League Settlement** - Confirmed official cards from Raceform (SA) and Offtrackbetting fallback (UK/IE/HK/USA) settle picks without touching the bankroll ledger; partial/unprovable cards never guess a loss and expire honestly after 7 days ([docs](docs/LEAGUE_SETTLEMENT.md))
 - **📡 Live Ops Telemetry** - Dedicated sidebar tab with engine status cards + live activity stream (Swarm Researcher, News RAG, Dreaming Engine, Governor DSI adjustments), fed by 10s hash-first polling + disk-backed cross-container mirror — SSE retired to stop 24/7 billed executions ([docs](docs/LIVE_OPS_TELEMETRY.md))
 - **📊 RaceCard Table Upgrades** - Sortable columns, full-width collapsible insight banners, per-row model Edge column, one-click ⚡ per runner into AI chat, and a live Dream Stress Index chip on the race header
 - **🔒 Security Hardening (2026-09-02)** - Cloudflare Worker fail-closed `isAuthorized` + `ALLOWED_ORIGINS` allowlist + `OPTIONS` preflight, Vercel middleware `100 req/min` rate limiting + `401` kill-switch protection, `BACKEND_API_KEY`/`STRIKE_TIPS_API_KEY` rotation ([docs](docs/RELEASE_2026_09_02_SECURITY_BETFAIR_MOBILE.md))
@@ -73,7 +78,7 @@ Strike Tips is a "God Mode" betting intelligence system built on a modular archi
 
 ## 🏛️ Architecture
 
-## 3-Layer Architecture (v2.1)
+## 3-Layer Architecture (v2.3)
 
 ```
                     ┌─────────────────────────────────────┐
@@ -96,10 +101,11 @@ Strike Tips is a "God Mode" betting intelligence system built on a modular archi
               │                     │    │                            │
                │  ● 16 MCP tools     │    │  ● FastAPI (serve-api)     │
                │  ● 13 REST endpoints│    │  ● Telegram bot            │
-               │  ● OKF knowledge    │    │  ● AI analysis (Gemini)    │
+               │  ● OKF knowledge    │    │  ● AI analysis (multi)     │
                │  ● D1 database      │    │  ● Dream engine (Bayesian) │
                │  ● KV odds cache    │    │  ● DSI Kelly scaling       │
                │  ● Web search tool  │    │  ● ChromaDB memory         │
+               │                     │    │  ● League + Podcast        │
                │                     │    │  ● Odds processing         │
                │                     │    │  ● Context API/WebGPU      │
                └─────────────────────┘    └────────────────────────────┘
@@ -114,14 +120,15 @@ Strike Tips is a "God Mode" betting intelligence system built on a modular archi
 The Cloudflare Worker (`cloudflare_mcp_edge/`) handles all compute-light operations at zero cost:
 
 ### OKF Knowledge Bundle
-15 curated SA racing knowledge files compiled to TypeScript at build time:
+25 curated racing knowledge files compiled to TypeScript at build time:
 
 | Category | Files | Contents |
 |----------|-------|----------|
-| **Tracks** | 7 files | Kenilworth, Durbanville, Fairview, Turffontein, Vaal, Scottsville, Greyville — config, draw bias, punter rules |
+| **Tracks (SA)** | 8 files | Kenilworth, Durbanville, Fairview, Turffontein, Vaal, Scottsville, Greyville + tracks index — config, draw bias, punter rules |
 | **Conditions** | 1 file | Going & track conditions explained |
 | **Strategies** | 5 files | Value betting, Kelly Criterion + exotics pools, construction doctrine, Friday-night case study |
-| **Index** | 2 files | Bundle root + tracks index |
+| **International** | 10 files | UK tracks (Newcastle, Nottingham, Salisbury, Southwell, Wolverhampton + index), Irish tracks (Bellewstown, Clonmel + index), international regions index |
+| **Index** | 1 file | Bundle root |
 
 Search ranks by keyword match (10x title/tags, 5x body, + per-occurrence).
 
@@ -244,6 +251,95 @@ region / swarmInsight / insightSource before set_snapshot → SSE push
 
 ---
 
+## 🎙️ Swarm Podcast
+
+The **Swarm Podcast** sidebar tab (`SwarmPodcastView.tsx`) is an autonomous, multi-engine racing roundtable:
+
+- **Daily autonomous episode** — Modal's scheduled scans (`daily_scan` 05:00 SAST and `value_scan` 09:30 SAST) call `generate_daily_autonomous_podcast()`, which builds a slate from the live snapshot for **SA + UK + USA** (falling back to **UK + USA** on SA dark days, with up to two feature races per region). Generation is idempotent per day (UTC date).
+- **Manual generation** — pick a live race in the HUD and generate an episode from its runners, odds, edges, form, draw, gear and DSI context. Engine options:
+  - **Gemini 3.8 Flash** (`gemini-3.8-flash`, default) with `gemini-2.5-flash` as the safety fallback,
+  - **Gemma 4** (`gemma-4-31b-it`),
+  - **Groq** (`openai/gpt-oss-120b`).
+  The Pages Function `/api/podcast/generate` runs the requested engine and falls back through the live provider chain.
+- **Cast & dialogue** — four persona speakers (`host`, `analyst`, `stats`, `scout`) with names, titles, avatars and voices (`Kore`, `Charon`, `Zephyr`, `Puck`, `Fenrir`), producing a 6–8 turn JSON script with title, headline, summary bullets and dialogue.
+- **Voice playback** — `/api/podcast/synthesize-line` (Pages Function) synthesizes each line to WAV using Gemini `gemini-3.1-flash-tts-preview` with Groq Orpheus fallback and a rate/quota circuit breaker. The player prefetches lines N+1/N+2, caches Blob URLs, and automatically falls back to the device's speech voice if studio TTS is unavailable.
+- **Saved episode library** — autonomous and manual episodes persist to `podcasts.json` on the Modal volume (newest 30 kept), served through `/api/podcast/episodes` with a local-storage cache fallback.
+- **Modal routes** (`core_agent/routes/podcast.py`): `GET /api/podcast/episodes`, `GET /api/podcast/context`, `POST /api/podcast/episodes`, `POST /api/podcast/generate`, `POST /api/podcast/autonomous/run`.
+- **Key files:** `core_agent/services/podcast_service.py`, `core_agent/routes/podcast.py`, `strike-tips-hud/functions/api/podcast/[[route]].ts`, `strike-tips-hud/src/components/SwarmPodcastView.tsx`.
+
+---
+
+## 📄 PDF Picks
+
+The **PDF Picks** sidebar tab (`src/components/pdf-picks/PdfPicksView.tsx`) builds a print-ready A4 racecard PDF per meeting in the browser (jsPDF + jspdf-autotable, loaded on demand):
+
+- **Beta-gated UI** — controlled by the `pdfPicks` flag in `src/lib/beta.ts` (`VITE_BETA_PDF_PICKS`, legacy `VITE_BETA_CLOSER_BOX`; default on). Override per link with `?beta=1` / `?beta=0`; the locked veil is shown when the flag is off. There is no entitlement check in the flag itself — paid access is server-side.
+- **Meeting selector** — lists today's meetings from the HUD snapshot. Selecting one previews NAP / Next Best / Best Exotic KPIs and lets you **Download** or **Share** (Web Share sheet with download fallback), with a racecard filename helper.
+- **PDF contents** — dark full-width banner (meeting, race day, going, edition), rounded KPI card, colour-headed overview table (one row per race), repeated-head detail tables with runners per race, a Form Notes block carrying published commentary verbatim, an evidence block naming the source of every printed figure, and "Page X of Y" footers.
+- **Data endpoints:**
+  - `/api/racing/pdf-enrichment?track=<track>&race_day=YYYY-MM-DD` — cached Computaform SA/UK enrichment plus cached Winning Form sections (`magic_tips`, `money_horses`, `whos_hot`, `wf_predicts`, `jt_combos`) when present. Cache-only for Winning Form; never fetched live from the HUD request.
+  - `/api/racing/exotics` — latest exotic plays from `exotics_latest.json`.
+- **Honesty rules baked into the renderer:** null values print `—` (never a guess), undecodable form codes print exactly as published, insight text names its real source, no bookmaker name appears, and confidence is only the model's own edge/probability.
+- **Key files:** `strike-tips-hud/src/components/pdf-picks/PdfPicksView.tsx`, `src/utils/racecardPdf.ts`, `src/utils/racecardData.ts`, `src/utils/racecardFilename.ts`, `src/utils/racecardPdf.test.ts`, `core_agent/routes/racing.py`.
+
+---
+
+## 🎯 Picks — Predictor League
+
+The **Picks** sidebar tab (`src/components/league/PicksView.tsx`) lets signed-in punters compete on race picks — points only, never money, stakes or bankroll state.
+
+- **Sign-in required** — Google/Supabase session (`Authorization: Bearer <access_token>`). The page only shows the signed-in user's own picks; switching accounts clears the previous data before loading.
+- **One pick per race** — submit a runner from today's card. The backend rejects a second pick for the same race (`409 already-picked`) and enforces the lock (the UI also counts down to lock time).
+- **Lock at 5 minutes before the off** — `lockAt = off_iso − 5 min`; `POST /api/league/picks` rejects submissions at or after that time with `409 locked`.
+- **Regions** — SA, UK & Ireland, USA, Australia, Hong Kong, Japan, plus All regions. The card is fetched for the selected region.
+- **Runner detail** — real form commentary only (`timeForm`; Swarm blurbs are never shown as form), odds, draw, age, weight, days since run, rating, claim, gear.
+- **Crowd strip** — "What others picked" shows public picks per race, clearly separated from your own picks.
+- **Season summary & avatar** — tips, settled, pending, wins, places, points, strike rate, qualification progress (`needed` more settled tips), and an avatar picker (Google avatar, preset emoji/gradient or initials).
+- **Endpoints:** `GET /api/league/races`, `POST /api/league/picks`, `GET /api/league/me`, `POST /api/league/me/avatar`.
+- **Storage:** user picks are appended to `data/league_picks.jsonl` on the Modal volume with write verification and atomic volume commit (a stale container view cannot silently drop a submitted pick).
+- **Key files:** `strike-tips-hud/src/components/league/PicksView.tsx`, `core_agent/routes/league.py`, `core_agent/skills/league/regions.py`.
+
+---
+
+## 🏆 Leaderboard
+
+The **Leaderboard** sidebar tab (`src/components/league/LeaderboardView.tsx`) is a public board fed by `/api/league/board` and `/api/league/formula`:
+
+- **Two separate boards** — the **Human board** (`scope=all`, default) ranks real punters only. System cohorts and the machine account live on the **System board** (`scope=system` / `region` / `tier` / `track`), never mixed into the punter ranking. System rows carry a ledger caveat (`system_record`).
+- **Tabs** — **Record** (ranked board with region/tier/track cohort filters), **Players** (every punter row, ranked punters first and unranked active players visible), **Meetings** (today's cards grouped by meeting), **Formula** (published scoring rules and worked examples).
+- **Qualification & decay** — a punter needs **5 settled tips** (`MIN_TIPS_TO_QUALIFY = 5`) to be ranked; no settled tip in the last **7 days** (`DECAY_DAYS = 7`) decays them off the ranked board. Inactive and unranked rows are shown with explicit labels rather than hidden.
+- **Highlights** — weekly strike-rate gauge and weekly points cards (rolling 7-day window, not a Monday reset), medal ranks for the top 3, and per-player expansion that fetches pick history from `/api/league/tipster/{slug}` and renders `PicksHistoryTable`.
+- **Scoring (published at `/api/league/formula`):**
+  - Top 4 finishers score: 1st = field size + SP bonus, 2nd = half the field, 3rd = a quarter of the field, 4th = an eighth; 5th or worse = 0 but still settled.
+  - Winner SP bonus = `min(40, round(6 × (SP − 1)))`.
+  - Form rating = `50 × (your avg points per tip / site avg)`, clamped 0–100; Value index = `100 × (your avg winning SP / site avg winning SP)`; Strike rate = wins / settled.
+  - 30-day form window; points only — no money or bankroll effect.
+- **Regions** — All regions, South Africa, UK & Ireland, USA, Australia, Hong Kong, Japan, Canada, France, Other.
+- **Endpoints:** `GET /api/league/board`, `GET /api/league/tipster/{slug}`, `GET /api/league/formula`, `GET /api/league/me`.
+- **Key files:** `strike-tips-hud/src/components/league/LeaderboardView.tsx`, `core_agent/routes/league.py`, `core_agent/skills/league/{scoring,rollups}.py`.
+
+---
+
+## 🏁 League Settlement & Offtrackbetting Fallback
+
+League picks settle only from **confirmed official cards** — never from guesses:
+
+```
+Pending pick → backfill official cards → confirmed_results.jsonl → settle / expire
+                  ├─ SA meetings: Raceform
+                  ├─ UK/IE/HK/USA: Offtrackbetting fallback
+                  └─ Operator: POST /api/league/ingest-results
+```
+
+- **Evidence precedence:** dated `confirmed_results.jsonl` cards (Raceform / Offtrackbetting / operator) win; ATR cards are usable only when they prove the top 4; `settled_winners.jsonl` can confirm a win but can never prove a loss.
+- **Settlement rules:** top 4 score; a card that cannot prove 1st–4th leaves the pick pending; non-runners void; unprovable picks (missing or partial card) expire as `expired` after **7 days** (`PICK_EXPIRY_DAYS = 7`). Race identity is resolved by off-time and numbered-card agreement; if a stored off time collides with another race (e.g. Wolverhampton R5–R9 repeating R1–R5), the numbered card that names the picked horse is trusted.
+- **Scheduled backfill:** Modal's `run_odds_monitor` cron (every 5 minutes) piggybacks a 14-day lookback backfill (2 meetings per cycle, pending meetings only) and then settles open picks, committing the volume on change.
+- **OTB caveat (Dec-2026):** the Offtrackbetting parser fixes are deployed and OTB cards fetched from the host work, but **Modal egress receives HTTP 403** from `json.offtrackbetting.com` and the results index (and the live API returns `{}` for past dates). Recovery was completed via host fetch + operator ingest (current production: 0 pending). Future automatic OTB fetching from Modal needs an alternate results source or an accepted-egress proxy (e.g. Cloudflare Worker).
+- **Operator tools:** `POST /api/league/ingest-results` (machine `X-API-KEY`), `python -m core_agent.skills.league.ingest_card`, and `python -m core_agent.skills.league.results_feed --backfill --days 14`.
+- **Full reference:** [`docs/LEAGUE_SETTLEMENT.md`](docs/LEAGUE_SETTLEMENT.md).
+
+---
+
 ## 🚀 Quick Start
 
 ### Option A: Deploy Cloudflare Worker + Pages HUD (Cloud-Native)
@@ -307,38 +403,39 @@ Notes:
 
 ---
 
-### Option B: Deploy on Modal (Serverless)
+### Option C: Deploy on Modal (Serverless)
 
 ```bash
 # 1. Install Modal
 pip install modal
 modal setup
 
-# 2. Deploy
-python deploy_modal.py
+# 2. Deploy main API app (from repo root)
+modal deploy -m core_agent.core.modal_app
 
-# 3. Done! Runs daily at 11 AM automatically
+# 3. Done! Scheduled scans run at 05:00 and 09:30 SAST;
+#    the odds monitor + league settlement piggyback run every 5 min.
 ```
 
+**Volume:** `strike-tips-data` → `/app/data` (plus `strike-tips-browser` for the ATR browser profile).
 **Cost:** ~$0.60/month (well within Modal's free $30 credit)
 
-See [docs/MODAL_README.md](docs/MODAL_README.md) for details.
+See [docs/MODAL_README.md](docs/MODAL_README.md) and [docs/cloud-deploy.md](docs/cloud-deploy.md) for details.
 
 ---
 
-### Option C: Manual Setup (Development)
+### Option D: Manual Setup (Development)
 
 ```bash
 # 1. Clone the repository
 git clone https://github.com/Gmpho/strike-tips-autonomous-.git
 cd strike-tips-autonomous-
 
-# 2. Start Backend
-cd core_agent
+# 2. Start Backend (from repo root)
 python -m venv venv
 source venv/bin/activate  # On Windows: venv\Scripts\activate
 pip install -r requirements.txt
-python api.py
+uvicorn core_agent.api_pkg:app --host 0.0.0.0 --port 8000
 
 # 3. Start Frontend (New terminal)
 cd strike-tips-hud
@@ -363,23 +460,23 @@ nano .env
 ### 3. Test Connection
 
 ```bash
-python scheduler.py test
+# From repo root — one-shot scan
+python3 -m core_agent.core.strike_tips scan
 ```
 
 ### 4. Run Immediate Scan
 
 ```bash
-python scheduler.py scan
+python3 -m core_agent.core.strike_tips scan
 ```
 
-### 5. Start Automated Scheduler
+### 5. Scheduled Scans
 
 ```bash
-# Run daily at 11:00 AM (default)
-python scheduler.py start
-
-# Or specify custom time
-python scheduler.py start --time 10:30
+# Production schedules run on Modal (Africa/Johannesburg):
+#   daily_scan 05:00, value_scan 09:30, usa_scan 18:15 & 00:15,
+#   run_odds_monitor every 5 min (odds + league backfill/settlement)
+modal deploy -m core_agent.core.modal_app
 ```
 
 ---
@@ -468,14 +565,15 @@ Starting Bankroll: **R1,000**
 ### Main Commands
 
 ```bash
+# Run from repo root
 # Daily scan of all tracks
-python strike_tips.py scan
+python3 -m core_agent.core.strike_tips scan
 
 # Analyze specific track
-python strike_tips.py track --track turffontein
+python3 -m core_agent.core.strike_tips track --track turffontein
 
 # Place a bet manually
-python strike_tips.py bet \
+python3 -m core_agent.core.strike_tips bet \
     --track turffontein \
     --race 1 \
     --horse "Horse Name" \
@@ -483,27 +581,20 @@ python strike_tips.py bet \
     --edge 12.5
 
 # Settle a bet
-python strike_tips.py settle --bet-id <bet_id> --won
+python3 -m core_agent.core.strike_tips settle --bet-id <bet_id> --won
 
 # Check bankroll status
-python strike_tips.py status
+python3 -m core_agent.core.strike_tips status
 
 # Generate daily report
-python strike_tips.py report
+python3 -m core_agent.core.strike_tips report
 ```
 
-### Scheduler Commands
+### Automated Schedules
 
-```bash
-# Start automated scheduler
-python scheduler.py start
-
-# Run immediate scan
-python scheduler.py scan
-
-# Test connections
-python scheduler.py test
-```
+Production scans run as Modal crons (`daily_scan` 05:00, `value_scan` 09:30,
+`usa_scan` 18:15 & 00:15 SAST, `run_odds_monitor` every 5 min including league
+backfill/settlement). See [`docs/cloud-deploy.md`](docs/cloud-deploy.md).
 
 ---
 
@@ -560,14 +651,18 @@ element = parser.find_element(soup, "horse_name")
 
 ---
 
-## 📁 Project Structure (June 2026 - v2.1)
+## 📁 Project Structure (Dec 2026 - v2.3)
 
 ```
 core_agent/                                # Modal backend (Python FastAPI)
-├── agents/                               # AI orchestration layer
-│   ├── ai_pydantic.py                    # ModelPipeline + UnifiedOrchestrator
-│   ├── ai_providers.py                   # AI provider routing
-│   └── intent_classifier.py              # Regex-based intent detection
+├── agent/                                # AI runtime
+│   ├── context.py                        # ContextBuilder (WebGPU grounding)
+│   ├── loop.py                           # Telegram router (+/dream cmd)
+│   ├── runner.py                         # Streaming runner
+│   └── providers/                        # TaskRouter, Groq, Gemini, Ollama
+├── agents/                               # Provider registry + workflow helpers
+│   └── ai_providers.py                   # AI provider routing
+├── api_pkg/                              # FastAPI app (api_pkg:app)
 ├── config/                               # Configuration
 │   ├── model_config.py                   # Centralized model config
 │   └── settings.py                       # Bankroll settings
@@ -576,47 +671,59 @@ core_agent/                                # Modal backend (Python FastAPI)
 │   ├── strike_brain.py                   # Central state manager
 │   ├── engine.py                         # Execution engine
 │   ├── adaptive_odds_monitor.py          # Live odds monitoring
-│   └── api.py                            # FastAPI entry point
+│   ├── modal_app.py                      # Modal app, crons, league piggyback
+│   └── telemetry.py                      # Ops telemetry ring buffer
 ├── skills/                               # Domain skills
 │   ├── race_analysis/                    # Value bet engine
 │   ├── bankroll_manager/                 # Bankroll governor (DSI scaling)
 │   ├── dreamer.py                        # Dream engine (Bayesian sims)
-│   ├── parsers/                          # Tab4, PDF scrapers
-│   ├── memory/                           # ChromaDB memory (embedder fix)
+│   ├── parsers/                          # Tab4, Betway, PDF, Offtrackbetting, ATR, Winning Form
+│   ├── memory/                           # ChromaDB + Honcho + curated memory
 │   ├── learning/                         # Learning engine (Beta-Binomial)
+│   ├── league/                           # Predictor League scoring, rollups, settlement, results feed, OTB/region maps
 │   ├── search_service.py                 # DDG search (thread executor)
 │   └── notifications/                    # Telegram bot
+├── services/                             # Business services
+│   └── podcast_service.py                # Swarm Podcast scripts + daily episodes
 ├── tools/                                # MAF tools
-│   └── maf_tool_registry.py             # 17 gambling-free tools (+dream tools)
-├── agent/                                # AI orchestration
-│   ├── context.py                        # ContextBuilder (WebGPU grounding)
-│   └── loop.py                           # Telegram router (+/dream cmd)
+│   └── maf_tool_registry.py             # 24 gambling-free tools (ATR, dreams, leagues, Composio exports)
 ├── routes/                               # API endpoints
 │   ├── agent.py, betting.py, racing.py
+│   ├── podcast.py                        # /api/podcast/* (episodes, context, generate, autonomous)
+│   ├── league.py                         # /api/league/* (board, picks, races, tipster, formula, ingest-results)
+│   └── monitoring.py, dreaming.py, healing.py, tasks.py, telegram_link.py, tts.py
 ├── ollama_configs/                       # 5 racing Modelfiles
-├── tests/                                # Test suite
-│   ├── test_governor.py                  # 5 bankroll tests
-│   └── test_dsi_staking.py              # DSI stress test
-└── requirements.txt
+└── tests/                                # 1,300+ pytest tests (121 files)
+    ├── test_governor.py                  # bankroll tests
+    ├── test_league_settlement.py         # league settlement + expiry
+    ├── test_league_race_identity.py      # off-time collision resolution
+    └── test_offtrackbetting.py           # OTB catalogue + parser
 
 cloudflare_mcp_edge/                      # Cloudflare Worker (always-free edge)
 ├── src/
-│   ├── index.ts                          # Worker entry (REST + MCP, 564 lines)
+│   ├── index.ts                          # Worker entry (REST + MCP)
 │   └── generated/
-│       └── racing-knowledge.ts           # Auto-generated OKF bundle (12 entries)
+│       └── racing-knowledge.ts           # Auto-generated OKF bundle (25 entries)
 ├── knowledge/racing/                     # OKF markdown source
-│   ├── index.md                          # 1 bundle index
+│   ├── index.md                          # Bundle index
 │   ├── conditions/going.md               # Going conditions
-│   ├── strategies/                       # Value betting, Kelly Criterion
-│   └── tracks/                           # 7 SA tracks with real data
+│   ├── strategies/                       # Value betting, Kelly, exotics textbook
+│   ├── tracks/                           # 7 SA tracks + index
+│   ├── tracks-uk/, tracks-ie/, tracks-intl/  # International track indexes
 ├── scripts/build-knowledge.js            # Markdown → TypeScript compiler
 ├── package.json                          # @modelcontextprotocol/sdk v1.29.0
 └── wrangler.jsonc                        # D1 + KV bindings
 
 strike-tips-hud/                          # Vite + React + Three.js frontend (Cloudflare Pages)
-├── src/                                  # UI components
+├── src/
+│   ├── components/
+│   │   ├── league/                       # PicksView, LeaderboardView, PicksHistoryTable, Avatar
+│   │   ├── pdf-picks/                    # PdfPicksView
+│   │   └── SwarmPodcastView.tsx          # Swarm Podcast player
+│   └── utils/                            # racecardData, racecardPdf, racecardFilename
+├── functions/api/                        # Pages Functions (podcast, league proxy)
 ├── middleware.ts                         # Routes API calls: Cloudflare vs Modal
-├── vercel.json                           # SPA rewrites only
+├── public/_redirects, public/_headers    # SPA fallback + COOP/COEP
 └── package.json
 ```
 
@@ -662,20 +769,23 @@ strike = StrikeTips(bankroll_config=custom_config)
 ## 🧪 Testing
 
 ```bash
-# Run all tests (30 tests — governor, DSI staking, exotics, selections, pool legs, auto-bet odds)
-pytest
+# Run full suite (1,300+ tests across core_agent/tests/)
+pytest core_agent/tests/ -q
 
-# Test specific component
-pytest tests/test_governor.py
+# Run a specific component
+pytest core_agent/tests/test_governor.py
+
+# League settlement / OTB / race identity regression suite
+pytest core_agent/tests/test_league_settlement.py core_agent/tests/test_league_race_identity.py core_agent/tests/test_offtrackbetting.py -q
 
 # DSI stress test
-pytest tests/test_dsi_staking.py -v
+pytest core_agent/tests/test_dsi_staking.py -v
 
-# Test inside Docker
-docker exec strike-bot-new pytest core_agent/tests/
+# Test inside Docker (preferred verification gate)
+docker exec strike-bot-new pytest core_agent/tests/ -q
 
-# Test with coverage
-pytest --cov=core_agent --cov-report=term-missing
+# Test with coverage (pytest-cov may not be installed in the container)
+pytest core_agent/tests/ --cov=core_agent --cov-report=term-missing
 ```
 
 ---
@@ -745,7 +855,9 @@ Betting tips and data stay free forever; the project is community-funded
 | [`docs/AGENTS.md`](docs/AGENTS.md) | Agent coding guidelines, build commands, project structure |
 | [`docs/MCP_INTEGRATION_GUIDE.md`](docs/MCP_INTEGRATION_GUIDE.md) | MCP protocol, n8n integration, Claude Desktop setup |
 | [`docs/MODAL_README.md`](docs/MODAL_README.md) | Modal serverless deployment |
-| [`docs/MODAL_README.md`](docs/MODAL_README.md) | Modal serverless deployment |
+| [`docs/cloud-deploy.md`](docs/cloud-deploy.md) | Cloud deployment architecture, schedules, volumes, OTB caveat |
+| [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | System architecture, data flows, league/podcast/PDF surfaces |
+| [`docs/LEAGUE_SETTLEMENT.md`](docs/LEAGUE_SETTLEMENT.md) | Predictor League results feed, OTB fallback, settlement & expiry rules |
 | [`docs/PRIVACY.md`](docs/PRIVACY.md) | Privacy policy |
 | [`docs/TERMS.md`](docs/TERMS.md) | Terms of service |
 | [`docs/DISCLAIMER.md`](docs/DISCLAIMER.md) | Legal disclaimer |

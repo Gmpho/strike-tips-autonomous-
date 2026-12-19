@@ -1,4 +1,4 @@
-# Strike Tips - Architecture Documentation (v2.0 - April 2026)
+# Strike Tips - Architecture Documentation (v2.3 - December 2026)
 
 ## System Overview
 
@@ -19,14 +19,14 @@ Strike Tips is built on a modular skill-based architecture inspired by agent sys
   }
 }%%
 graph TB
-    subgraph TITLE["🏇 STRIKE TIPS SYSTEM v2.0 — core_agent/"]
+    subgraph TITLE["🏇 STRIKE TIPS SYSTEM v2.3 — core_agent/"]
         direction LR
     end
     style TITLE fill:#1E3A5F,stroke:#2563EB,stroke-width:3px,color:#FFD700,font-size:16px
 
     %% ─── FRONTEND ───
     subgraph FE["🎨 Frontend Layer"]
-        HUD["Web HUD<br/>(Vite/Vanilla TS)<br/>Port: 5173"]
+        HUD["Web HUD<br/>(Vite + React 19 + Three.js)<br/>Cloudflare Pages"]
     end
     style FE fill:#1E3A5F,stroke:#3B82F6,stroke-width:2px,color:#DBEAFE
 
@@ -36,9 +36,11 @@ graph TB
         MP["🤖 ModelPipeline"]
         INTENT["⚡ IntentClassifier<br/>(Regex ~0ms)"]
         ORCH["🔀 UnifiedOrchestrator"]
+        POD["🎙️ Swarm Podcast<br/>(PodcastService)"]
         SB --- MP
         MP --- INTENT
         MP --- ORCH
+        MP --- POD
     end
     style BE fill:#064E3B,stroke:#10B981,stroke-width:2px,color:#D1FAE5
 
@@ -46,10 +48,11 @@ graph TB
     subgraph SKILLS["🧩 Domain Skills"]
         RA["🏇 Race Analysis<br/>• Value Engine<br/>• Kelly Staking<br/>• Form Analysis"]
         BGOV["💰 Bankroll Governor<br/>• Max 5% Rule<br/>• Daily Loss Limits<br/>• P&L Tracking"]
+        LEAGUE["🏆 Predictor League<br/>• Scoring / Rollups<br/>• Picks & Lock Window<br/>• Settlement"]
         NOTIF["📱 Notifications<br/>• Daily Tips<br/>• Bet Alerts<br/>• Results"]
     end
     style SKILLS fill:#4C1D95,stroke:#8B5CF6,stroke-width:2px,color:#EDE9FE
-    ORCH --> RA & BGOV & NOTIF
+    ORCH --> RA & BGOV & LEAGUE & NOTIF
 
     %% ─── FALLBACK CHAIN ───
     subgraph FALLBACK["⬇️ LLM Fallback Chain"]
@@ -76,9 +79,11 @@ graph TB
         PARSER["🔧 Adaptive Parser<br/>(Self-Healing)"]
         ODMON["👁️ Live Odds Monitor<br/>(Playwright)"]
         PDF["📑 PDF Harvester<br/>(Form Guides)"]
+        FEED["📊 Results Feeds<br/>Raceform / OTB / ATR"]
     end
     style DATA fill:#1F2937,stroke:#6B7280,stroke-width:2px,color:#F3F4F6
     SB --> TAB & PARSER & ODMON & PDF
+    LEAGUE --> FEED
 
     %% ─── BACKGROUND ───
     subgraph BG["⏰ Background Processes"]
@@ -87,10 +92,12 @@ graph TB
         SEARCH["🔍 Web Search<br/>(DuckDuckGo)"]
         LEARN["📊 Learning Engine<br/>(Bayesian)"]
         RESULT["✅ Result Tracker<br/>(Auto-Settle)"]
+        PODCRON["🎙️ Daily Podcast<br/>(05:00 + 09:30 SAST)"]
     end
     style BG fill:#374151,stroke:#9CA3AF,stroke-width:2px,color:#F9FAFB
     HEART --> DREAM --> SEARCH
     ORCH --> LEARN & RESULT
+    POD --> PODCRON
 
     %% ─── EXTERNAL ───
     subgraph EXT["🌐 External Services"]
@@ -222,14 +229,12 @@ HARD_LIMITS = {
 ### Model Pipeline (AI Agents)
 
 ```
-core_agent/agents/
-├── ai_pydantic.py         # UnifiedOrchestrator + ModelPipeline
-├── ai_providers.py       # AI provider routing
-├── intent_classifier.py  # Regex-based intent detection
-└── specialists/          # Specialist agents
-    ├── analyst_agent.py
-    ├── scanner_agent.py
-    └── bankroll_agent.py
+core_agent/agent/
+├── context.py            # ContextBuilder (snapshot + memory grounding)
+├── loop.py               # Telegram / chat routing
+├── runner.py             # Streaming response runner
+├── session.py            # Session state
+└── providers/            # TaskRouter + Groq / Gemini / Ollama adapters
 ```
 
 **Model Specialties:**
@@ -267,8 +272,8 @@ graph LR
     classDef notify fill:#78350F,stroke:#F59E0B,stroke-width:2px,color:#FEF3C7
     classDef parse fill:#1F2937,stroke:#6B7280,stroke-width:2px,color:#F3F4F6
 
-    SCHED["Scheduler<br/>(11:00)"]
-    SCRAPER["Scraper<br/>(TAB4Racing)"]
+    SCHED["Scheduler<br/>(05:00 & 09:30 SAST)"]
+    SCRAPER["Scraper<br/>(TAB4Racing / Betway)"]
     ANALYZER["Analyzer<br/>(Value Engine)"]
     TG["Telegram<br/>(Notify)"]
     PARSE["HTML Parse"]
@@ -284,6 +289,12 @@ graph LR
     class PARSE parse
     class FORM parse
 ```
+
+> Modal schedules (Africa/Johannesburg): `daily_scan` 05:00, `value_scan`
+> 09:30, `usa_scan` 18:15 & 00:15, `run_odds_monitor` every 5 minutes (also
+> carries the league backfill/settlement tick). `europe_scan` is manual-only.
+> The autonomous Swarm Podcast is generated from `daily_scan` and `value_scan`
+> (idempotent per UTC day).
 
 ### Bet Placement Flow
 
@@ -360,6 +371,86 @@ graph TD
     class MEMORY fallback
 ```
 
+### League Picks, Results & Settlement Flow
+
+```mermaid
+graph LR
+    classDef user fill:#1E3A5F,stroke:#3B82F6,stroke-width:2px,color:#DBEAFE
+    classDef feed fill:#064E3B,stroke:#10B981,stroke-width:2px,color:#D1FAE5
+    classDef store fill:#164E63,stroke:#06B6D4,stroke-width:2px,color:#CFFAFE
+    classDef board fill:#4C1D95,stroke:#8B5CF6,stroke-width:2px,color:#EDE9FE
+    classDef warn fill:#78350F,stroke:#F59E0B,stroke-width:2px,color:#FEF3C7
+
+    PUNTER["Punter (Supabase JWT)<br/>PicksView.tsx"]
+    API["POST /api/league/picks<br/>one pick/race · locks off−5min"]
+    PICKLOG["data/league_picks.jsonl"]
+    BACKFILL["run_odds_monitor cron<br/>backfill_missing_results(14d, 2)"]
+    FEEDS["Raceform (SA)<br/>OTB (UK/IE/HK/USA)<br/>ATR card evidence"]
+    CONFIRMED["confirmed_results.jsonl<br/>(append-only, idempotent)"]
+    SETTLE["settle_open_picks()<br/>score top 4 · non-runner void<br/>expire unprovable after 7d"]
+    BOARD["/api/league/board<br/>LeaderboardView.tsx"]
+    OTB["OTB caveat: Modal egress 403<br/>host fetch + operator ingest"]
+
+    PUNTER --> API --> PICKLOG
+    BACKFILL --> FEEDS --> CONFIRMED --> SETTLE
+    SETTLE --> PICKLOG --> BOARD
+    FEEDS -. "automatic fetch blocked" .-> OTB
+    class PUNTER user
+    class API user
+    class PICKLOG store
+    class CONFIRMED store
+    class BACKFILL feed
+    class FEEDS feed
+    class SETTLE feed
+    class BOARD board
+    class OTB warn
+```
+
+Key rules (full detail in [`LEAGUE_SETTLEMENT.md`](LEAGUE_SETTLEMENT.md)):
+
+- **No guessed results.** Only confirmed official cards settle picks; a
+  winner-only archive can confirm a win but never a loss; a partial card that
+  cannot prove the top 4 leaves the pick pending.
+- **Honest expiry.** Picks with missing or unprovable evidence expire as
+  `expired` (`void=true`, 0 points) after `PICK_EXPIRY_DAYS = 7`.
+- **Race identity.** Settlement resolves by numbered/off-time card agreement;
+  a numbered card that holds the picked horse is trusted even when a stored
+  off time collides with another race (Wolverhampton R5–R9 Dec-2026).
+- **Volume freshness.** The scheduled tick reads the latest volume copy,
+  writes atomically and commits only when something settled.
+
+### Swarm Podcast, PDF Picks & Leaderboard Surfaces
+
+```
+SwarmPodcastView.tsx ──► /api/podcast/{episodes,generate,context}
+        │  (Pages Function: /api/podcast/synthesize-line, generate fallback)
+        ▼
+podcast_service.py ── Gemini 3.8 Flash / Gemma 4 / Groq scripts
+        │              Gemini 3.1 Flash TTS → Groq Orpheus fallback
+        ▼
+data/podcasts.json (Modal volume, latest 30)
+
+PdfPicksView.tsx ──► /api/racing/pdf-enrichment (cache-only Winning Form)
+        │              /api/racing/exotics (latest plays)
+        ▼
+jsPDF A4 racecard built client-side (download / Web Share)
+
+LeaderboardView.tsx ──► /api/league/board
+        │                /api/league/tipster/{slug}
+        │                /api/league/formula
+        ▼
+Human board vs System board (never mixed) · 5-tip qualification
+7-day inactivity decay · Record/Players/Meetings/Formula tabs
+```
+
+- **Podcast:** autonomous daily episode (SA+UK+USA; UK+USA on SA dark days)
+  triggered from `daily_scan` and `value_scan`; engine selector in UI;
+  line-by-line TTS with device-voice fallback; local-storage episode cache.
+- **PDF Picks:** beta-gated (`pdfPicks`, env `VITE_BETA_PDF_PICKS`, `?beta=1/0`),
+  null values print `—`, sources named honestly, no bookmaker names.
+- **Leaderboard:** public; `MIN_TIPS_TO_QUALIFY = 5`, `DECAY_DAYS = 7`,
+  top-4 scoring (1st = field size + SP bonus, then ½/¼/⅛), points only.
+
 ---
 
 ## Configuration System
@@ -369,22 +460,25 @@ graph TD
 ```python
 # core_agent/config/model_config.py
 class ModelConfig:
-    """All model assignments driven by .env"""
-    
-    # Orchestrator (Groq free tier)
-    ORCHESTRATOR = os.getenv("MODEL_ORCHESTRATOR", "local:llama3.2:1b")
-    
-    # Local models (Ollama)
-    REASONER = os.getenv("MODEL_REASONER", "ds_racing")
-    SCRAPER = os.getenv("MODEL_SCRAPER", "racing_qwen")
-    FUNC_CALL = os.getenv("MODEL_FUNC_CALL", "func_gemma")
-    THINKING = os.getenv("MODEL_THINKING", "lfm_racing")
-    
-    # Embedding model (Ollama local, used by ChromaDB)
+    """Production model assignments (December 2026)"""
+
+    # Ollama host + embedder (ChromaDB; falls back to Gemini when down)
+    OLLAMA_BASE_URL = os.getenv("OLLAMA_HOST", "https://gmpho--strike-tips-ollama-cloud-ollama.modal.run")
     EMBEDDER = os.getenv("MODEL_EMBEDDER", "embeddinggemma:300m")
-    
-    # Cloud fallbacks
-    CLOUD_FALLBACK = os.getenv("MODEL_CLOUD_FALLBACK", "kimi-k2.5:cloud")
+
+    # Gemini cloud chain
+    PARALLEL = "gemini-2.5-flash"
+    CLOUD_FALLBACK = "gemini-2.5-flash"
+    GEMINI_CHAIN = ["gemini-2.5-flash", "gemini-2.0-flash"]
+
+    # Groq (live-verified IDs; Llama/DeepSeek retired)
+    ORCHESTRATOR = "openai/gpt-oss-120b"   # tool calling + reasoning
+    GROQ_FAST = "openai/gpt-oss-20b"       # fast reads
+    GROQ_REASONER = "openai/gpt-oss-120b"  # edge math
+
+    # Podcast model IDs live in podcast_service.py + Pages Function:
+    # gemini-3.8-flash (fallback gemini-2.5-flash), gemma-4-31b-it,
+    # openai/gpt-oss-120b, TTS gemini-3.1-flash-tts-preview + Groq Orpheus
 ```
 
 ### Bankroll Configuration
@@ -428,7 +522,15 @@ data/
 ├── bet_history.json          # All bets (open and settled)
 ├── parser_config.json        # Selector success rates
 ├── market_snapshot_latest.json # Live odds snapshot
-└── daily_scan_YYYY-MM-DD.json # Historical scan results
+├── daily_scan_YYYY-MM-DD.json # Historical scan results
+├── league_picks.jsonl        # Predictor League user picks (pending/settled/void)
+├── confirmed_results.jsonl   # Official confirmed cards (Raceform / Offtrackbetting / operator)
+├── settled_winners.jsonl     # Winner-only archive written by result_tracker
+├── atr_results_snapshot.json # Rolling ATR results card (fallback evidence)
+├── exotics_latest.json       # Latest computed exotic plays (PDF Picks reads this)
+├── podcasts.json             # Saved Swarm Podcast episodes (newest 30)
+├── pdf_cache/                # Computaform + cached Winning Form enrichment
+└── otb_results_cache.json    # Offtrackbetting card cache (7-day keep)
 ```
 
 > Ledger future: Supabase Postgres mirrors this JSON state (Oct-2026 —
@@ -468,7 +570,8 @@ data/
 - User data stored locally + optionally in ChromaDB Cloud
 - ChromaDB Cloud for persistent memory (requires CHROMA_API_KEY)
 - Embedding models: Ollama local (embeddinggemma:300m) → Gemini cloud fallback → ChromaDB default
-- No external APIs except Telegram/Groq/Gemini/ChromaDB Cloud
+- External calls include Telegram, AI providers (Gemini/Groq/Ollama), ChromaDB Cloud,
+  racing data sources (Betway, TAB4Racing, ATR, Raceform, Offtrackbetting) and Supabase auth/ledger
 
 ### Betting Safety
 - Hard-coded limits (5% max, 20% daily loss)
@@ -596,8 +699,9 @@ and money-path failures at warning).
 | 1.0 | March 2024 | Initial release |
 | 2.0 | April 2026 | Refactored to core_agent/, removed Pydantic AI, added Docker 3-container setup |
 | 2.2 | July 2026 | Added WebGPU context hydration (/api/agent/context), Bayesian Prior Decays (Option A), DSI Kelly Sizing checks, and FastMCP dreaming tools |
+| 2.3 | December 2026 | Added Predictor League (picks, public leaderboard, scoring/rollups, honest settlement + 7-day expiry), Raceform/Offtrackbetting results feed with modal egress 403 caveat, Swarm Podcast (autonomous daily episodes + TTS), PDF Picks (enriched client-side racecards), USA scan cron and Cloudflare Pages hosting |
 
 ---
 
-*Architecture Version: 2.2*
-*Last Updated: July 2026*
+*Architecture Version: 2.3*
+*Last Updated: December 2026*

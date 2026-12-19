@@ -1,80 +1,94 @@
-# Cloud Deploy — Strike Tips Racing Bot (June 2026)
+# Cloud Deploy — Strike Tips Racing Bot (December 2026)
 
-## Architecture (v3 — Standalone Ollama Cloud)
+## Architecture (v4 — Modal primary · Cloudflare Pages frontend)
 
 ```
-┌─────────────────────────────────────────────────────────────────────┐
-│                        Modal Cloud (strike-tips-racing)              │
-│                                                                     │
-│  ┌─────────────────────────────────────────────────────────────┐   │
-│  │  serve_api (FastAPI + MessageBus + AgentLoop)                 │   │
-│  │                                                               │   │
-│  │  ┌──────────┐   ┌───────────┐   ┌──────────────────┐        │   │
-│  │  │ openai.py │──▶│ MessageBus│──▶│ AgentLoop         │        │   │
-│  │  │ (API)     │   │ (queue)   │   │ → ContextBuilder   │        │   │
-│  │  └──────────┘   └───────────┘   │ → TaskRouter       │        │   │
-│  │                                 │ → AgentRunner      │        │   │
-│  │  ┌──────────┐                   └──────────────────┘        │   │
-│  │  │Telegram  │────▶ MessageBus                                │   │
-│  │  │Webhook   │                                                │   │
-│  │  └──────────┘                                                │   │
-│  └─────────────────────────────────────────────────────────────┘   │
-│         │                                  │                        │
-│         ▼                                  ▼                        │
-│  ┌─────────────────────┐     ┌──────────────────────────────────┐  │
-│  │ Ollama Cloud Server  │     │ GroqProvider (INVALID API KEY)   │  │
-│  │ (standalone)         │     │ GeminiProvider (429 rate-limited)│  │
-│  │ gmpho--strike-tips-  │     │ → both fail → fallback to       │  │
-│  │ ollama-cloud-ollama  │     │   Ollama cloud                  │  │
-│  │ .modal.run           │     └──────────────────────────────────┘  │
-│  │                      │                                          │
-│  │ Models baked in:     │                                          │
-│  │  • functiongemma:270m│                                          │
-│  │  • qwen3.5:0.8b     │                                          │
-│  │  • embeddinggemma:   │                                          │
-│  │    300m              │                                          │
-│  └─────────────────────┘                                          │
-│                                                                     │
-│  ┌─────────────────────────────────────────────────────────────┐   │
-│  │  Data Volume (strike-tips-data) → /app/data                  │   │
-│  │  • market_snapshot_latest.json (1.1MB)                       │   │
-│  │  • atr_movers_snapshot.json (136KB)                          │   │
-│  │  • atr_predictor_snapshot.json (11KB)                        │   │
-│  │  • atr_results_snapshot.json (418KB)                         │   │
-│  └─────────────────────────────────────────────────────────────┘   │
-└─────────────────────────────────────────────────────────────────────┘
-         │
-         ▼
-┌──────────────────────────────────────────────────────────────────────┐
-│  Vercel Frontend (strike-tips-hud.vercel.app)                        │
-│  • Proxies /api/* and /v1/* → Modal                                 │
-│  • Rewrites configured in vercel.json                                │
-└──────────────────────────────────────────────────────────────────────┘
+┌─────────────────────────────────────────────────────────────────────────┐
+│  Cloudflare Pages — strike-tips-hud.pages.dev                           │
+│  Vite + React 19 + Three.js + Tailwind 4                                │
+│  • Pages Functions (/api/podcast/*, /api/chat, /api/live, /api/search)  │
+│  • middleware.ts routes API calls: Cloudflare Worker vs Modal          │
+│  • public/_redirects (SPA fallback) + public/_headers (COOP/COEP)      │
+└───────────────┬───────────────────────────────────────┬─────────────────┘
+                │ /api/health, /api/knowledge/*,         │ /api/agent, /api/league/*,
+                │ /api/racing/form/*, /mcp               │ /api/podcast/*, /v1/*, ...
+                ▼                                        ▼
+┌───────────────────────────────┐      ┌──────────────────────────────────┐
+│ Cloudflare Worker (free)      │      │ Modal — strike-tips-racing       │
+│ striketips-mcp.gmphorg379.    │      │  serve_api (FastAPI + Telegram)  │
+│ workers.dev                   │      │  schedules + odds monitor        │
+│ • 16 MCP tools                │      │  • daily_scan 05:00 SAST         │
+│ • OKF bundle (25 docs)        │      │  • value_scan 09:30 SAST         │
+│ • D1 + KV odds cache          │      │  • usa_scan 18:15 & 00:15 SAST   │
+│ • 13 REST endpoints           │      │  • run_odds_monitor */5 min      │
+└───────────────────────────────┘      │    (odds + league backfill/settle│
+                                       │     + podcast heartbeat)         │
+                                       │  Volume strike-tips-data /app/data│
+                                       │  Volume strike-tips-browser       │
+                                       └──────────────────────────────────┘
+                                                        │
+                                                        ▼
+                                       ┌──────────────────────────────────┐
+                                       │ Modal — strike-tips-ollama-cloud │
+                                       │ gmpho--strike-tips-ollama-cloud- │
+                                       │ ollama.modal.run                 │
+                                       │ functiongemma:270m, qwen3.5:0.8b,│
+                                       │ embeddinggemma:300m              │
+                                       └──────────────────────────────────┘
 ```
 
-## Two Modal Apps
+> Vercel is retired (its config was deleted Nov-2026). Production frontend is
+> Cloudflare Pages; the old Vercel URL is kept paused only as a fallback.
 
-### App 1: `strike-tips-racing` (Main API)
+---
 
-| Entry Point | Type | Description |
-|-------------|------|-------------|
-| `serve_api` | `@modal.asgi_app()` | FastAPI + MessageBus + AgentLoop + TaskRouter |
-| `register_webhook` | `@app.function()` | Register Telegram webhook URL |
-| `daily_scan` | `@app.function(schedule=...)` | Scheduled scan at 05:00 SAST |
-| `run_scan` | `@app.function()` | One-shot manual scan |
-| `run_odds_monitor` | `@app.function()` | Continuous odds monitoring (12h) |
+## Modal App 1: `strike-tips-racing` (Main API + cron)
 
-**Image**: Built from `Dockerfile` (no Ollama installed)
-**Secrets**: `strike-tips-secrets`, `strike-tips-api-key`
-**Volume**: `strike-tips-data` → `/app/data`
-**Env**: `OLLAMA_HOST=https://gmpho--strike-tips-ollama-cloud-ollama.modal.run`
+| Entry Point | Type | Schedule / Trigger | Description |
+|-------------|------|--------------------|-------------|
+| `serve_api` | `@modal.asgi_app()` | Always-on (scales to zero, 60s window) | FastAPI app (all routes), Telegram webhook, `/v1/*`, OpenAI-compatible chat |
+| `daily_scan` | `@app.function()` | `0 5 * * *` Africa/Johannesburg | Daily scan + autonomous Swarm Podcast |
+| `value_scan` | `@app.function()` | `30 9 * * *` Africa/Johannesburg | Morning live-odds value scan + autonomous podcast retry (idempotent per UTC day) |
+| `usa_scan` | `@app.function()` | `15 18,0 * * *` Africa/Johannesburg | USA evening + late-night wave (analysis only, never stakes) |
+| `run_odds_monitor` | `@app.function()` | `*/5 * * * *` Africa/Johannesburg | Odds sync (05:00–23:00 SAST guard), league backfill (14-day lookback, 2 meetings/cycle), `settle_open_picks`, volume commit, heartbeat |
+| `europe_scan` | `@app.function()` | Manual (schedule disabled for free-tier cron limit) | UK/IRE afternoon-wave scan |
+| `register_webhook` | `@app.function()` | Manual | Set/verify Telegram webhook |
+| `reconcile_ledger` | `@app.function()` | Manual | Compare JSON vs Postgres ledger; Telegram alert on drift |
+| `keep_warm` | `@app.function()` | Manual (or via monitor cadence) | Ping `/v1/health` to avoid cold start |
+| `daily_spend_report` | `@app.function()` | Manual (schedule removed) | Modal spend summary |
 
-Deploy:
+Free-tier constraint: Modal allows 5 crons; the schedules above use all 5, so
+`europe_scan`, `reconcile_ledger`, `keep_warm` and `daily_spend_report` remain
+manual on Modal (Docker scheduler owns 12:30 locally).
+
+**Image**: built from `Dockerfile` (no Ollama installed)
+**Secrets** (shared `secrets` list): `strike-tips-secrets`, `strike-tips-api-key`,
+`strike-tips-search`, `supabase-strike-tips`, `cloudflare-kv`.
+`run_odds_monitor` additionally mounts `cloudflare-mcp` and `strike-cf-kv`.
+Never commit secret values; see `docs/SUPABASE_LEDGER_AUTH.md` for Supabase
+service-key handling (service key stays on Modal only).
+**Volumes**:
+- `strike-tips-data` → `/app/data` (snapshots, picks, confirmed results,
+  podcasts, ledger, caches — see `docs/ARCHITECTURE.md`)
+- `strike-tips-browser` → `/app/browser` (ATR browser profile, separate so a
+  browser run cannot block the data volume reload)
+**Env**: `OLLAMA_HOST=https://gmpho--strike-tips-ollama-cloud-ollama.modal.run`,
+`TELEGRAM_TWA_URL=https://strike-tips-hud.pages.dev`, `SCHEDULER_DISABLE=europe_scan`.
+
+Deploy (from repo root):
+
 ```bash
 modal deploy -m core_agent.core.modal_app
 ```
 
-### App 2: `strike-tips-ollama-cloud` (Standalone Ollama)
+Health check:
+
+```bash
+curl -s https://gmpho--strike-tips-racing-serve-api.modal.run/api/health
+# {"status":"ok"}
+```
+
+### Modal App 2: `strike-tips-ollama-cloud` (Standalone Ollama)
 
 | Detail | Value |
 |--------|-------|
@@ -87,13 +101,16 @@ modal deploy -m core_agent.core.modal_app
 | **OLLAMA_MAX_LOADED_MODELS** | 2 (avoids OOM) |
 
 Startup: non-blocking `subprocess.Popen(["ollama", "serve"])` → immediate return.
-Cold start: ~51s (functiongemma:270m) to 19+ min (qwen3.5:0.8b).
+Cold start: ~51s (`functiongemma:270m`) to 19+ min (`qwen3.5:0.8b`).
 Warm reuse: <10s for subsequent requests.
 
 Deploy:
+
 ```bash
 modal deploy -m core_agent.core.ollama_cloud
 ```
+
+---
 
 ## MessageBus Architecture
 
@@ -120,24 +137,30 @@ modal deploy -m core_agent.core.ollama_cloud
 4. `AgentRunner.run_stream()` → `TaskRouter.stream()` processes:
    - **Phase 0**: `_try_snapshot_answer()` — read JSON snapshot data, format directly, no model call
    - **Phase 0b**: `_detect_specialist()` — map query keywords to specialist Ollama models
-   - **Phase 1**: `_try_cloud_concurrent()` — Groq + Gemini with 5s deadline (both fail)
+   - **Phase 1**: `_try_cloud_concurrent()` — Gemini/Groq chain with short deadline
    - **Phase 2**: functiongemma:270m fallback (tool-capable cloud model)
    - **Phase 3**: Fast offline response for non-tool queries
    - **Phase 4**: Final fallback models (func_gemma, qwen3.5)
 5. Response chunks flow back through MessageBus → subscriber → SSE response
 
-### Key Providers
+### Model Configuration (Dec-2026)
 
-| Provider | Status | Key Issue |
-|----------|--------|-----------|
-| **Groq** | 403 Invalid API Key | Always fails immediately |
-| **Gemini** | 429 Rate Limited | Always fails immediately |
-| **Ollama cloud** (Modal) | Working | All requests fall through here |
-| **Ollama local** (Docker) | Not used on Modal | 5 specialist models: racing_qwen, lfm_racing, func_gemma, racing_llama, ds_racing |
+Centralized in `core_agent/config/model_config.py`:
+
+- **Gemini chain:** `gemini-2.5-flash`, `gemini-2.0-flash` (plus podcast
+  `gemini-3.8-flash` with `gemini-2.5-flash` fallback, Gemma 4
+  `gemma-4-31b-it`, TTS `gemini-3.1-flash-tts-preview`).
+- **Groq:** `openai/gpt-oss-120b` (orchestrator/reasoner), `openai/gpt-oss-20b`
+  (fast reads); TTS fallback `canopylabs/orpheus-v1-english`. Retired
+  Llama/DeepSeek IDs are no longer used.
+- **Ollama cloud/local:** `racing_llama`, `racing_qwen`, `func_gemma`,
+  `lfm_racing`, `ds_racing`; embedder `embeddinggemma:300m`.
+
+---
 
 ## Phase 0: Snapshot Data Access
 
-`TaskRouter._try_snapshot_answer()` reads local JSON snapshot files and formats responses directly — no model call needed. This bypasses all cloud provider failures for common data-retrieval queries.
+`TaskRouter._try_snapshot_answer()` reads local JSON snapshot files and formats responses directly — no model call needed. This bypasses cloud provider failures for common data-retrieval queries.
 
 | Query Pattern | Snapshot File | Format |
 |---------------|---------------|--------|
@@ -171,7 +194,7 @@ _detect_specialist() → keyword → specialist model
     ├─ specialist found → Ollama model override
     │
     ▼
-_try_cloud_concurrent() → Groq + Gemini (5s deadline)
+_try_cloud_concurrent() → Groq + Gemini chain (short deadline)
     │
     ├─ response → return
     │
@@ -189,28 +212,37 @@ _needs_tools?
 qwen3.5:0.8b (final fallback)
 ```
 
-## Cloud Provider Status
+See `docs/PODCAST_VOICE_FORM_CLOUD_MODELS.md` for podcast model routing and
+`docs/LEAGUE_SETTLEMENT.md` for the league results feed and settlement behavior.
 
-| Provider | Key Status | Consequence |
-|----------|-----------|-------------|
-| **Groq** | `GROQ_API_KEY` invalid (403) | All Groq requests fail immediately → removed from concurrent providers or get valid key |
-| **Gemini** | `GEMINI_API_KEY` rate-limited (429) | All Gemini requests fail → same action needed |
+---
 
-Both providers always fail, so all requests fall through to Ollama cloud. The 5s concurrent timeout is only hit on failures; a valid Groq key would return responses in ~1-3s.
+## League Backfill & Settlement (piggybacked on the odds monitor)
 
-## Vercel Frontend
+Every 5-minute `run_odds_monitor` cycle, fully guarded so it never breaks the
+odds sync:
 
-- **URL**: `https://strike-tips-hud.vercel.app`
-- **Rewrites** in `vercel.json`:
-  ```json
-  {
-    "rewrites": [
-      { "source": "/api/:path*", "destination": "https://gmpho--strike-tips-racing-serve-api.modal.run/api/:path*" },
-      { "source": "/v1/:path*", "destination": "https://gmpho--strike-tips-racing-serve-api.modal.run/v1/:path*" }
-    ]
-  }
-  ```
-- **Streaming fix**: Changed `stream: false` → `stream: true` in `AIChat.tsx`
+1. `backfill_missing_results("/app/data", 14, 2)` — fetch official cards for up
+   to 2 meetings per cycle that still have pending picks, looking back **14
+   days** (Raceform for SA; Offtrackbetting fallback for UK/IE/HK/USA).
+2. `settle_open_picks("/app/data")` — settle or expire open picks (7-day
+   `PICK_EXPIRY_DAYS`, never guessed).
+3. `data_volume.commit()` when anything settled, so the API container sees the
+   new state.
+
+**Offtrackbetting caveat (Dec-2026):** the parser is fixed and OTB cards fetched
+from the host network work, but **Modal egress gets HTTP 403** from
+`json.offtrackbetting.com` and `www.offtrackbetting.com/results/` (even with
+`curl_cffi` impersonation); the live API returns `200 {}` for past dates.
+Automatic future Modal-side OTB fetches will miss cards until egress is
+restored or replaced. Workaround: fetch cards from an accepted host and ingest
+them with `POST /api/league/ingest-results` (API key) or the `ingest_card` CLI;
+longer term add an alternate results source or a Cloudflare Worker proxy.
+Recovery completed Dec-2026: 18 OTB cards (Kempton Dec-9, Wolverhampton Dec-14)
+ingested into `confirmed_results.jsonl`; production state **997 picks, 0
+pending**.
+
+---
 
 ## Telegram Webhook
 
@@ -219,6 +251,8 @@ Both providers always fail, so all requests fall through to Ollama cloud. The 5s
 - **Access control**: PIN-based auth (`/auth <PIN>`), checks `is_authorized()`
 - **Flow**: Webhook receives message → creates InboundMessage → publishes to MessageBus → AgentLoop processes → OutboundMessage response → bot sends reply
 - **Timeout**: 180s for long queries (scan, analysis)
+
+---
 
 ## Quick Reference
 
@@ -238,12 +272,14 @@ modal run core_agent.core.modal_app::run_scan
 # Register Telegram webhook
 modal run core_agent.core.modal_app::register_webhook
 
-# Sync data to volume
-python3 sync_data_to_modal.py
+# Manual ledger reconcile (requires RECONCILE_USER_ID)
+modal run core_agent.core.modal_app::reconcile_ledger
 
-# Local testing
+# Local chat
 python3 -m core_agent.core.strike_tips chat
 ```
+
+---
 
 ## Limitations & Notes
 
@@ -251,5 +287,7 @@ python3 -m core_agent.core.strike_tips chat
 - **2 CPU limit**: Modal free tier only 2 CPUs; large models like `qwen3.5:0.8b` are memory-bound, not CPU-bound.
 - **No GPU**: All models run on CPU. Next step: GPU tier for faster inference.
 - **scaledown_window=300**: After deploy, old containers serve for 5min. Use `modal app stop` to kill immediately.
-- **Data volume**: `strike-tips-data` persists snapshots across deploys. Run `sync_data_to_modal.py` to push local data.
-- **Streaming timeout**: 25s `asyncio.wait_for` on bus subscriber prevents hanging past Vercel's 30s limit.
+- **Data volume**: `strike-tips-data` persists snapshots/picks/results/podcasts across deploys. Run `sync_data_to_modal.py` to push local data.
+- **Streaming timeout**: 25s `asyncio.wait_for` on bus subscriber prevents hanging past proxy limits.
+- **Browser volume isolation**: ATR browser profile lives on `strike-tips-browser` so Chromium's open files never block a `strike-tips-data` reload.
+- **Modal egress blocks OTB**: see the League section above.
