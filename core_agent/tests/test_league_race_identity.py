@@ -135,6 +135,53 @@ def test_horse_on_neither_card_stays_pending(tmp_path):
     assert rows[0]["settled"] is False
 
 
+def test_numbered_card_wins_when_its_horse_collides_with_a_different_off_time(tmp_path):
+    """Dec-2026: Wolverhampton R5-R9 repeated R1-R5's off times.
+
+    The stored off time points at R1 — a different race that does not hold
+    the picked horse — while the numbered card (R5) does. The numbered card
+    is the race the pick was placed in and must settle it.
+    """
+    cards = []
+    for race_no, runners in [
+        ("1", [
+            {"name": "Enola Grey", "position": 1, "odds_decimal": 2.0},
+            {"name": "Macau", "position": 2, "odds_decimal": 3.0},
+            {"name": "Star Run", "position": 3, "odds_decimal": 4.0},
+        ]),
+        ("5", [
+            {"name": "Freddie's Star", "position": 1, "odds_decimal": 3.5},
+            {"name": "Azure Zain", "position": 2, "odds_decimal": 2.62},
+            {"name": "Aberama Gold", "position": 3, "odds_decimal": 5.0},
+        ]),
+    ]:
+        cards.append({
+            "date": "2026-12-14",
+            "course": "Wolverhampton",
+            "race_number": race_no,
+            "off_time": "16:30",
+            "off_time_utc": "16:30",
+            "runners": runners,
+            "source": "otb",
+        })
+    _write_jsonl(os.path.join(tmp_path, "confirmed_results.jsonl"), cards)
+    pick = _pick(
+        region="UK_IE", date="2026-12-14", course="Wolverhampton",
+        race_number=5, off_iso="2026-12-14T16:30:00+00:00",
+        runner_name="Azure Zain", runner_number=5,
+        race_id="17607441", dedup_key="17607441|uid-1",
+    )
+    _write_jsonl(os.path.join(tmp_path, "league_picks.jsonl"), [pick])
+
+    stats = settle_open_picks(str(tmp_path), now_iso="2026-12-14T22:00:00+00:00")
+
+    assert stats["settled"] == 1
+    row = _read_jsonl(os.path.join(tmp_path, "league_picks.jsonl"))[0]
+    assert row["settled"] is True
+    assert row["finish_position"] == 2
+    assert row["race_number"] == 5
+
+
 # ── the repair pass ─────────────────────────────────────────────────────────
 
 def test_repair_renumbers_the_pick_and_keeps_the_original(tmp_path):

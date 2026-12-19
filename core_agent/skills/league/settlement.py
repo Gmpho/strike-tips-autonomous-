@@ -586,6 +586,10 @@ def _resolve_pick_race(
     the evidence agrees with it:
 
       * the off-time card holds the picked horse -> that is the race;
+      * the numbered card holds the picked horse -> that is the race, even
+        when the stored off time collides with another race (Dec-2026:
+        Wolverhampton R5-R9 repeated R1-R5's off times, so the time card was
+        a different race while the numbered card named the same horse);
       * the off-time card and the numbered card are the same race -> that one;
       * the numbers disagree and neither card holds the horse -> the race
         identity is in dispute, so NO card may settle this pick. It stays
@@ -603,6 +607,8 @@ def _resolve_pick_race(
         return numbered
     if _card_has_horse(timed, pick):
         return timed
+    if numbered is not None and _card_has_horse(numbered, pick):
+        return numbered
     if numbered is None:
         return timed
     if str(timed.get("race_number") or "") == race:
