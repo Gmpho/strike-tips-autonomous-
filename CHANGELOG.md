@@ -1,5 +1,31 @@
 # Changelog
 
+## 2026-12-19 — Football Beta HUD, Calculators, Racing Timeline, Softmax Lab & RSS Fallback
+
+### ⚽ Football Beta UI (`strike-tips-hud/src/components/football/`)
+- **Split Paid Features navigation:** Kept `Football` (`/football`, `FootballView.tsx`) streamlined to `Today`, `Value`, and `Alerts` + **Enhanced Stats** CTA, while moving deep analytics into a dedicated **Football Stats** view (`/football-stats`, `FootballStatsView.tsx`) inside **Paid Features** (`Sidebar.tsx`, `routes.ts`, `App.tsx`, `tests/routes.test.ts`).
+- **Football Stats (`FootballStatsView.tsx`):** Added `PSL`, `EPL`, `UCL`, and `La Liga` **League Pulse** KPIs, sortable **Extended Table** (`#`, `P`, `SOT`, `SOTA`, `CRN`, `U2.5%`, `GD`, `Pts` + zone indicators), **Half-Time Split** (`First Half` vs `Second Half` with `Combined | Home | Away` venue toggle), and sortable **Discipline & Referees** (`Avg Fouls`, `Avg Y`, `Avg R`, `Total Y`, `Total R`).
+- **Live preview controls:** Added `LiveScoreTicker.tsx` (score ticker, animated goal alerts, Play/Pause), `ClubBadge.tsx` (API-Football logos + SVG crest fallback for `PSL`, `EPL`, `UCL`, `La Liga`), and `OddsButton.tsx` (animated green/red movement arrows across `1X2`, `O/U 2.5`, and `BTTS`).
+- **Match Center Drawer (`MatchCenterDrawer.tsx` & `TacticalLineupPitch.tsx`):** Added `Tracker` (possession bar, Goal Scorers Timeline with `open_play`/`penalty`/`own_goal` + assists, momentum meter), `Stats` (live metrics, **Average Goals Per Period `15'–90'`**, and **Corners & Shots on Target** reference snapshot), `Lineups` (vertical SVG pitch with ratings, yellow/red cards, sub-off badges, Substitutions Log, Starting XI Ratings, bench), and `Head-to-Head`.
+- **Saveable System Presets & KPI Rollups (`FootballView.tsx`):** Added toggleable `BTTS`, `Over 2.5`, `Over 3.5`, `Clean Sheet`, and `H/D/A` outcome filters, 3 built-in + custom `localStorage` presets (`st_football_presets_v1`), and dynamic KPI rollups reconciling live against filtered results.
+- **Sample-data boundary:** Uses `sampleData.ts` honestly until `/api/football/*` mounts behind `beta.ts`.
+
+### 🧮 Client-Side Calculators, Persistence & Predictor Lab (`strike-tips-hud/src/lib/`)
+- **`local-prefs.ts`:** Safe versioned `localStorage` helpers (`st_bet_slip_v1`, `st_football_presets_v1`, `st_predictor_weights_v1`, `st_calc_prefs_v1`).
+- **`betting-calculators.ts` + `BetSlipWidget.tsx`:** Four-tab floating Slip & Calc widget (`Slip`, `Multi/EW` for Singles/Doubles/Trebles/Acca/Yankee/Lucky 15 with Each-Way fraction, `Odds` converter for Decimal/Fractional/American + implied %, and `Dutching` stake splitter with overround % & edge detection). Fixed Yankee/Lucky 15 4-fold flattening (`11` / `15` flat bets).
+- **`prediction-engine.ts` + `SoftmaxLab.tsx` (`PredictorView.tsx`):** Added `AI Picks | Softmax Lab` toggle with 5 factor weight sliders, sharpness slider, Going selector, editable runners (with live race import), and exact `100.0%` probability normalization.
+- **`RaceTimeline.tsx` (`PicksView.tsx`):** Added `By Meeting | Timeline` toggle with proportional SAST (`UTC+2`) multi-track swimlane map, live clock, preview anchors (`Live`, `12:00`, `14:00`, `16:00`, `18:00`), status filters, and jump-to-race navigation.
+
+### 🐍 Python Search Fallback & Football Sources Plan (`core_agent/skills/search_service.py`, `docs/FOOTBALL_SOURCES_PLAN.md`)
+- Ported `simplify_search_query`, stdlib XML `parse_rss_items`, and zero-key `_rss_search` (**Bing Web RSS → Google News UK RSS**) fallback before SA direct-fetch, with unit tests in `core_agent/tests/test_search_rss_fallback.py`.
+- Added `docs/FOOTBALL_SOURCES_PLAN.md` capturing SA-racing-style 3-layer football ingestion plan, verified Betway UK (`301` geo-redirect + `__next_f` + `GetEventsWithMultipleMarkets`) vs Betway ZA and SofaScore (`403` Varnish on cloud egress) probe findings, and local test checklist.
+
+### Docs & OpenSpec
+- Additive updates to `openspec/changes/paid-football-value/{proposal,design,tasks}.md`, `openspec/changes/paid-football-value/specs/paid-football-value/spec.md`, `openspec/project.md`, `docs/FOOTBALL_SOURCES_PLAN.md`, `docs/INTELLIGENCE_HUD_FEATURES.md`, and `docs/SEARCH_CASCADE.md`.
+
+### Verification
+- `compile_applet` + `lint_applet` green; `node --test strike-tips-hud/tests/routes.test.ts` passed (`9/9`); `bun` math smoke test passed (`yankee=11`, `lucky15=15`, `lucky15Stake=300`, `softmaxSum=100`); 4/4 `test_search_rss_fallback.py` assertions passed with stubbed `http_client` (run full Docker `pytest` before merge).
+
 ## 2026-09-02 — Security Hardening, Betfair Enrichment (All Regions) & Mobile HUD Polish
 
 ### 🔒 Security — Cloudflare Worker & Vercel Middleware

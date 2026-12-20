@@ -47,6 +47,8 @@ const RaceSimulatorView = React.lazy(() => import('./components/sidebar/RaceSimu
 const SwarmPodcastView = React.lazy(() => import('./components/SwarmPodcastView').then(m => ({ default: m.SwarmPodcastView })));
 const ExoticsView = React.lazy(() => import('./components/ExoticsView').then(m => ({ default: m.ExoticsView })));
 const PdfPicksView = React.lazy(() => import('./components/pdf-picks/PdfPicksView').then(m => ({ default: m.PdfPicksView })));
+const FootballView = React.lazy(() => import('./components/football/FootballView').then(m => ({ default: m.FootballView })));
+const FootballStatsView = React.lazy(() => import('./components/football/FootballStatsView').then(m => ({ default: m.FootballStatsView })));
 const HowToBetPage = React.lazy(() => import('./components/pages/HowToBetPage').then(m => ({ default: m.HowToBetPage })));
 const FAQPage = React.lazy(() => import('./components/pages/FAQPage').then(m => ({ default: m.FAQPage })));
 const BettingRulesPage = React.lazy(() => import('./components/pages/BettingRulesPage').then(m => ({ default: m.BettingRulesPage })));
@@ -279,6 +281,18 @@ export const App: React.FC = () => {
         return <Suspense key="exotics-view" fallback={<ViewFallback />}><ExoticsView /></Suspense>;
       case 'pdf-picks':
         return <Suspense key="pdf-picks-view" fallback={<ViewFallback />}><PdfPicksView /></Suspense>;
+      case 'football':
+        return (
+          <Suspense key="football-view" fallback={<ViewFallback />}>
+            <FootballView onOpenStats={() => navigate('football-stats')} />
+          </Suspense>
+        );
+      case 'football-stats':
+        return (
+          <Suspense key="football-stats-view" fallback={<ViewFallback />}>
+            <FootballStatsView onOpenLiveMatches={() => navigate('football')} />
+          </Suspense>
+        );
       case 'bankroll':
         return <Suspense key="bankroll-view" fallback={<ViewFallback />}><BankrollView /></Suspense>;
       case 'analytics':

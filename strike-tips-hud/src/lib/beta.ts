@@ -12,7 +12,7 @@
 // secret in here: a flag is a UI gate, never an entitlement check — paid access
 // is decided server-side by an active row in `premium_entitlements`.
 
-export type BetaFlag = 'pdfPicks';
+export type BetaFlag = 'pdfPicks' | 'football';
 
 interface FlagConfig {
   /** Default when no env var and no URL override is present. */
@@ -25,6 +25,7 @@ interface FlagConfig {
 
 const FLAGS: Record<BetaFlag, FlagConfig> = {
   pdfPicks: { default: true, envKey: 'VITE_BETA_PDF_PICKS', legacyEnvKeys: ['VITE_BETA_CLOSER_BOX'] },
+  football: { default: true, envKey: 'VITE_BETA_FOOTBALL' },
 };
 
 const STORAGE_PREFIX = 'strike_beta_';

@@ -85,3 +85,17 @@ Cloudflare Pages HUD --middleware.ts / Pages Functions-->
 ## Workflow
 
 Use `/opsx:explore` (read-only) → `/opsx:propose` (this file's context + change artifacts) → `/opsx:apply` (tasks.md) → `openspec archive --yes`
+
+## Football Beta & Client-Side Tools (Dec-2026)
+
+- **Football Beta UI (`strike-tips-hud/src/components/football/`):** Honesty-labeled sample preview gated under **Paid Features** (`isBetaEnabled('football')`) until `/api/football/*` mounts, split cleanly across two views:
+  - **`Football` (`/football`, `FootballView.tsx`):** `Today`, `Value`, and `Alerts` tabs, `LiveScoreTicker.tsx`, `ClubBadge.tsx`, `OddsButton.tsx`, `MatchCenterDrawer.tsx` (with `15'–90'` Average Goals Per Period + Corners/SOT snapshot), `TacticalLineupPitch.tsx` (ratings, yellow/red cards, substitution log), `BetSlipWidget.tsx`, Saveable Football System Filter Presets, and dynamic KPI rollups.
+  - **`Football Stats` (`/football-stats`, `FootballStatsView.tsx`):** Dedicated deep analytics across `PSL`, `EPL`, `UCL`, and `La Liga` (`League Pulse`, sortable `Extended Table` with `SOT`/`SOTA`/`CRN`/`U2.5%`, `1H`/`2H` `Half-Time Split` records with `Combined | Home | Away`, and sortable `Discipline & Referees`).
+- **Python Football Backend & Ingestion Plan (`core_agent/skills/football/`, `docs/FOOTBALL_SOURCES_PLAN.md`):** Pure Python Dixon-Coles Poisson fair-odds model, Half-Kelly capped at `5%`, alert rule matcher, HMAC-SHA512 Paystack webhook verifier, and fail-closed entitlements (`openspec/changes/paid-football-value/`). Source plan documents SA-racing-style Betway (`betway.co.za` preferred over geo-redirecting `betway.com/gb/en`) + SofaScore (`HTTP 403` Varnish on cloud egress → local/`curl_cffi` push + open cloud fallback) + deferred SoccerShop. Mounting in `api_pkg/__init__.py` remains deferred until explicit sign-off.
+- **Shared Client Math & Persistence (`strike-tips-hud/src/lib/`):**
+  - `local-prefs.ts` — safe versioned `localStorage` helpers (`st_bet_slip_v1`, `st_football_presets_v1`, `st_predictor_weights_v1`, `st_calc_prefs_v1`).
+  - `betting-calculators.ts` — Multi-bet (`Singles`, `Doubles`, `Trebles`, `Accumulator`, `Yankee`, `Lucky 15`) + Each-Way, Decimal/Fractional/American odds converter, and Dutching stake splitter inside `BetSlipWidget.tsx`.
+  - `prediction-engine.ts` — temperature-scaled Softmax engine (`100.0%` guaranteed sum, Going adjustment, `Value`/`Fair`/`Short`/`No Odds`).
+- **Racing & Predictor Extensions:** `RaceTimeline.tsx` (SAST `UTC+2` multi-track swimlane map inside `PicksView.tsx` via `By Meeting | Timeline`) and `SoftmaxLab.tsx` (interactive sliders + Going toggle + live race import inside `PredictorView.tsx` via `AI Picks | Softmax Lab`).
+- **Search Fallback (`core_agent/skills/search_service.py`):** Added `simplify_search_query`, stdlib XML `parse_rss_items`, and zero-key Bing Web RSS → Google News UK RSS fallback (`core_agent/tests/test_search_rss_fallback.py`).
+

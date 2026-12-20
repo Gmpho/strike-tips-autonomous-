@@ -4,6 +4,7 @@ import { motion, AnimatePresence } from 'framer-motion';
 import { useHUD } from '../../hooks/useHUD';
 import { useHorseMeetingIndex } from '../../hooks/useHorseMeetingIndex';
 import { CourseChip } from '../CourseChip';
+import { SoftmaxLab } from './SoftmaxLab';
 import type { Predictor, Runner } from '../../types';
 
 // ─── Confidence badge from prediction text ────────────────────────────────────
@@ -44,6 +45,7 @@ export const PredictorView: React.FC = () => {
   const [searchQuery, setSearchQuery] = useState('');
   const [confidenceFilter, setConfidenceFilter] = useState<'ALL' | 'HIGH' | 'MEDIUM' | 'SPECULATIVE' | 'AI_PICK'>('ALL');
   const [limit, setLimit] = useState(15);
+  const [labMode, setLabMode] = useState<'ai' | 'softmax'>('ai');
 
   const openDetail = (pred: Predictor) => {
     setSelectedPrediction(pred);
@@ -93,20 +95,47 @@ export const PredictorView: React.FC = () => {
             </p>
           </div>
 
-          {/* Expand-all toggle (only when there are predictions) */}
-          {predictions.length > 0 && (
-            <button
-              onClick={() => setExpandAll(v => !v)}
-              className="shrink-0 flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-purple-500/10 border border-purple-500/20 text-purple-400 text-[9px] font-black uppercase tracking-wider hover:bg-purple-500/20 transition-colors"
-            >
-              <BarChart className="w-3 h-3" />
-              {expandAll ? 'Collapse All' : 'Expand All'}
-            </button>
-          )}
+          <div className="flex items-center gap-2 shrink-0 flex-wrap justify-end">
+            <div className="inline-flex items-center p-0.5 rounded-lg bg-theme-secondary border border-theme">
+              <button
+                type="button"
+                onClick={() => setLabMode('ai')}
+                className={`px-2.5 py-1 rounded-md text-[10px] font-bold uppercase tracking-wider transition-colors ${
+                  labMode === 'ai'
+                    ? 'bg-emerald-600 text-white'
+                    : 'text-theme-secondary hover:text-theme-primary'
+                }`}
+              >
+                AI Picks
+              </button>
+              <button
+                type="button"
+                onClick={() => setLabMode('softmax')}
+                className={`px-2.5 py-1 rounded-md text-[10px] font-bold uppercase tracking-wider transition-colors ${
+                  labMode === 'softmax'
+                    ? 'bg-emerald-600 text-white'
+                    : 'text-theme-secondary hover:text-theme-primary'
+                }`}
+              >
+                Softmax Lab
+              </button>
+            </div>
+
+            {/* Expand-all toggle (only when viewing AI predictions) */}
+            {labMode === 'ai' && predictions.length > 0 && (
+              <button
+                onClick={() => setExpandAll(v => !v)}
+                className="shrink-0 flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-purple-500/10 border border-purple-500/20 text-purple-400 text-[9px] font-black uppercase tracking-wider hover:bg-purple-500/20 transition-colors"
+              >
+                <BarChart className="w-3 h-3" />
+                {expandAll ? 'Collapse All' : 'Expand All'}
+              </button>
+            )}
+          </div>
         </div>
 
         {/* Count badges */}
-        {predictions.length > 0 && (
+        {labMode === 'ai' && predictions.length > 0 && (
           <div className="flex items-center gap-2">
             <div className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-purple-500/10 border border-purple-500/20">
               <Sparkles className="w-3 h-3 text-purple-400" />
@@ -121,7 +150,7 @@ export const PredictorView: React.FC = () => {
         )}
 
         {/* Search & Filter Controls */}
-        {predictions.length > 0 && (
+        {labMode === 'ai' && predictions.length > 0 && (
           <div className="space-y-2">
             {/* Search Input */}
             <div className="relative">
@@ -172,7 +201,9 @@ export const PredictorView: React.FC = () => {
       </div>
 
       {/* ── Content ── */}
-      {predictions.length === 0 ? (
+      {labMode === 'softmax' ? (
+        <SoftmaxLab events={Array.isArray(store.events) ? store.events : []} />
+      ) : predictions.length === 0 ? (
         <div className="flex-1 flex flex-col items-center justify-center text-theme-secondary">
           <div className="p-8 rounded-3xl bg-white/5 border border-white/10 flex flex-col items-center gap-4 max-w-xs text-center">
             <Brain className="w-12 h-12 opacity-30" />
@@ -242,7 +273,7 @@ export const PredictorView: React.FC = () => {
       )}
 
       {/* Footer */}
-      {predictions.length > 0 && (
+      {labMode === 'ai' && predictions.length > 0 && (
         <div className="shrink-0 pt-3 border-t border-theme">
           <p className="text-[10px] text-theme-secondary font-semibold">
             Predictions sourced from ATR Intelligence — updated every 30s
@@ -251,7 +282,9 @@ export const PredictorView: React.FC = () => {
       )}
 
       {/* Detail Modal */}
-      <PredictionDetailModal pred={selectedPrediction} runner={selectedPrediction ? runnerFor(selectedPrediction.horse) : undefined} onClose={closeDetail} />
+      {labMode === 'ai' && (
+        <PredictionDetailModal pred={selectedPrediction} runner={selectedPrediction ? runnerFor(selectedPrediction.horse) : undefined} onClose={closeDetail} />
+      )}
     </motion.div>
   );
 };

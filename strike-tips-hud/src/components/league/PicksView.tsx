@@ -8,6 +8,7 @@ import {
 import { useSupabaseSession } from '../../hooks/useSupabaseSession';
 import { apiFetch } from '../../lib/api-fetch';
 import { Avatar, PRESET_STYLES, type AvatarDescriptor } from './Avatar';
+import { RaceTimeline } from './RaceTimeline';
 
 const jsonFetcher = async (url: string) => {
   const r = await apiFetch(url);
@@ -115,6 +116,7 @@ export const PicksView: React.FC = () => {
   const [pickerOpen, setPickerOpen] = useState(false);
   const [savingAvatar, setSavingAvatar] = useState(false);
   const [avatarError, setAvatarError] = useState<string | null>(null);
+  const [viewMode, setViewMode] = useState<'meeting' | 'timeline'>('meeting');
 
   // The signed-in account. Everything below is keyed to this id, so switching
   // Google accounts can never show the previous punter's picks.
@@ -398,22 +400,65 @@ export const PicksView: React.FC = () => {
         )}
 
         <div className="flex items-center justify-between mb-3 flex-wrap gap-2">
-          <h2 className="text-lg font-bold text-white flex items-center gap-2">
-            <Zap className="w-4 h-4 text-yellow-400" /> Today's races
-          </h2>
+          <div className="flex items-center gap-3 flex-wrap">
+            <h2 className="text-lg font-bold text-white flex items-center gap-2">
+              <Zap className="w-4 h-4 text-yellow-400" /> Today's races
+            </h2>
+            <div className="inline-flex items-center p-0.5 rounded-lg bg-slate-800 border border-slate-700">
+              <button
+                type="button"
+                onClick={() => setViewMode('meeting')}
+                className={`px-2.5 py-1 rounded-md text-xs font-semibold transition-colors ${
+                  viewMode === 'meeting'
+                    ? 'bg-emerald-600 text-white'
+                    : 'text-slate-300 hover:text-white'
+                }`}
+              >
+                By Meeting
+              </button>
+              <button
+                type="button"
+                onClick={() => setViewMode('timeline')}
+                className={`px-2.5 py-1 rounded-md text-xs font-semibold transition-colors ${
+                  viewMode === 'timeline'
+                    ? 'bg-emerald-600 text-white'
+                    : 'text-slate-300 hover:text-white'
+                }`}
+              >
+                Timeline
+              </button>
+            </div>
+          </div>
           <div className="text-sm text-slate-400">
             Your picks today: <span className="text-yellow-400 font-bold">{todayCount}</span>
           </div>
         </div>
 
-        {Object.keys(byCourse).length === 0 && (
+        {viewMode === 'timeline' && (
+          <div className="mb-6">
+            <RaceTimeline
+              races={todayRaces}
+              myPicks={myPicks}
+              onJumpToRace={(raceId) => {
+                setViewMode('meeting');
+                setExpanded((prev) => ({ ...prev, [raceId]: true }));
+                window.setTimeout(() => {
+                  const el = document.getElementById(`race-card-${raceId}`);
+                  if (el) el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                }, 60);
+              }}
+            />
+          </div>
+        )}
+
+        {viewMode === 'meeting' && Object.keys(byCourse).length === 0 && (
           <div className="text-center py-12 text-slate-400">
             <Target className="w-10 h-10 mx-auto mb-3 opacity-40" />
             <p>No races found for this region today.</p>
           </div>
         )}
 
-        {Object.entries(byCourse).map(([course, races]) => (
+        {viewMode === 'meeting' && Object.entries(byCourse).map(([course, races]) => (
           <div key={course} className="mb-6">
             <h3 className="text-base font-bold text-white mb-3 flex items-center gap-2">
               <Zap className="w-4 h-4 text-yellow-400" /> {course}
@@ -431,7 +476,7 @@ export const PicksView: React.FC = () => {
                 const others = (race.backers || []).filter(b => b.user_id !== uid);
 
                 return (
-                  <div key={race.race_id} className="bg-slate-800/60 border border-slate-700 rounded-xl overflow-hidden">
+                  <div id={`race-card-${race.race_id}`} key={race.race_id} className="bg-slate-800/60 border border-slate-700 rounded-xl overflow-hidden">
                     <button
                       onClick={() => setExpanded(prev => ({ ...prev, [race.race_id]: !isExpanded }))}
                       className="w-full flex items-center justify-between px-4 py-3 hover:bg-slate-700/40 transition-colors">

@@ -8,8 +8,10 @@ import json
 import logging
 import os
 import re
+import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
+from urllib.parse import quote_plus
 
 from core_agent.core.http_client import get_async_client
 
@@ -52,6 +54,108 @@ async def _fetch(url: str, timeout: int = 5) -> str:
     except Exception:
         pass
     return ""
+
+
+_STOP_WORDS = frozenset({
+    "the", "and", "for", "with", "that", "this", "from", "what", "when", "where",
+    "which", "who", "how", "will", "can", "are", "was", "were", "have", "has",
+    "had", "been", "about", "into", "over", "under", "today", "tomorrow", "yesterday",
+    "latest", "recent", "please", "give", "show", "find", "check", "tell", "me",
+    "january", "february", "march", "april", "may", "june", "july", "august",
+    "september", "october", "november", "december",
+    "jan", "feb", "mar", "apr", "jun", "jul", "aug", "sep", "sept", "oct", "nov", "dec",
+})
+
+_DOMAIN_PRIORITY = frozenset({
+    "racing", "results", "odds", "form", "runner", "runners", "jockey", "trainer",
+    "kenilworth", "greyville", "turffontein", "fairview", "scottsville", "vaal",
+    "durbanville", "ascot", "haydock", "newcastle", "cheltenham", "aintree",
+    "tab4racing", "betway", "betfair", "racecard", "going", "winner", "tips",
+    "tipster", "football", "btts", "psl", "epl", "ucl", "laliga",
+})
+
+
+def simplify_search_query(query: str, max_tokens: int = 7) -> str:
+    """Distill a noisy natural-language query into concise search keywords."""
+    cleaned = re.sub(r"https?://\S+", " ", query or "")
+    cleaned = re.sub(r"\([^)]*\)", " ", cleaned)
+    cleaned = re.sub(r"\b\d{4}-\d{2}-\d{2}\b", " ", cleaned)
+    cleaned = re.sub(r"['’]s\b", "", cleaned)
+    cleaned = re.sub(r"[^a-zA-Z0-9\s-]", " ", cleaned)
+
+    tokens: List[str] = []
+    seen_tok: set = set()
+    for raw in cleaned.split():
+        tok = raw.strip("-").lower()
+        if len(tok) < 2 or tok in _STOP_WORDS or tok in seen_tok:
+            continue
+        seen_tok.add(tok)
+        tokens.append(tok)
+
+    if (len_tokens := len(tokens)) <= max_tokens:
+        return " ".join(tokens)
+    prioritized = [t for t in tokens if t in _DOMAIN_PRIORITY]
+    other = [t for t in tokens if t not in _DOMAIN_PRIORITY]
+    _ = len_tokens
+    return " ".join((prioritized + other)[:max_tokens])
+
+
+def _strip_markup(raw: str) -> str:
+    text = re.sub(r"<[^>]+>", " ", raw or "")
+    text = re.sub(r"&[a-zA-Z0-9#]+;", " ", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def parse_rss_items(xml_text: str, limit: int = 5) -> List[Dict]:
+    """Safely parse RSS 2.0 XML items via stdlib ElementTree."""
+    if not xml_text or "<item" not in xml_text:
+        return []
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError:
+        return []
+
+    out: List[Dict] = []
+    for item in root.findall(".//item"):
+        title = _strip_markup(item.findtext("title") or "")
+        link = (item.findtext("link") or "").strip()
+        desc = _strip_markup(item.findtext("description") or "")
+        if not link or _blocked(link):
+            continue
+        out.append({
+            "title": title,
+            "snippet": desc[:500],
+            "url": link,
+        })
+        if len(out) >= limit:
+            break
+    return out
+
+
+async def _rss_search(query: str, limit: int = 5) -> Tuple[List[Dict], str]:
+    """Zero-key RSS fallback: Bing Web RSS -> Google News UK RSS."""
+    simplified = simplify_search_query(query) or query.strip()
+    if not simplified:
+        return [], ""
+
+    encoded = quote_plus(simplified)
+    feeds = (
+        ("bing_rss", f"https://www.bing.com/search?format=rss&q={encoded}"),
+        ("google_news_rss", f"https://news.google.com/rss/search?hl=en-GB&gl=GB&ceid=GB:en&q={encoded}"),
+    )
+    for source_name, url in feeds:
+        try:
+            client = get_async_client(timeout=6)
+            r = await client.get(url, headers={"Accept": "application/rss+xml,application/xml,text/xml"})
+            if getattr(r, "status_code", 0) != 200:
+                continue
+            xml_text = getattr(r, "text", "") or ""
+            items = parse_rss_items(xml_text, limit=limit)
+            if items:
+                return items, source_name
+        except Exception as e:
+            logger.debug(f"[SEARCH] RSS fallback ({source_name}) failed: {e}")
+    return [], ""
 
 
 # Free-tier monthly budgets (Tavily 1000, Exa ~1400). Tracked in a JSON
@@ -366,6 +470,17 @@ async def search_racing(query: str, limit: int = 5) -> Dict:
             "snippet": item.get("snippet", "")[:500],
             "url": url,
         })
+
+    # 3b. Zero-key RSS fallback (Bing Web RSS -> Google News UK RSS) with query simplification
+    if not results:
+        rss_items, rss_provider = await _rss_search(query, limit=limit)
+        for item in rss_items:
+            if item["url"] not in seen:
+                seen.add(item["url"])
+                results.append(item)
+        if rss_items and rss_provider:
+            provider = rss_provider
+            logger.info(f"[SEARCH] RSS ({rss_provider}): {len(rss_items)} results")
 
     # 4. SA-specific fallback — direct fetch to known SA racing sites
     _is_sa_query = any(kw in query.lower() for kw in ("south africa", "sa ", "sa racing", "tomorrow", "scottsville", "kenilworth", "fairview", "turffontein", "vaal", "greyville", "durbanville"))

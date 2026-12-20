@@ -1,13 +1,14 @@
 import React from 'react';
 import { 
   LayoutDashboard, BrainCircuit, Wallet, Settings, Terminal, 
-  BarChart3, ShieldCheck, Activity, Sparkles, ChevronLeft, ChevronRight,
+  BarChart2, BarChart3, ShieldCheck, Activity, Sparkles, ChevronLeft, ChevronRight,
   TrendingUp, Flag, Ticket, Newspaper, Radar, Radio, Zap, Trophy, Target,
-  User, FileText
+  User, FileText, CircleDot
 } from 'lucide-react';
 import { AgentStatus } from './AgentStatus';
 import { useSupabaseSession } from '../../hooks/useSupabaseSession';
 import { displayName, signInWithGoogle } from '../../lib/supabase-auth';
+import { isBetaEnabled } from '../../lib/beta';
 
 interface SidebarProps {
   activeView: string;
@@ -106,6 +107,13 @@ export const Sidebar: React.FC<SidebarProps> = ({
     { icon: User, label: 'My Profile', id: 'profile' },
   ];
 
+  const paidItems = isBetaEnabled('football')
+    ? [
+        { icon: CircleDot, label: 'Football', id: 'football' },
+        { icon: BarChart2, label: 'Football Stats', id: 'football-stats' },
+      ]
+    : [];
+
   return (
     <nav className="h-full flex flex-col p-4">
       {/* Header & Toggle */}
@@ -174,6 +182,39 @@ export const Sidebar: React.FC<SidebarProps> = ({
             )}
           </button>
         ))}
+
+        {paidItems.length > 0 && (
+          <>
+            <div className={`mt-6 mb-2 px-3 shrink-0 ${isCollapsed ? 'flex justify-center' : ''}`}>
+              {!isCollapsed ? (
+                <p className="text-[9px] font-black text-sky-400 opacity-80 uppercase tracking-widest">Paid Features</p>
+              ) : (
+                <div className="w-4 h-px bg-sky-400/40" />
+              )}
+            </div>
+
+            {paidItems.map((item) => (
+              <button
+                key={item.id}
+                onClick={() => setActiveView(item.id)}
+                title={isCollapsed ? item.label : ""}
+                aria-label={item.label}
+                className={`flex items-center gap-4 px-3 py-2.5 rounded-xl transition-all group shrink-0 ${
+                  activeView === item.id
+                    ? 'text-theme-primary bg-sky-500/20 shadow-[0_0_15px_rgba(14,165,233,0.12)] border border-sky-500/30'
+                    : 'text-theme-secondary hover:text-theme-primary hover:bg-theme-secondary'
+                } ${isCollapsed ? 'justify-center px-0' : ''}`}
+              >
+                <item.icon className={`w-5 h-5 transition-colors ${activeView === item.id ? 'text-sky-400' : 'group-hover:text-sky-400'}`} />
+                {!isCollapsed && (
+                  <span className="text-sm font-bold tracking-wide animate-in fade-in slide-in-from-left-1">
+                    {item.label}
+                  </span>
+                )}
+              </button>
+            ))}
+          </>
+        )}
 
         <div className={`mt-6 mb-2 px-3 shrink-0 ${isCollapsed ? 'flex justify-center' : ''}`}>
           {!isCollapsed ? (

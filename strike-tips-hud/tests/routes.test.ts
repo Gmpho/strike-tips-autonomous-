@@ -56,7 +56,7 @@ describe("viewFromPath", () => {
   });
 
   it("every resolved view is one the app can render", () => {
-    for (const path of ["/logs", "/engine-ops", "/telemetry", "/picks"]) {
+    for (const path of ["/logs", "/engine-ops", "/telemetry", "/picks", "/football", "/football-stats"]) {
       assert.ok(VALID_VIEWS.includes(viewFromPath(path)));
     }
   });
