@@ -27,11 +27,11 @@ import {
   getGoalTypeLabel,
   getGoalTypeShort,
   getPeriodGoals,
-  type FootballMarketKey,
   type GoalType,
   type MatchEvent,
   type OddsFormat,
   type SampleFixture,
+  type SlipMarketKey,
 } from './sampleData';
 
 type DrawerTab = 'tracker' | 'stats' | 'lineups' | 'h2h';
@@ -151,10 +151,10 @@ interface MatchCenterDrawerProps {
   oddsFormat: OddsFormat;
   onClose: () => void;
   onJumpToValue: () => void;
-  isSelectionActive?: (fixtureId: string, marketKey: FootballMarketKey) => boolean;
+  isSelectionActive?: (fixtureId: string, marketKey: SlipMarketKey) => boolean;
   onToggleSelection?: (
     fixture: SampleFixture,
-    marketKey: FootballMarketKey,
+    marketKey: SlipMarketKey,
     marketLabel: string,
     odds: number,
   ) => void;
@@ -850,10 +850,10 @@ export const MatchCenterDrawer: React.FC<MatchCenterDrawerProps> = ({
                   <div className="pt-3 border-t border-theme flex flex-col gap-3">
                     <div className="flex items-baseline justify-between gap-2">
                       <h3 className="text-xs font-semibold text-theme-primary">
-                        Model Fair Markets
+                        Calculated Model Fair Markets
                       </h3>
                       <span className="text-[11px] text-theme-secondary opacity-70">
-                        Dixon-Coles derived
+                        Dixon-Coles (not bookie odds)
                       </span>
                     </div>
                     <ModelFairMarketsPanel
@@ -874,6 +874,19 @@ export const MatchCenterDrawer: React.FC<MatchCenterDrawerProps> = ({
                         awayName={fixture.away.name}
                         oddsFormat={oddsFormat}
                         compact
+                        isOutcomeSelected={(marketId, outcomeLabel) =>
+                          Boolean(isSelectionActive?.(fixture.id, `ext:${marketId}:${outcomeLabel}`))
+                        }
+                        onSelectOutcome={(market, outcome) => {
+                          if (onToggleSelection) {
+                            onToggleSelection(
+                              fixture,
+                              `ext:${market.id}:${outcome.label}`,
+                              `${market.title} · ${outcome.label}`,
+                              outcome.odds,
+                            );
+                          }
+                        }}
                       />
                     </div>
                   </div>

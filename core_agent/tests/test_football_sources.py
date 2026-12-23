@@ -842,6 +842,133 @@ class TestFootballSourceFallbacks(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(counts["bookings"], 1)
         self.assertEqual(counts["corners"], 1)
 
+    def test_market_probabilities_covers_extended_value_markets(self) -> None:
+        from core_agent.skills.football.models import FootballMarket, TeamStrength
+        from core_agent.skills.football.poisson import expected_goals, market_probabilities, score_matrix
+
+        lam_h, lam_a = expected_goals(
+            TeamStrength(attack=1.20, defense=0.95),
+            TeamStrength(attack=1.00, defense=1.10),
+            league_avg_goals=2.7,
+            home_advantage=1.15,
+        )
+        probs = market_probabilities(score_matrix(lam_h, lam_a, rho=-0.05))
+        self.assertAlmostEqual(
+            probs[FootballMarket.DC_1X] + probs[FootballMarket.DC_X2] + probs[FootballMarket.DC_12],
+            2.0,
+            places=2,
+        )
+        self.assertAlmostEqual(
+            probs[FootballMarket.DNB_HOME] + probs[FootballMarket.DNB_AWAY],
+            1.0,
+            places=3,
+        )
+        self.assertAlmostEqual(
+            probs[FootballMarket.OVER_15] + probs[FootballMarket.UNDER_15],
+            1.0,
+            places=3,
+        )
+        self.assertAlmostEqual(
+            probs[FootballMarket.OVER_35] + probs[FootballMarket.UNDER_35],
+            1.0,
+            places=3,
+        )
+        self.assertIn(FootballMarket.HOME_CS, probs)
+        self.assertIn(FootballMarket.AWAY_CS, probs)
+        combo_btts_sum = sum(
+            probs[m]
+            for m in (
+                FootballMarket.HOME_BTTS_Y,
+                FootballMarket.HOME_BTTS_N,
+                FootballMarket.DRAW_BTTS_Y,
+                FootballMarket.DRAW_BTTS_N,
+                FootballMarket.AWAY_BTTS_Y,
+                FootballMarket.AWAY_BTTS_N,
+            )
+        )
+        self.assertAlmostEqual(combo_btts_sum, 1.0, places=3)
+        combo_ou25_sum = sum(
+            probs[m]
+            for m in (
+                FootballMarket.HOME_O25,
+                FootballMarket.HOME_U25,
+                FootballMarket.DRAW_O25,
+                FootballMarket.DRAW_U25,
+                FootballMarket.AWAY_O25,
+                FootballMarket.AWAY_U25,
+            )
+        )
+        self.assertAlmostEqual(combo_ou25_sum, 1.0, places=3)
+
+    def test_parse_global_prices_extracts_extended_markets_and_skips_bookings_or_halves(self) -> None:
+        markets = [
+            {
+                "MarketCName": "double-chance",
+                "Title": "Double Chance",
+                "Outcomes": [
+                    {"BetName": "Aston Villa/Draw", "OddsDecimal": 1.32, "IsActive": True, "IsDisplay": True},
+                    {"BetName": "12", "OddsDecimal": 1.29, "IsActive": True, "IsDisplay": True},
+                    {"BetName": "Draw/Leeds Utd", "OddsDecimal": 1.72, "IsActive": True, "IsDisplay": True},
+                ],
+            },
+            {
+                "MarketCName": "draw-no-bet",
+                "Title": "Draw No Bet",
+                "Outcomes": [
+                    {"BetName": "Aston Villa", "OddsDecimal": 1.52, "IsActive": True, "IsDisplay": True},
+                    {"BetName": "Leeds Utd", "OddsDecimal": 2.45, "IsActive": True, "IsDisplay": True},
+                ],
+            },
+            {
+                "MarketCName": "total-goals",
+                "Title": "Total Goals",
+                "Handicap": 1.5,
+                "Outcomes": [
+                    {"BetName": "Over (1.5)", "OddsDecimal": 1.24, "IsActive": True, "IsDisplay": True},
+                    {"BetName": "Under (1.5)", "OddsDecimal": 3.85, "IsActive": True, "IsDisplay": True},
+                ],
+            },
+            {
+                "MarketCName": "total-bookings",
+                "Title": "Total Bookings",
+                "Handicap": 3.5,
+                "Outcomes": [
+                    {"BetName": "Over (3.5)", "OddsDecimal": 1.55, "IsActive": True, "IsDisplay": True},
+                    {"BetName": "Under (3.5)", "OddsDecimal": 2.25, "IsActive": True, "IsDisplay": True},
+                ],
+            },
+            {
+                "MarketCName": "clean-sheet",
+                "Title": "Aston Villa To Keep A Clean Sheet",
+                "Outcomes": [
+                    {"BetName": "Yes", "OddsDecimal": 2.95, "IsActive": True, "IsDisplay": True},
+                    {"BetName": "No", "OddsDecimal": 1.38, "IsActive": True, "IsDisplay": True},
+                ],
+            },
+            {
+                "MarketCName": "1x2-and-both-teams-to-score",
+                "Title": "1X2 & Both Teams To Score",
+                "Outcomes": [
+                    {"BetName": "Aston Villa & Yes", "OddsDecimal": 3.90, "IsActive": True, "IsDisplay": True},
+                    {"BetName": "Draw & No", "OddsDecimal": 12.0, "IsActive": True, "IsDisplay": True},
+                ],
+            },
+        ]
+        prices = sources._parse_global_prices(markets, home_name="Aston Villa", away_name="Leeds Utd")
+        self.assertEqual(prices["dc_1x"], 1.32)
+        self.assertEqual(prices["dc_12"], 1.29)
+        self.assertEqual(prices["dc_x2"], 1.72)
+        self.assertEqual(prices["dnb_home"], 1.52)
+        self.assertEqual(prices["dnb_away"], 2.45)
+        self.assertEqual(prices["over15"], 1.24)
+        self.assertEqual(prices["under15"], 3.85)
+        self.assertEqual(prices["cs_home"], 2.95)
+        self.assertEqual(prices["btts_1_y"], 3.90)
+        self.assertEqual(prices["btts_x_n"], 12.0)
+        # Total Bookings 3.5 must not pollute full-time goals Over/Under 3.5!
+        self.assertNotIn("over35", prices)
+        self.assertNotIn("under35", prices)
+
 
 if __name__ == "__main__":
     unittest.main()

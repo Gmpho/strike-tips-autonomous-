@@ -6,51 +6,110 @@ import { ModelFairMarketsPanel, UnavailablePropsNote } from './ModelFairMarketsP
 import {
   LEAGUES,
   formatOdds,
-  type FootballMarketKey,
   type OddsFormat,
   type SampleFixture,
+  type SlipMarketKey,
+  type ValueEdgeCategory,
+  type ValueEdgeEntry,
 } from './sampleData';
 
 type QualityFilter = 'calibrated' | 'all';
-type MarketGroupFilter = 'all' | '1x2' | 'goals' | 'btts';
+type MarketGroupFilter = 'all' | ValueEdgeCategory;
 
 interface ValueBoardSectionProps {
   fixtures: SampleFixture[];
   oddsFormat: OddsFormat;
   previewPro: boolean;
   onOpenMatchCenter: (fixtureId: string) => void;
+  isSelectionActive?: (fixtureId: string, marketKey: SlipMarketKey) => boolean;
+  onToggleSelection?: (
+    fixture: SampleFixture,
+    marketKey: SlipMarketKey,
+    marketLabel: string,
+    odds: number,
+  ) => void;
 }
 
-function marketGroup(key: FootballMarketKey): Exclude<MarketGroupFilter, 'all'> {
+function marketGroup(key: string): ValueEdgeCategory {
   if (key === '1' || key === 'X' || key === '2') return '1x2';
-  if (key === 'O2.5' || key === 'U2.5') return 'goals';
-  return 'btts';
+  if (key === '1X' || key === '12' || key === 'X2') return 'double_chance';
+  if (key === 'BTTS Y' || key === 'BTTS N') return 'btts';
+  if (key.startsWith('DNB') || key.endsWith('CS')) return 'dnb_teams';
+  if (key.includes('&')) return 'combos';
+  return 'goals';
 }
 
-function isFlaggedFixture(fixture: SampleFixture): boolean {
-  if (fixture.modelMeta?.outlierFlag) return true;
+function resolveFixturePick(
+  fixture: SampleFixture,
+  marketFilter: MarketGroupFilter,
+): ValueEdgeEntry | null {
+  const edges = fixture.edges ?? [];
+  if (marketFilter === 'all') {
+    if (fixture.bestEdgePct > 0 && fixture.bestBookOdds > 1) {
+      return {
+        marketKey: fixture.bestMarket,
+        category: marketGroup(fixture.bestMarket),
+        bookOdds: fixture.bestBookOdds,
+        fairOdds: fixture.bestFairOdds,
+        fairProb: fixture.bestFairProb,
+        edgePct: fixture.bestEdgePct,
+        kellyPct: fixture.kellyPct,
+        outlierFlag: Boolean(fixture.modelMeta?.outlierFlag),
+      };
+    }
+    const top = edges.find((e) => e.edgePct > 0 && e.bookOdds > 1);
+    return top ?? null;
+  }
+
+  const matched = edges.find(
+    (e) => e.category === marketFilter && e.edgePct > 0 && e.bookOdds > 1,
+  );
+  if (matched) return matched;
+
+  if (
+    fixture.bestEdgePct > 0 &&
+    fixture.bestBookOdds > 1 &&
+    marketGroup(fixture.bestMarket) === marketFilter
+  ) {
+    return {
+      marketKey: fixture.bestMarket,
+      category: marketFilter,
+      bookOdds: fixture.bestBookOdds,
+      fairOdds: fixture.bestFairOdds,
+      fairProb: fixture.bestFairProb,
+      edgePct: fixture.bestEdgePct,
+      kellyPct: fixture.kellyPct,
+      outlierFlag: Boolean(fixture.modelMeta?.outlierFlag),
+    };
+  }
+  return null;
+}
+
+function isFlaggedPick(fixture: SampleFixture, pick: ValueEdgeEntry): boolean {
   if (fixture.modelMeta && fixture.modelMeta.strengthQuality !== 'matched_both') return true;
-  return fixture.bestEdgePct >= 15;
+  if (pick.outlierFlag) return true;
+  return pick.edgePct >= 15;
 }
 
-function flagLabel(fixture: SampleFixture): string | null {
+function pickFlagLabel(fixture: SampleFixture, pick: ValueEdgeEntry): string | null {
   const meta = fixture.modelMeta;
   if (meta?.strengthQuality === 'unmatched') return 'Unmatched';
   if (meta?.strengthQuality === 'partial') return 'Partial match';
-  if (meta?.outlierFlag || fixture.bestEdgePct >= 15) return 'Outlier — verify';
+  if (pick.outlierFlag || pick.edgePct >= 15) return 'Outlier — verify';
   return null;
 }
 
 function isHighValueEdge(
-  fixture: SampleFixture,
+  pick: ValueEdgeEntry,
   locked: boolean,
   flagged: string | null,
 ): boolean {
-  return !locked && !flagged && fixture.bestEdgePct >= 8;
+  return !locked && !flagged && pick.edgePct >= 8;
 }
 
 function formatShareSummary(
   fixture: SampleFixture,
+  pick: ValueEdgeEntry,
   oddsFormat: OddsFormat,
   flagged: string | null,
 ): string {
@@ -58,8 +117,8 @@ function formatShareSummary(
   const lines: string[] = [
     `${league} | ${fixture.home.name} vs ${fixture.away.name}`,
     fixture.kickoff ? `Kickoff: ${fixture.kickoff}` : '',
-    `Pick: ${fixture.bestMarket} | Book ${formatOdds(fixture.bestBookOdds, oddsFormat)} vs Fair ${formatOdds(fixture.bestFairOdds, oddsFormat)} (${Math.round(fixture.bestFairProb * 100)}%)`,
-    `Edge: +${fixture.bestEdgePct.toFixed(1)}% | Kelly: ${fixture.kellyPct.toFixed(1)}% | ${flagged ? `Status: ${flagged}` : 'Calibrated'}`,
+    `Pick: ${pick.marketKey} | Book ${formatOdds(pick.bookOdds, oddsFormat)} vs Fair ${formatOdds(pick.fairOdds, oddsFormat)} (${Math.round(pick.fairProb * 100)}%)`,
+    `Edge: +${pick.edgePct.toFixed(1)}% | Kelly: ${pick.kellyPct.toFixed(1)}% | ${flagged ? `Status: ${flagged}` : 'Calibrated'}`,
   ];
   if (fixture.modelMeta) {
     lines.push(
@@ -139,6 +198,8 @@ export const ValueBoardSection: React.FC<ValueBoardSectionProps> = ({
   oddsFormat,
   previewPro,
   onOpenMatchCenter,
+  isSelectionActive,
+  onToggleSelection,
 }) => {
   const [qualityFilter, setQualityFilter] = useState<QualityFilter>('calibrated');
   const [marketFilter, setMarketFilter] = useState<MarketGroupFilter>('all');
@@ -152,8 +213,12 @@ export const ValueBoardSection: React.FC<ValueBoardSectionProps> = ({
     };
   }, []);
 
-  const handleCopy = async (fixture: SampleFixture, flagged: string | null) => {
-    const text = formatShareSummary(fixture, oddsFormat, flagged);
+  const handleCopy = async (
+    fixture: SampleFixture,
+    pick: ValueEdgeEntry,
+    flagged: string | null,
+  ) => {
+    const text = formatShareSummary(fixture, pick, oddsFormat, flagged);
     const ok = await copyTextWithFallback(text);
     if (!ok) return;
     setCopiedId(fixture.id);
@@ -161,27 +226,26 @@ export const ValueBoardSection: React.FC<ValueBoardSectionProps> = ({
     copyTimerRef.current = window.setTimeout(() => setCopiedId(null), 1800);
   };
 
-  const positiveFixtures = useMemo(
-    () =>
-      [...fixtures]
-        .filter((f) => f.bestEdgePct > 0)
-        .sort((a, b) => b.bestEdgePct - a.bestEdgePct),
-    [fixtures],
-  );
+  const marketMatchedRows = useMemo(() => {
+    const rows: Array<{ fixture: SampleFixture; pick: ValueEdgeEntry }> = [];
+    for (const f of fixtures) {
+      const pick = resolveFixturePick(f, marketFilter);
+      if (pick) rows.push({ fixture: f, pick });
+    }
+    rows.sort((a, b) => b.pick.edgePct - a.pick.edgePct);
+    return rows;
+  }, [fixtures, marketFilter]);
 
   const calibratedCount = useMemo(
-    () => positiveFixtures.filter((f) => !isFlaggedFixture(f)).length,
-    [positiveFixtures],
+    () => marketMatchedRows.filter((r) => !isFlaggedPick(r.fixture, r.pick)).length,
+    [marketMatchedRows],
   );
-  const flaggedCount = positiveFixtures.length - calibratedCount;
+  const flaggedCount = marketMatchedRows.length - calibratedCount;
 
-  const displayedFixtures = useMemo(() => {
-    return positiveFixtures.filter((f) => {
-      if (qualityFilter === 'calibrated' && isFlaggedFixture(f)) return false;
-      if (marketFilter !== 'all' && marketGroup(f.bestMarket) !== marketFilter) return false;
-      return true;
-    });
-  }, [positiveFixtures, qualityFilter, marketFilter]);
+  const displayedRows = useMemo(() => {
+    if (qualityFilter === 'all') return marketMatchedRows;
+    return marketMatchedRows.filter((r) => !isFlaggedPick(r.fixture, r.pick));
+  }, [marketMatchedRows, qualityFilter]);
 
   const toggleExpand = (id: string) => setExpandedId((prev) => (prev === id ? null : id));
 
@@ -194,7 +258,7 @@ export const ValueBoardSection: React.FC<ValueBoardSectionProps> = ({
             <div className="min-w-0">
               <h2 className="text-base font-bold text-theme-primary">Value Board</h2>
               <p className="text-xs text-theme-secondary opacity-75 mt-0.5">
-                Live market prices vs calibrated Dixon-Coles fair odds (empirical-Bayes shrunk standings)
+                Live Betway odds vs calculated Dixon-Coles fair odds across 1X2, Double Chance, Goals, BTTS, DNB, Clean Sheets &amp; Combos · click Book odds to add to slip
               </p>
             </div>
             {!previewPro && (
@@ -226,7 +290,7 @@ export const ValueBoardSection: React.FC<ValueBoardSectionProps> = ({
                     : 'text-theme-secondary hover:text-theme-primary'
                 }`}
               >
-                All incl. flagged ({positiveFixtures.length})
+                All incl. flagged ({marketMatchedRows.length})
               </button>
             </div>
 
@@ -234,8 +298,11 @@ export const ValueBoardSection: React.FC<ValueBoardSectionProps> = ({
               {([
                 { id: 'all', label: 'All' },
                 { id: '1x2', label: '1X2' },
+                { id: 'double_chance', label: 'Double Chance' },
                 { id: 'goals', label: 'Goals' },
                 { id: 'btts', label: 'BTTS' },
+                { id: 'dnb_teams', label: 'DNB / Teams' },
+                { id: 'combos', label: 'Combos' },
               ] as const).map((chip) => (
                 <button
                   key={chip.id}
@@ -253,6 +320,10 @@ export const ValueBoardSection: React.FC<ValueBoardSectionProps> = ({
             </div>
           </div>
 
+          <p className="text-[11px] text-theme-secondary opacity-75">
+            Bookings (cards), Corners, and Player Specials are live Betway prices inside <span className="font-semibold text-theme-primary">Fair &amp; Markets</span> (clickable to Slip) without fake Fair odds.
+          </p>
+
           {flaggedCount > 0 && qualityFilter === 'calibrated' && (
             <p className="text-[11px] text-amber-300/90">
               {flaggedCount} {flaggedCount === 1 ? 'fixture' : 'fixtures'} flagged as unmatched/partial standings or ≥15% outlier edge and hidden from Calibrated view. Switch to <span className="font-semibold">All incl. flagged</span> to inspect.
@@ -260,17 +331,17 @@ export const ValueBoardSection: React.FC<ValueBoardSectionProps> = ({
           )}
         </div>
 
-        {displayedFixtures.length === 0 ? (
+        {displayedRows.length === 0 ? (
           <div className="px-4 py-10 text-center flex flex-col items-center gap-3">
             <p className="text-sm font-semibold text-theme-primary">
-              {positiveFixtures.length === 0
-                ? 'No priced value edges right now.'
+              {marketMatchedRows.length === 0
+                ? 'No priced value edges for this market filter right now.'
                 : 'No calibrated edges match this filter.'}
             </p>
             <p className="text-xs text-theme-secondary opacity-75">
               {qualityFilter === 'calibrated' && flaggedCount > 0
-                ? 'All current raw edges are flagged as partial/unmatched or ≥15% outliers.'
-                : 'This is honest — no fake picks.'}
+                ? 'All current raw edges here are flagged as partial/unmatched or ≥15% outliers.'
+                : 'This is honest — only real bookmaker prices matched against the Dixon-Coles grid appear here.'}
             </p>
             {qualityFilter === 'calibrated' && flaggedCount > 0 && (
               <button
@@ -284,15 +355,16 @@ export const ValueBoardSection: React.FC<ValueBoardSectionProps> = ({
           </div>
         ) : (
           <>
-            {/* Mobile: Responsive stacked Value cards (zero horizontal scroll or overlap) */}
+            {/* Mobile: Responsive stacked Value cards (real club + league badges, zero overlap) */}
             <div className="md:hidden divide-y divide-theme">
-              {displayedFixtures.map((fixture) => {
-                const locked = !previewPro && !fixture.isFreePick && fixture.bestEdgePct >= 8;
-                const flagged = flagLabel(fixture);
+              {displayedRows.map(({ fixture, pick }) => {
+                const locked = !previewPro && !fixture.isFreePick && pick.edgePct >= 8;
+                const flagged = pickFlagLabel(fixture, pick);
                 const isExpanded = expandedId === fixture.id;
                 const leagueMeta = LEAGUES[fixture.league];
+                const bookSelected = Boolean(isSelectionActive?.(fixture.id, pick.marketKey));
                 return (
-                  <article key={fixture.id} className="p-4 flex flex-col gap-3">
+                  <article key={`${fixture.id}-${pick.marketKey}`} className="p-4 flex flex-col gap-3">
                     <div className="flex items-center justify-between gap-2 text-xs">
                       <div className="flex items-center gap-1.5 min-w-0 text-theme-secondary">
                         <ClubBadge
@@ -309,16 +381,36 @@ export const ValueBoardSection: React.FC<ValueBoardSectionProps> = ({
                         <span className="truncate tabular opacity-75">{fixture.kickoff}</span>
                       </div>
                       <span className="font-bold text-theme-primary whitespace-nowrap shrink-0">
-                        {fixture.bestMarket}
+                        {pick.marketKey}
                       </span>
                     </div>
 
                     <div className="min-w-0">
-                      <p className="text-sm font-bold text-theme-primary leading-snug">
-                        {fixture.home.name}{' '}
-                        <span className="font-normal text-theme-secondary opacity-65">vs</span>{' '}
-                        {fixture.away.name}
-                      </p>
+                      <div className="flex items-center gap-1.5 flex-wrap text-sm font-bold text-theme-primary leading-snug">
+                        <span className="inline-flex items-center gap-1.5 min-w-0">
+                          <ClubBadge
+                            name={fixture.home.name}
+                            code={fixture.home.code}
+                            primaryColor={fixture.home.primaryColor}
+                            accentColor={fixture.home.accentColor}
+                            logoUrl={fixture.home.logoUrl}
+                            size="xs"
+                          />
+                          <span className="truncate">{fixture.home.name}</span>
+                        </span>
+                        <span className="font-normal text-theme-secondary opacity-65 text-xs">vs</span>
+                        <span className="inline-flex items-center gap-1.5 min-w-0">
+                          <ClubBadge
+                            name={fixture.away.name}
+                            code={fixture.away.code}
+                            primaryColor={fixture.away.primaryColor}
+                            accentColor={fixture.away.accentColor}
+                            logoUrl={fixture.away.logoUrl}
+                            size="xs"
+                          />
+                          <span className="truncate">{fixture.away.name}</span>
+                        </span>
+                      </div>
                       {flagged && (
                         <p className="text-[11px] font-semibold text-amber-300 mt-1">
                           {flagged}
@@ -327,34 +419,50 @@ export const ValueBoardSection: React.FC<ValueBoardSectionProps> = ({
                       )}
                     </div>
 
-                    <div className="grid grid-cols-4 gap-2 pt-2 border-t border-theme/70 tabular text-center">
+                    <div className="grid grid-cols-4 gap-2 pt-2 border-t border-theme/70 tabular text-center items-center">
                       <div>
                         <p className="text-[10px] text-theme-secondary opacity-65">Book</p>
-                        <p className="text-xs font-semibold text-theme-primary mt-0.5">
-                          {locked ? '—' : formatOdds(fixture.bestBookOdds, oddsFormat)}
-                        </p>
+                        {!locked && onToggleSelection ? (
+                          <button
+                            type="button"
+                            onClick={() => onToggleSelection(fixture, pick.marketKey, pick.marketKey, pick.bookOdds)}
+                            aria-pressed={bookSelected}
+                            title={bookSelected ? 'Remove from slip' : `Add ${pick.marketKey} @ ${pick.bookOdds.toFixed(2)} to slip`}
+                            className={`mt-0.5 px-2 py-0.5 rounded-md border text-xs font-bold transition-colors ${
+                              bookSelected
+                                ? 'border-emerald-500 bg-emerald-500/20 text-emerald-300'
+                                : 'border-theme bg-theme-secondary text-theme-primary hover:border-emerald-500/50'
+                            }`}
+                          >
+                            {formatOdds(pick.bookOdds, oddsFormat)}
+                          </button>
+                        ) : (
+                          <p className="text-xs font-semibold text-theme-primary mt-0.5">
+                            {locked ? '—' : formatOdds(pick.bookOdds, oddsFormat)}
+                          </p>
+                        )}
                       </div>
                       <div>
                         <p className="text-[10px] text-theme-secondary opacity-65">Fair</p>
                         <p className="text-xs font-semibold text-theme-primary mt-0.5">
-                          {locked ? '—' : formatOdds(fixture.bestFairOdds, oddsFormat)}
+                          {locked ? '—' : formatOdds(pick.fairOdds, oddsFormat)}
                         </p>
                       </div>
                       <div>
                         <p className="text-[10px] text-theme-secondary opacity-65">Edge</p>
                         <div className="mt-0.5 flex justify-center">
                           <EdgeValueBadge
-                            edgePct={fixture.bestEdgePct}
+                            edgePct={pick.edgePct}
                             locked={locked}
                             flagged={flagged}
-                            highValue={isHighValueEdge(fixture, locked, flagged)}
+                            highValue={isHighValueEdge(pick, locked, flagged)}
                           />
                         </div>
                       </div>
                       <div>
                         <p className="text-[10px] text-theme-secondary opacity-65">Kelly</p>
                         <p className="text-xs font-semibold text-theme-primary mt-0.5">
-                          {locked ? '—' : `${fixture.kellyPct.toFixed(1)}%`}
+                          {locked ? '—' : `${pick.kellyPct.toFixed(1)}%`}
                         </p>
                       </div>
                     </div>
@@ -364,15 +472,20 @@ export const ValueBoardSection: React.FC<ValueBoardSectionProps> = ({
                         <button
                           type="button"
                           onClick={() => toggleExpand(fixture.id)}
-                          className="inline-flex items-center gap-1 px-3 py-2 min-h-[38px] rounded-lg border border-theme bg-theme-secondary hover:border-emerald-500/40 text-xs font-semibold text-theme-primary transition-colors whitespace-nowrap shrink-0"
+                          aria-expanded={isExpanded}
+                          className={`inline-flex items-center gap-1 px-3 py-2 min-h-[38px] rounded-lg border text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                            isExpanded
+                              ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-400'
+                              : 'border-theme bg-theme-secondary hover:border-emerald-500/40 text-theme-primary'
+                          }`}
                         >
                           {isExpanded ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
-                          <span>Model Fair</span>
+                          <span>Fair &amp; Markets</span>
                         </button>
                         <button
                           type="button"
                           disabled={locked}
-                          onClick={() => void handleCopy(fixture, flagged)}
+                          onClick={() => void handleCopy(fixture, pick, flagged)}
                           aria-label={`Copy prediction for ${fixture.home.name} vs ${fixture.away.name}`}
                           title={locked ? 'Unlock Pro to copy this prediction' : 'Copy formatted prediction & fair odds'}
                           className={`inline-flex items-center gap-1 px-2.5 py-2 min-h-[38px] rounded-lg border text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
@@ -416,6 +529,19 @@ export const ValueBoardSection: React.FC<ValueBoardSectionProps> = ({
                             awayName={fixture.away.name}
                             oddsFormat={oddsFormat}
                             compact
+                            isOutcomeSelected={(marketId, outcomeLabel) =>
+                              Boolean(isSelectionActive?.(fixture.id, `ext:${marketId}:${outcomeLabel}`))
+                            }
+                            onSelectOutcome={(market, outcome) => {
+                              if (onToggleSelection) {
+                                onToggleSelection(
+                                  fixture,
+                                  `ext:${market.id}:${outcome.label}`,
+                                  `${market.title} · ${outcome.label}`,
+                                  outcome.odds,
+                                );
+                              }
+                            }}
                           />
                         </div>
                       </div>
@@ -425,7 +551,7 @@ export const ValueBoardSection: React.FC<ValueBoardSectionProps> = ({
               })}
             </div>
 
-            {/* Desktop: Clean fixed-spacing table with flexible league label */}
+            {/* Desktop: Clean fixed-spacing table with real league + club badges */}
             <div className="hidden md:block overflow-x-auto">
               <table className="w-full text-sm">
                 <thead>
@@ -441,23 +567,51 @@ export const ValueBoardSection: React.FC<ValueBoardSectionProps> = ({
                   </tr>
                 </thead>
                 <tbody>
-                  {displayedFixtures.map((fixture) => {
-                    const locked = !previewPro && !fixture.isFreePick && fixture.bestEdgePct >= 8;
-                    const flagged = flagLabel(fixture);
+                  {displayedRows.map(({ fixture, pick }) => {
+                    const locked = !previewPro && !fixture.isFreePick && pick.edgePct >= 8;
+                    const flagged = pickFlagLabel(fixture, pick);
                     const isExpanded = expandedId === fixture.id;
                     const leagueMeta = LEAGUES[fixture.league];
+                    const bookSelected = Boolean(isSelectionActive?.(fixture.id, pick.marketKey));
                     return (
-                      <React.Fragment key={fixture.id}>
+                      <React.Fragment key={`${fixture.id}-${pick.marketKey}`}>
                         <tr className="border-b border-theme last:border-b-0 hover:bg-theme-secondary/60 transition-colors">
-                          <td className="py-3.5 pl-5 pr-3 min-w-[260px]">
-                            <div className="flex items-center gap-2.5 min-w-0">
-                              <span className="text-xs font-semibold text-theme-secondary opacity-75 whitespace-nowrap shrink-0">
-                                {leagueMeta.shortLabel}
+                          <td className="py-3.5 pl-5 pr-3 min-w-[290px]">
+                            <div className="flex items-center gap-2 min-w-0">
+                              <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-theme-secondary opacity-85 whitespace-nowrap shrink-0">
+                                <ClubBadge
+                                  name={leagueMeta.label}
+                                  code={leagueMeta.shortLabel}
+                                  primaryColor={leagueMeta.primaryColor}
+                                  accentColor={leagueMeta.accentColor}
+                                  logoUrl={leagueMeta.logoUrl}
+                                  size="xs"
+                                  variant="league"
+                                />
+                                <span>{leagueMeta.shortLabel}</span>
                               </span>
-                              <span className="font-semibold text-theme-primary truncate">
-                                {fixture.home.name}{' '}
-                                <span className="opacity-50 font-normal">vs</span>{' '}
-                                {fixture.away.name}
+                              <span className="inline-flex items-center gap-1.5 font-semibold text-theme-primary min-w-0">
+                                <ClubBadge
+                                  name={fixture.home.name}
+                                  code={fixture.home.code}
+                                  primaryColor={fixture.home.primaryColor}
+                                  accentColor={fixture.home.accentColor}
+                                  logoUrl={fixture.home.logoUrl}
+                                  size="xs"
+                                />
+                                <span className="truncate">{fixture.home.name}</span>
+                              </span>
+                              <span className="opacity-50 font-normal text-xs shrink-0">vs</span>
+                              <span className="inline-flex items-center gap-1.5 font-semibold text-theme-primary min-w-0">
+                                <ClubBadge
+                                  name={fixture.away.name}
+                                  code={fixture.away.code}
+                                  primaryColor={fixture.away.primaryColor}
+                                  accentColor={fixture.away.accentColor}
+                                  logoUrl={fixture.away.logoUrl}
+                                  size="xs"
+                                />
+                                <span className="truncate">{fixture.away.name}</span>
                               </span>
                             </div>
                             <p className="text-[11px] text-theme-secondary opacity-65 mt-0.5 tabular">
@@ -466,24 +620,42 @@ export const ValueBoardSection: React.FC<ValueBoardSectionProps> = ({
                             </p>
                           </td>
                           <td className="py-3.5 px-3 font-semibold text-theme-primary whitespace-nowrap">
-                            {fixture.bestMarket}
+                            {pick.marketKey}
                           </td>
                           <td className="py-3.5 px-3 text-right tabular whitespace-nowrap">
-                            {locked ? <span className="text-theme-secondary opacity-50">—</span> : formatOdds(fixture.bestBookOdds, oddsFormat)}
+                            {locked ? (
+                              <span className="text-theme-secondary opacity-50">—</span>
+                            ) : onToggleSelection ? (
+                              <button
+                                type="button"
+                                onClick={() => onToggleSelection(fixture, pick.marketKey, pick.marketKey, pick.bookOdds)}
+                                aria-pressed={bookSelected}
+                                title={bookSelected ? 'Remove from slip' : `Add ${pick.marketKey} @ ${pick.bookOdds.toFixed(2)} to slip`}
+                                className={`px-2 py-1 rounded-md border text-xs font-bold tabular transition-colors ${
+                                  bookSelected
+                                    ? 'border-emerald-500 bg-emerald-500/20 text-emerald-300'
+                                    : 'border-theme bg-theme-secondary text-theme-primary hover:border-emerald-500/50'
+                                }`}
+                              >
+                                {formatOdds(pick.bookOdds, oddsFormat)}
+                              </button>
+                            ) : (
+                              formatOdds(pick.bookOdds, oddsFormat)
+                            )}
                           </td>
                           <td className="py-3.5 px-3 text-right tabular whitespace-nowrap">
-                            {locked ? <span className="text-theme-secondary opacity-50">—</span> : formatOdds(fixture.bestFairOdds, oddsFormat)}
+                            {locked ? <span className="text-theme-secondary opacity-50">—</span> : formatOdds(pick.fairOdds, oddsFormat)}
                           </td>
                           <td className="py-3.5 px-3 text-right whitespace-nowrap">
                             <EdgeValueBadge
-                              edgePct={fixture.bestEdgePct}
+                              edgePct={pick.edgePct}
                               locked={locked}
                               flagged={flagged}
-                              highValue={isHighValueEdge(fixture, locked, flagged)}
+                              highValue={isHighValueEdge(pick, locked, flagged)}
                             />
                           </td>
                           <td className="py-3.5 px-3 text-right tabular text-theme-primary whitespace-nowrap">
-                            {locked ? '—' : `${fixture.kellyPct.toFixed(1)}%`}
+                            {locked ? '—' : `${pick.kellyPct.toFixed(1)}%`}
                           </td>
                           <td className="py-3.5 px-3 whitespace-nowrap text-xs">
                             {flagged ? (
@@ -499,7 +671,7 @@ export const ValueBoardSection: React.FC<ValueBoardSectionProps> = ({
                               <button
                                 type="button"
                                 disabled={locked}
-                                onClick={() => void handleCopy(fixture, flagged)}
+                                onClick={() => void handleCopy(fixture, pick, flagged)}
                                 aria-label={`Copy prediction for ${fixture.home.name} vs ${fixture.away.name}`}
                                 title={locked ? 'Unlock Pro to copy this prediction' : 'Copy formatted prediction & fair odds'}
                                 className={`inline-flex items-center gap-1 px-2.5 py-2 min-h-[36px] rounded-lg border text-xs font-semibold transition-colors whitespace-nowrap ${
@@ -516,10 +688,15 @@ export const ValueBoardSection: React.FC<ValueBoardSectionProps> = ({
                               <button
                                 type="button"
                                 onClick={() => toggleExpand(fixture.id)}
-                                className="inline-flex items-center gap-1 px-2.5 py-2 min-h-[36px] rounded-lg border border-theme bg-theme-secondary text-xs font-semibold text-theme-primary hover:border-emerald-500/40 transition-colors whitespace-nowrap"
+                                aria-expanded={isExpanded}
+                                className={`inline-flex items-center gap-1 px-2.5 py-2 min-h-[36px] rounded-lg border text-xs font-semibold transition-colors whitespace-nowrap ${
+                                  isExpanded
+                                    ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-400'
+                                    : 'border-theme bg-theme-secondary text-theme-primary hover:border-emerald-500/40'
+                                }`}
                               >
                                 {isExpanded ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
-                                <span>Fair</span>
+                                <span>Fair &amp; Markets</span>
                               </button>
                               <button
                                 type="button"
@@ -552,6 +729,19 @@ export const ValueBoardSection: React.FC<ValueBoardSectionProps> = ({
                                     homeName={fixture.home.name}
                                     awayName={fixture.away.name}
                                     oddsFormat={oddsFormat}
+                                    isOutcomeSelected={(marketId, outcomeLabel) =>
+                                      Boolean(isSelectionActive?.(fixture.id, `ext:${marketId}:${outcomeLabel}`))
+                                    }
+                                    onSelectOutcome={(market, outcome) => {
+                                      if (onToggleSelection) {
+                                        onToggleSelection(
+                                          fixture,
+                                          `ext:${market.id}:${outcome.label}`,
+                                          `${market.title} · ${outcome.label}`,
+                                          outcome.odds,
+                                        );
+                                      }
+                                    }}
                                   />
                                 </div>
                               </div>

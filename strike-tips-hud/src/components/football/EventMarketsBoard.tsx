@@ -6,6 +6,7 @@ import {
   formatOdds,
   type CoreLeague,
   type EventMarketItem,
+  type EventMarketOutcome,
   type EventMarketsPayload,
   type MarketCategoryId,
   type OddsFormat,
@@ -18,6 +19,8 @@ interface EventMarketsBoardProps {
   awayName: string;
   oddsFormat: OddsFormat;
   compact?: boolean;
+  isOutcomeSelected?: (marketId: string, outcomeLabel: string) => boolean;
+  onSelectOutcome?: (market: EventMarketItem, outcome: EventMarketOutcome) => void;
 }
 
 type CategoryFilter = 'all' | MarketCategoryId;
@@ -33,6 +36,8 @@ export const EventMarketsBoard: React.FC<EventMarketsBoardProps> = ({
   awayName,
   oddsFormat,
   compact = false,
+  isOutcomeSelected,
+  onSelectOutcome,
 }) => {
   const [category, setCategory] = useState<CategoryFilter>('all');
   const [query, setQuery] = useState('');
@@ -142,8 +147,10 @@ export const EventMarketsBoard: React.FC<EventMarketsBoardProps> = ({
           <h4 className="text-xs font-bold text-theme-primary">
             Live Market Categories
           </h4>
-          <p className="text-[11px] text-theme-secondary opacity-70 mt-0.5">
-            Real prices grouped by category (Bookings, Corners &amp; Player Specials show market odds + implied % only)
+          <p className="text-[11px] text-theme-secondary opacity-75 mt-0.5">
+            {onSelectOutcome
+              ? 'Live bookmaker odds by category · click any price to add to Slip (Bookings, Corners & Player Specials show market odds only)'
+              : 'Live bookmaker prices grouped by category (Bookings, Corners & Player Specials show market odds + implied % only)'}
           </p>
         </div>
         <div className="flex items-center gap-1.5">
@@ -262,33 +269,57 @@ export const EventMarketsBoard: React.FC<EventMarketsBoardProps> = ({
                   {market.modelSupport === 'dixon_coles' ? 'Model + Mkt' : 'Mkt Only'}
                 </span>
               </div>
-              <div
-                className={`grid gap-1.5 ${
-                  market.outcomes.length === 3
-                    ? 'grid-cols-3'
-                    : market.outcomes.length >= 4
-                    ? 'grid-cols-2'
-                    : 'grid-cols-2'
-                }`}
-              >
-                {market.outcomes.slice(0, 14).map((o, idx) => (
-                  <div
-                    key={`${market.id}-${o.label}-${idx}`}
-                    className="rounded-lg border border-theme bg-theme-secondary/50 px-2 py-1.5 flex items-center justify-between gap-1.5 text-[11px] tabular"
-                  >
-                    <span className="text-theme-secondary truncate" title={o.label}>
-                      {o.label}
-                    </span>
-                    <span className="whitespace-nowrap shrink-0 flex items-center gap-1.5">
-                      <span className="text-[10px] text-theme-secondary opacity-60">
-                        {Math.round(o.impliedProb * 100)}%
+              <div className="grid grid-cols-2 gap-1.5">
+                {market.outcomes.slice(0, 24).map((o, idx) => {
+                  const selected = isOutcomeSelected?.(market.id, o.label) ?? false;
+                  const canSelect = Boolean(onSelectOutcome) && Number.isFinite(o.odds) && o.odds > 1;
+                  const cls = `rounded-lg border px-2.5 py-2 flex items-center justify-between gap-1.5 text-[11px] tabular text-left transition-colors ${
+                    selected
+                      ? 'border-emerald-500 bg-emerald-500/15 text-emerald-300 ring-1 ring-emerald-500/40'
+                      : canSelect
+                      ? 'border-theme bg-theme-secondary/50 hover:border-emerald-500/50 hover:bg-theme-secondary cursor-pointer'
+                      : 'border-theme bg-theme-secondary/50'
+                  }`;
+                  const inner = (
+                    <>
+                      <span
+                        className={`truncate ${selected ? 'text-emerald-200 font-semibold' : 'text-theme-secondary'}`}
+                        title={o.label}
+                      >
+                        {o.label}
                       </span>
-                      <strong className="text-theme-primary">
-                        {formatOdds(o.odds, oddsFormat)}
-                      </strong>
-                    </span>
-                  </div>
-                ))}
+                      <span className="whitespace-nowrap shrink-0 flex items-center gap-1.5">
+                        <span className={`text-[10px] ${selected ? 'text-emerald-300/80' : 'text-theme-secondary opacity-60'}`}>
+                          {Math.round(o.impliedProb * 100)}%
+                        </span>
+                        <strong className={selected ? 'text-emerald-300' : 'text-theme-primary'}>
+                          {formatOdds(o.odds, oddsFormat)}
+                        </strong>
+                      </span>
+                    </>
+                  );
+
+                  if (canSelect) {
+                    return (
+                      <button
+                        key={`${market.id}-${o.label}-${idx}`}
+                        type="button"
+                        onClick={() => onSelectOutcome?.(market, o)}
+                        aria-pressed={selected}
+                        title={`${selected ? 'Remove from' : 'Add to'} slip: ${market.title} · ${o.label}`}
+                        className={cls}
+                      >
+                        {inner}
+                      </button>
+                    );
+                  }
+
+                  return (
+                    <div key={`${market.id}-${o.label}-${idx}`} className={cls}>
+                      {inner}
+                    </div>
+                  );
+                })}
               </div>
             </div>
           ))}

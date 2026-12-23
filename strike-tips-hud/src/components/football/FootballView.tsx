@@ -27,6 +27,7 @@ import {
   type ResolvedBetSlipLeg,
 } from './BetSlipWidget';
 import { ClubBadge } from './ClubBadge';
+import { EventMarketsBoard } from './EventMarketsBoard';
 import { LiveScoreTicker } from './LiveScoreTicker';
 import { MatchCenterDrawer } from './MatchCenterDrawer';
 import { OddsButton } from './OddsButton';
@@ -38,13 +39,15 @@ import {
   formatOdds,
   type AlertRuleConfig,
   type CoreLeague,
-  type FootballMarketKey,
   type GoalAlert,
   type LeagueCode,
   type OddsFormat,
   type OddsQuote,
   type SampleFixture,
   type SampleResult,
+  type SlipMarketKey,
+  type ValueEdgeCategory,
+  type ValueEdgeEntry,
 } from './sampleData';
 
 type FootballTab = 'today' | 'value' | 'alerts';
@@ -122,17 +125,55 @@ function emptyStats() {
   };
 }
 
+const VALID_EDGE_CATEGORIES = new Set<ValueEdgeCategory>([
+  '1x2',
+  'double_chance',
+  'goals',
+  'btts',
+  'dnb_teams',
+  'combos',
+]);
+
+function inferEdgeCategory(marketKey: string, rawCategory?: unknown): ValueEdgeCategory {
+  if (typeof rawCategory === 'string' && VALID_EDGE_CATEGORIES.has(rawCategory as ValueEdgeCategory)) {
+    return rawCategory as ValueEdgeCategory;
+  }
+  if (marketKey === '1' || marketKey === 'X' || marketKey === '2') return '1x2';
+  if (marketKey === '1X' || marketKey === '12' || marketKey === 'X2') return 'double_chance';
+  if (marketKey === 'BTTS Y' || marketKey === 'BTTS N') return 'btts';
+  if (marketKey.startsWith('DNB') || marketKey.endsWith('CS')) return 'dnb_teams';
+  if (marketKey.includes('&')) return 'combos';
+  return 'goals';
+}
+
 function normalizeFixture(raw: any): SampleFixture | null {
   if (!raw || typeof raw !== 'object') return null;
   const league = String(raw.league || '').toUpperCase() as CoreLeague;
   if (!LEAGUES[league]) return null;
   const markets = raw.markets || {};
   const best = raw.bestEdge || raw.best_edge || null;
-  const bestMarket = (best?.market_key || '1') as FootballMarketKey;
+  const bestMarket = String(best?.market_key || '1');
   const bookOdds = Number(best?.book_odds || 0);
   const fairOdds = Number(best?.fair_odds || 0);
   const edgePct = Number(best?.edge_pct || 0);
   const kelly = Number(best?.kelly_fraction || 0) * 100;
+  const rawEdges = Array.isArray(raw.edges) ? raw.edges : [];
+  const edges: ValueEdgeEntry[] = rawEdges
+    .filter((e: any) => e && Number(e.edge_pct || 0) > 0 && Number(e.book_odds || 0) > 1)
+    .sort((a: any, b: any) => Number(b.edge_pct || 0) - Number(a.edge_pct || 0))
+    .map((e: any) => {
+      const mKey = String(e.market_key || '1');
+      return {
+        marketKey: mKey,
+        category: inferEdgeCategory(mKey, e.category),
+        bookOdds: Number(e.book_odds || 0),
+        fairOdds: Number(e.fair_odds || 0),
+        fairProb: Number(e.fair_prob || 0),
+        edgePct: Number(e.edge_pct || 0),
+        kellyPct: Number(e.kelly_fraction || 0) * 100,
+        outlierFlag: Boolean(e.outlier_flag),
+      };
+    });
   const home = raw.home || {};
   const away = raw.away || {};
   const score = raw.score || {};
@@ -179,6 +220,7 @@ function normalizeFixture(raw: any): SampleFixture | null {
     bestFairProb: Number(best?.fair_prob || 0),
     bestEdgePct: edgePct,
     kellyPct: kelly,
+    edges,
     isFreePick: false,
     isLive,
     minute: Number(raw.minute || 0),
@@ -199,9 +241,8 @@ function normalizeFixture(raw: any): SampleFixture | null {
   };
 }
 
-// Raw fixture payloads include repeated `edges` arrays (~1.2 MB for 300
-// fixtures) which is too large for localStorage. Keep only the fields
-// normalizeFixture() reads so the last snapshot fits comfortably offline.
+// Keep top positive multi-market edges compactly so category filtering works offline too
+// without exceeding browser localStorage quotas.
 function slimFixtureForCache(raw: any): any {
   const markets = raw?.markets || {};
   const q = (v: any) => (typeof v?.current === 'number' ? v.current : typeof v === 'number' ? v : null);
@@ -213,6 +254,22 @@ function slimFixtureForCache(raw: any): any {
     logoUrl: t?.logoUrl,
   });
   const best = raw?.bestEdge || raw?.best_edge || null;
+  const positiveEdges = Array.isArray(raw?.edges)
+    ? [...raw.edges]
+        .filter((e: any) => e && Number(e.edge_pct || 0) > 0 && Number(e.book_odds || 0) > 1)
+        .sort((a: any, b: any) => Number(b.edge_pct || 0) - Number(a.edge_pct || 0))
+        .slice(0, 8)
+        .map((e: any) => ({
+          market_key: e.market_key,
+          category: e.category,
+          book_odds: e.book_odds,
+          fair_odds: e.fair_odds,
+          fair_prob: e.fair_prob,
+          edge_pct: e.edge_pct,
+          kelly_fraction: e.kelly_fraction,
+          outlier_flag: e.outlier_flag,
+        }))
+    : [];
   return {
     id: raw?.id ?? raw?.fixture_id,
     league: raw?.league,
@@ -240,6 +297,7 @@ function slimFixtureForCache(raw: any): any {
     bestEdge: best
       ? {
           market_key: best.market_key,
+          category: best.category,
           book_odds: best.book_odds,
           fair_odds: best.fair_odds,
           fair_prob: best.fair_prob,
@@ -247,6 +305,7 @@ function slimFixtureForCache(raw: any): any {
           kelly_fraction: best.kelly_fraction,
         }
       : null,
+    edges: positiveEdges,
     modelMeta: raw?.modelMeta ?? null,
     modelMarkets: raw?.modelMarkets ?? null,
   };
@@ -284,7 +343,7 @@ function normalizeResult(raw: any): SampleResult | null {
   };
 }
 
-function getQuoteByMarket(fixture: SampleFixture, key: FootballMarketKey): OddsQuote {
+function getQuoteByMarket(fixture: SampleFixture, key: SlipMarketKey): OddsQuote {
   switch (key) {
     case '1': return fixture.markets.home;
     case 'X': return fixture.markets.draw;
@@ -293,6 +352,7 @@ function getQuoteByMarket(fixture: SampleFixture, key: FootballMarketKey): OddsQ
     case 'U2.5': return fixture.markets.under25;
     case 'BTTS Y': return fixture.markets.bttsYes;
     case 'BTTS N': return fixture.markets.bttsNo;
+    default: return { current: null, previous: null, direction: 'flat', changedAt: 0 };
   }
 }
 
@@ -329,6 +389,7 @@ export const FootballView: React.FC<FootballViewProps> = ({ onOpenStats }) => {
   const [query, setQuery] = useState('');
   const [oddsFormat, setOddsFormat] = useState<OddsFormat>('decimal');
   const [previewPro, setPreviewPro] = useState(false);
+  const [expandedFixtureMarketsId, setExpandedFixtureMarketsId] = useState<string | null>(null);
   const [expandedResultId, setExpandedResultId] = useState<string | null>(() => bootResults?.results[0]?.id ?? null);
   const [rules, setRules] = useState<AlertRuleConfig[]>(DEFAULT_ALERT_RULES);
 
@@ -599,9 +660,9 @@ export const FootballView: React.FC<FootballViewProps> = ({ onOpenStats }) => {
 
   const toggleRule = (id: string) => setRules((prev) => prev.map((r) => (r.id === id ? { ...r, enabled: !r.enabled } : r)));
 
-  const isSelectionActive = (fixtureId: string, marketKey: FootballMarketKey) => slipLegs.some((leg) => leg.fixtureId === fixtureId && leg.marketKey === marketKey);
+  const isSelectionActive = (fixtureId: string, marketKey: SlipMarketKey) => slipLegs.some((leg) => leg.fixtureId === fixtureId && leg.marketKey === marketKey);
 
-  const toggleSlipSelection = (fixture: SampleFixture, marketKey: FootballMarketKey, marketLabel: string, odds: number) => {
+  const toggleSlipSelection = (fixture: SampleFixture, marketKey: SlipMarketKey, marketLabel: string, odds: number) => {
     if (!odds || odds <= 1) return;
     setSlipLegs((prev) => {
       const existsSame = prev.some((leg) => leg.fixtureId === fixture.id && leg.marketKey === marketKey);
@@ -790,9 +851,9 @@ export const FootballView: React.FC<FootballViewProps> = ({ onOpenStats }) => {
             <div className="px-4 sm:px-5 py-4 border-b border-theme flex items-center justify-between gap-3">
               <div>
                 <h2 className="text-base font-bold text-theme-primary">Fixtures & Odds</h2>
-                <p className="text-xs text-theme-secondary opacity-75 mt-0.5">Live market prices · click odds to add to slip · open Match Center for details</p>
+                <p className="text-xs text-theme-secondary opacity-75 mt-0.5">Live Betway prices · click 1X2 or expand Markets (Bookings, Corners, Goals, Combos, Player Specials) to add to slip</p>
               </div>
-              <span className="text-xs text-theme-secondary opacity-70 tabular">{filteredFixtures.length} fixtures</span>
+              <span className="text-xs text-theme-secondary opacity-70 tabular shrink-0">{filteredFixtures.length} fixtures</span>
             </div>
 
             {loading ? (
@@ -802,65 +863,213 @@ export const FootballView: React.FC<FootballViewProps> = ({ onOpenStats }) => {
                 No fixtures available for this filter right now. {error ? 'The live feed returned an error.' : 'Try another league or refresh.'}
               </div>
             ) : (
-              <div className="overflow-x-auto">
-                <table className="w-full text-sm">
-                  <thead>
-                    <tr className="text-left text-xs text-theme-secondary opacity-75 border-b border-theme">
-                      <th className="py-3 pl-4 pr-3 font-semibold">League</th>
-                      <th className="py-3 px-3 font-semibold">Kickoff / Status</th>
-                      <th className="py-3 px-3 font-semibold">Match</th>
-                      <th className="py-3 px-3 font-semibold">1</th>
-                      <th className="py-3 px-3 font-semibold">X</th>
-                      <th className="py-3 px-3 font-semibold">2</th>
-                      <th className="py-3 px-3 font-semibold">Best Edge</th>
-                      <th className="py-3 pl-3 pr-4 font-semibold text-right">Action</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {filteredFixtures.map((fixture) => {
-                      const locked = !previewPro && !fixture.isFreePick && fixture.bestEdgePct >= 8;
-                      const leagueMeta = LEAGUES[fixture.league];
-                      return (
-                        <tr key={fixture.id} className="border-b border-theme last:border-b-0 hover:bg-theme-secondary transition-colors">
-                          <td className="py-3.5 pl-4 pr-3">
-                            <span className="inline-flex items-center gap-2 text-xs font-semibold text-theme-primary whitespace-nowrap">
-                              <ClubBadge name={leagueMeta.label} code={leagueMeta.shortLabel} primaryColor={leagueMeta.primaryColor} accentColor={leagueMeta.accentColor} logoUrl={leagueMeta.logoUrl} size="xs" variant="league" />
-                              <span>{leagueMeta.shortLabel}</span>
-                            </span>
-                          </td>
-                          <td className="py-3.5 px-3 text-theme-secondary whitespace-nowrap">
-                            {fixture.isLive ? <span className="text-emerald-400 font-semibold tabular">{fixture.countdown === 'HT' ? 'HT' : `Live ${fixture.minute ? `${fixture.minute}'` : ''}`}</span> : <span className="tabular">{fixture.kickoff}</span>}
-                          </td>
-                          <td className="py-3.5 px-3 font-semibold text-theme-primary min-w-[280px]">
-                            <div className="flex items-center gap-2">
-                              <ClubBadge name={fixture.home.name} code={fixture.home.code} primaryColor={fixture.home.primaryColor} accentColor={fixture.home.accentColor} logoUrl={fixture.home.logoUrl} size="sm" />
-                              <span className="truncate">{fixture.home.name}</span>
-                              <span className="text-theme-secondary opacity-50 font-normal text-xs shrink-0 tabular">{fixture.score.home != null && fixture.score.away != null ? `${fixture.score.home}–${fixture.score.away}` : 'vs'}</span>
-                              <span className="truncate">{fixture.away.name}</span>
-                              <ClubBadge name={fixture.away.name} code={fixture.away.code} primaryColor={fixture.away.primaryColor} accentColor={fixture.away.accentColor} logoUrl={fixture.away.logoUrl} size="sm" />
-                            </div>
-                          </td>
-                          <td className="py-3.5 px-3 min-w-[84px]"><OddsButton label="1" quote={fixture.markets.home} format={oddsFormat} compact selected={isSelectionActive(fixture.id, '1')} onClick={() => toggleSlipSelection(fixture, '1', 'Home Win (1)', fixture.markets.home.current ?? 0)} /></td>
-                          <td className="py-3.5 px-3 min-w-[84px]"><OddsButton label="X" quote={fixture.markets.draw} format={oddsFormat} compact selected={isSelectionActive(fixture.id, 'X')} onClick={() => toggleSlipSelection(fixture, 'X', 'Draw (X)', fixture.markets.draw.current ?? 0)} /></td>
-                          <td className="py-3.5 px-3 min-w-[84px]"><OddsButton label="2" quote={fixture.markets.away} format={oddsFormat} compact selected={isSelectionActive(fixture.id, '2')} onClick={() => toggleSlipSelection(fixture, '2', 'Away Win (2)', fixture.markets.away.current ?? 0)} /></td>
-                          <td className="py-3.5 px-3">
-                            {locked ? (
-                              <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-amber-400"><Lock className="w-3.5 h-3.5" />Pro</span>
-                            ) : fixture.bestEdgePct > 0 ? (
-                              <span className="text-emerald-400 font-bold tabular">+{fixture.bestEdgePct.toFixed(1)}%</span>
+              <>
+                {/* Mobile stacked fixture cards with quick 1X2 + expandable 10-category Markets */}
+                <div className="md:hidden divide-y divide-theme">
+                  {filteredFixtures.map((fixture) => {
+                    const locked = !previewPro && !fixture.isFreePick && fixture.bestEdgePct >= 8;
+                    const leagueMeta = LEAGUES[fixture.league];
+                    const marketsOpen = expandedFixtureMarketsId === fixture.id;
+                    return (
+                      <article key={fixture.id} className="p-4 flex flex-col gap-3">
+                        <div className="flex items-center justify-between gap-2 text-xs">
+                          <div className="flex items-center gap-1.5 min-w-0 text-theme-secondary">
+                            <ClubBadge name={leagueMeta.label} code={leagueMeta.shortLabel} primaryColor={leagueMeta.primaryColor} accentColor={leagueMeta.accentColor} logoUrl={leagueMeta.logoUrl} size="xs" variant="league" />
+                            <span className="font-semibold whitespace-nowrap shrink-0">{leagueMeta.shortLabel}</span>
+                            <span className="opacity-50">·</span>
+                            {fixture.isLive ? (
+                              <span className="text-emerald-400 font-semibold tabular truncate">
+                                {fixture.countdown === 'HT' ? 'HT' : `Live ${fixture.minute ? `${fixture.minute}'` : ''}`}
+                              </span>
                             ) : (
-                              <span className="text-theme-secondary opacity-60 text-xs">No priced edge</span>
+                              <span className="truncate tabular opacity-75">{fixture.kickoff}</span>
                             )}
-                          </td>
-                          <td className="py-3.5 pl-3 pr-4 text-right">
-                            <button type="button" onClick={() => setSelectedFixtureId(fixture.id)} className="px-3 py-2 min-h-[38px] rounded-lg border border-theme bg-theme-secondary text-xs font-semibold text-theme-primary hover:border-emerald-500/40 transition-colors whitespace-nowrap">Match Center</button>
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
+                          </div>
+                          <span className="shrink-0 tabular text-xs">
+                            {locked ? (
+                              <span className="inline-flex items-center gap-1 font-semibold text-amber-400"><Lock className="w-3 h-3" />Pro</span>
+                            ) : fixture.bestEdgePct > 0 ? (
+                              <span className="text-emerald-400 font-bold">+{fixture.bestEdgePct.toFixed(1)}%</span>
+                            ) : (
+                              <span className="text-theme-secondary opacity-55">—</span>
+                            )}
+                          </span>
+                        </div>
+
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-2 min-w-0 flex-1">
+                            <ClubBadge name={fixture.home.name} code={fixture.home.code} primaryColor={fixture.home.primaryColor} accentColor={fixture.home.accentColor} logoUrl={fixture.home.logoUrl} size="sm" />
+                            <span className="text-sm font-bold text-theme-primary truncate">{fixture.home.name}</span>
+                          </div>
+                          <span className="text-xs font-bold tabular text-theme-secondary opacity-70 shrink-0 px-1">
+                            {fixture.score.home != null && fixture.score.away != null ? `${fixture.score.home}–${fixture.score.away}` : 'vs'}
+                          </span>
+                          <div className="flex items-center justify-end gap-2 min-w-0 flex-1">
+                            <span className="text-sm font-bold text-theme-primary truncate text-right">{fixture.away.name}</span>
+                            <ClubBadge name={fixture.away.name} code={fixture.away.code} primaryColor={fixture.away.primaryColor} accentColor={fixture.away.accentColor} logoUrl={fixture.away.logoUrl} size="sm" />
+                          </div>
+                        </div>
+
+                        <div className="grid grid-cols-3 gap-2">
+                          <OddsButton label="1" quote={fixture.markets.home} format={oddsFormat} compact selected={isSelectionActive(fixture.id, '1')} onClick={() => toggleSlipSelection(fixture, '1', 'Home Win (1)', fixture.markets.home.current ?? 0)} />
+                          <OddsButton label="X" quote={fixture.markets.draw} format={oddsFormat} compact selected={isSelectionActive(fixture.id, 'X')} onClick={() => toggleSlipSelection(fixture, 'X', 'Draw (X)', fixture.markets.draw.current ?? 0)} />
+                          <OddsButton label="2" quote={fixture.markets.away} format={oddsFormat} compact selected={isSelectionActive(fixture.id, '2')} onClick={() => toggleSlipSelection(fixture, '2', 'Away Win (2)', fixture.markets.away.current ?? 0)} />
+                        </div>
+
+                        <div className="flex items-center justify-between gap-2">
+                          <button
+                            type="button"
+                            onClick={() => setExpandedFixtureMarketsId((prev) => (prev === fixture.id ? null : fixture.id))}
+                            aria-expanded={marketsOpen}
+                            className={`inline-flex items-center gap-1 px-3 py-2 min-h-[38px] rounded-lg border text-xs font-semibold transition-colors whitespace-nowrap shrink-0 ${
+                              marketsOpen
+                                ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-400'
+                                : 'border-theme bg-theme-secondary text-theme-primary hover:border-emerald-500/40'
+                            }`}
+                          >
+                            {marketsOpen ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+                            <span>Markets</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setSelectedFixtureId(fixture.id)}
+                            className="px-3 py-2 min-h-[38px] rounded-lg border border-theme bg-theme-secondary text-xs font-semibold text-theme-primary hover:border-emerald-500/40 transition-colors whitespace-nowrap shrink-0"
+                          >
+                            Match Center
+                          </button>
+                        </div>
+
+                        {marketsOpen && (
+                          <div className="pt-3 border-t border-theme">
+                            <EventMarketsBoard
+                              league={fixture.league}
+                              fixtureId={fixture.id}
+                              homeName={fixture.home.name}
+                              awayName={fixture.away.name}
+                              oddsFormat={oddsFormat}
+                              compact
+                              isOutcomeSelected={(marketId, outcomeLabel) =>
+                                isSelectionActive(fixture.id, `ext:${marketId}:${outcomeLabel}`)
+                              }
+                              onSelectOutcome={(market, outcome) =>
+                                toggleSlipSelection(
+                                  fixture,
+                                  `ext:${market.id}:${outcome.label}`,
+                                  `${market.title} · ${outcome.label}`,
+                                  outcome.odds,
+                                )
+                              }
+                            />
+                          </div>
+                        )}
+                      </article>
+                    );
+                  })}
+                </div>
+
+                {/* Desktop table */}
+                <div className="hidden md:block overflow-x-auto">
+                  <table className="w-full text-sm">
+                    <thead>
+                      <tr className="text-left text-xs text-theme-secondary opacity-75 border-b border-theme">
+                        <th className="py-3 pl-4 pr-3 font-semibold">League</th>
+                        <th className="py-3 px-3 font-semibold">Kickoff / Status</th>
+                        <th className="py-3 px-3 font-semibold">Match</th>
+                        <th className="py-3 px-3 font-semibold">1</th>
+                        <th className="py-3 px-3 font-semibold">X</th>
+                        <th className="py-3 px-3 font-semibold">2</th>
+                        <th className="py-3 px-3 font-semibold">Best Edge</th>
+                        <th className="py-3 pl-3 pr-4 font-semibold text-right">Action</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {filteredFixtures.map((fixture) => {
+                        const locked = !previewPro && !fixture.isFreePick && fixture.bestEdgePct >= 8;
+                        const leagueMeta = LEAGUES[fixture.league];
+                        const marketsOpen = expandedFixtureMarketsId === fixture.id;
+                        return (
+                          <React.Fragment key={fixture.id}>
+                            <tr className="border-b border-theme last:border-b-0 hover:bg-theme-secondary transition-colors">
+                              <td className="py-3.5 pl-4 pr-3">
+                                <span className="inline-flex items-center gap-2 text-xs font-semibold text-theme-primary whitespace-nowrap">
+                                  <ClubBadge name={leagueMeta.label} code={leagueMeta.shortLabel} primaryColor={leagueMeta.primaryColor} accentColor={leagueMeta.accentColor} logoUrl={leagueMeta.logoUrl} size="xs" variant="league" />
+                                  <span>{leagueMeta.shortLabel}</span>
+                                </span>
+                              </td>
+                              <td className="py-3.5 px-3 text-theme-secondary whitespace-nowrap">
+                                {fixture.isLive ? <span className="text-emerald-400 font-semibold tabular">{fixture.countdown === 'HT' ? 'HT' : `Live ${fixture.minute ? `${fixture.minute}'` : ''}`}</span> : <span className="tabular">{fixture.kickoff}</span>}
+                              </td>
+                              <td className="py-3.5 px-3 font-semibold text-theme-primary min-w-[260px]">
+                                <div className="flex items-center gap-2">
+                                  <ClubBadge name={fixture.home.name} code={fixture.home.code} primaryColor={fixture.home.primaryColor} accentColor={fixture.home.accentColor} logoUrl={fixture.home.logoUrl} size="sm" />
+                                  <span className="truncate">{fixture.home.name}</span>
+                                  <span className="text-theme-secondary opacity-50 font-normal text-xs shrink-0 tabular">{fixture.score.home != null && fixture.score.away != null ? `${fixture.score.home}–${fixture.score.away}` : 'vs'}</span>
+                                  <span className="truncate">{fixture.away.name}</span>
+                                  <ClubBadge name={fixture.away.name} code={fixture.away.code} primaryColor={fixture.away.primaryColor} accentColor={fixture.away.accentColor} logoUrl={fixture.away.logoUrl} size="sm" />
+                                </div>
+                              </td>
+                              <td className="py-3.5 px-3 min-w-[84px]"><OddsButton label="1" quote={fixture.markets.home} format={oddsFormat} compact selected={isSelectionActive(fixture.id, '1')} onClick={() => toggleSlipSelection(fixture, '1', 'Home Win (1)', fixture.markets.home.current ?? 0)} /></td>
+                              <td className="py-3.5 px-3 min-w-[84px]"><OddsButton label="X" quote={fixture.markets.draw} format={oddsFormat} compact selected={isSelectionActive(fixture.id, 'X')} onClick={() => toggleSlipSelection(fixture, 'X', 'Draw (X)', fixture.markets.draw.current ?? 0)} /></td>
+                              <td className="py-3.5 px-3 min-w-[84px]"><OddsButton label="2" quote={fixture.markets.away} format={oddsFormat} compact selected={isSelectionActive(fixture.id, '2')} onClick={() => toggleSlipSelection(fixture, '2', 'Away Win (2)', fixture.markets.away.current ?? 0)} /></td>
+                              <td className="py-3.5 px-3">
+                                {locked ? (
+                                  <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-amber-400"><Lock className="w-3.5 h-3.5" />Pro</span>
+                                ) : fixture.bestEdgePct > 0 ? (
+                                  <span className="text-emerald-400 font-bold tabular">+{fixture.bestEdgePct.toFixed(1)}%</span>
+                                ) : (
+                                  <span className="text-theme-secondary opacity-60 text-xs">No priced edge</span>
+                                )}
+                              </td>
+                              <td className="py-3.5 pl-3 pr-4 text-right whitespace-nowrap">
+                                <div className="inline-flex items-center gap-1.5">
+                                  <button
+                                    type="button"
+                                    onClick={() => setExpandedFixtureMarketsId((prev) => (prev === fixture.id ? null : fixture.id))}
+                                    aria-expanded={marketsOpen}
+                                    className={`inline-flex items-center gap-1 px-2.5 py-2 min-h-[38px] rounded-lg border text-xs font-semibold transition-colors whitespace-nowrap ${
+                                      marketsOpen
+                                        ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-400'
+                                        : 'border-theme bg-theme-secondary text-theme-primary hover:border-emerald-500/40'
+                                    }`}
+                                  >
+                                    {marketsOpen ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+                                    <span>Markets</span>
+                                  </button>
+                                  <button type="button" onClick={() => setSelectedFixtureId(fixture.id)} className="px-3 py-2 min-h-[38px] rounded-lg border border-theme bg-theme-secondary text-xs font-semibold text-theme-primary hover:border-emerald-500/40 transition-colors whitespace-nowrap">Match Center</button>
+                                </div>
+                              </td>
+                            </tr>
+                            {marketsOpen && (
+                              <tr className="border-b border-theme bg-theme-secondary/35">
+                                <td colSpan={8} className="px-5 py-4">
+                                  <EventMarketsBoard
+                                    league={fixture.league}
+                                    fixtureId={fixture.id}
+                                    homeName={fixture.home.name}
+                                    awayName={fixture.away.name}
+                                    oddsFormat={oddsFormat}
+                                    isOutcomeSelected={(marketId, outcomeLabel) =>
+                                      isSelectionActive(fixture.id, `ext:${marketId}:${outcomeLabel}`)
+                                    }
+                                    onSelectOutcome={(market, outcome) =>
+                                      toggleSlipSelection(
+                                        fixture,
+                                        `ext:${market.id}:${outcome.label}`,
+                                        `${market.title} · ${outcome.label}`,
+                                        outcome.odds,
+                                      )
+                                    }
+                                  />
+                                </td>
+                              </tr>
+                            )}
+                          </React.Fragment>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              </>
             )}
           </section>
 
@@ -955,6 +1164,8 @@ export const FootballView: React.FC<FootballViewProps> = ({ onOpenStats }) => {
           oddsFormat={oddsFormat}
           previewPro={previewPro}
           onOpenMatchCenter={(id) => setSelectedFixtureId(id)}
+          isSelectionActive={isSelectionActive}
+          onToggleSelection={toggleSlipSelection}
         />
       )}
 

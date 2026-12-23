@@ -23,14 +23,14 @@ import { STORAGE_KEYS, loadLocalJson, saveLocalJson } from '../../lib/local-pref
 import { ClubBadge } from './ClubBadge';
 import {
   formatOdds,
-  type FootballMarketKey,
   type OddsFormat,
   type SampleFixture,
+  type SlipMarketKey,
 } from './sampleData';
 
 export interface BetSlipLeg {
   fixtureId: string;
-  marketKey: FootballMarketKey;
+  marketKey: SlipMarketKey;
   marketLabel: string;
   oddsAtAdd: number;
 }
@@ -135,7 +135,7 @@ export const BetSlipWidget: React.FC<BetSlipWidgetProps> = ({
     if (legs.length >= 2) {
       return legs.map((l) => ({
         id: l.fixtureId,
-        label: l.fixture ? `${l.fixture.home.code} · ${l.marketKey}` : l.marketLabel,
+        label: l.fixture ? `${l.fixture.home.code} · ${l.marketLabel}` : l.marketLabel,
         decimalOdds: l.liveOdds,
       }));
     }
@@ -258,8 +258,8 @@ export const BetSlipWidget: React.FC<BetSlipWidgetProps> = ({
                     <p className="text-xs text-theme-secondary opacity-80">
                       Your accumulator slip is empty.
                     </p>
-                    <p className="text-[11px] text-theme-secondary opacity-60 max-w-[240px]">
-                      Tap any 1X2, Over/Under 2.5, or BTTS price to build live combined odds. Selections stay saved in your browser.
+                    <p className="text-[11px] text-theme-secondary opacity-60 max-w-[250px]">
+                      Tap any odds price across 1X2, Goals, Double Chance, Bookings, Corners, or Combos to build live combined odds. Selections stay saved in your browser.
                     </p>
                   </div>
                 ) : (

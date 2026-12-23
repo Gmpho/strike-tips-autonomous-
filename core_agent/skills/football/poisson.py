@@ -111,7 +111,7 @@ def score_matrix(
 
 
 def market_probabilities(matrix: List[List[float]]) -> Dict[FootballMarket, float]:
-    """Derive fair probabilities for 1X2, Over/Under 2.5, and BTTS from matrix.
+    """Derive fair probabilities for all modeled full-time markets from matrix.
 
     Args:
         matrix: Normalized scoreline probability matrix.
@@ -122,30 +122,102 @@ def market_probabilities(matrix: List[List[float]]) -> Dict[FootballMarket, floa
     home_win = 0.0
     draw = 0.0
     away_win = 0.0
+    over_15 = 0.0
     over_25 = 0.0
+    over_35 = 0.0
     btts_yes = 0.0
+    home_cs = 0.0
+    away_cs = 0.0
+    home_btts_y = home_btts_n = 0.0
+    draw_btts_y = draw_btts_n = 0.0
+    away_btts_y = away_btts_n = 0.0
+    home_o25 = home_u25 = 0.0
+    draw_o25 = draw_u25 = 0.0
+    away_o25 = away_u25 = 0.0
 
     for h, row in enumerate(matrix):
         for a, prob in enumerate(row):
+            total = h + a
+            btts = h >= 1 and a >= 1
+            is_o25 = total >= 3
             if h > a:
                 home_win += prob
+                if btts:
+                    home_btts_y += prob
+                else:
+                    home_btts_n += prob
+                if is_o25:
+                    home_o25 += prob
+                else:
+                    home_u25 += prob
             elif h == a:
                 draw += prob
+                if btts:
+                    draw_btts_y += prob
+                else:
+                    draw_btts_n += prob
+                if is_o25:
+                    draw_o25 += prob
+                else:
+                    draw_u25 += prob
             else:
                 away_win += prob
-            if h + a >= 3:
+                if btts:
+                    away_btts_y += prob
+                else:
+                    away_btts_n += prob
+                if is_o25:
+                    away_o25 += prob
+                else:
+                    away_u25 += prob
+            if total >= 2:
+                over_15 += prob
+            if is_o25:
                 over_25 += prob
-            if h >= 1 and a >= 1:
+            if total >= 4:
+                over_35 += prob
+            if btts:
                 btts_yes += prob
+            if a == 0:
+                home_cs += prob
+            if h == 0:
+                away_cs += prob
+
+    decisive = home_win + away_win
+    dnb_home = home_win / decisive if decisive > 0 else 0.5
+    dnb_away = away_win / decisive if decisive > 0 else 0.5
 
     return {
         FootballMarket.HOME_WIN: home_win,
         FootballMarket.DRAW: draw,
         FootballMarket.AWAY_WIN: away_win,
+        FootballMarket.DC_1X: min(1.0, home_win + draw),
+        FootballMarket.DC_12: min(1.0, home_win + away_win),
+        FootballMarket.DC_X2: min(1.0, draw + away_win),
+        FootballMarket.DNB_HOME: dnb_home,
+        FootballMarket.DNB_AWAY: dnb_away,
+        FootballMarket.OVER_15: over_15,
+        FootballMarket.UNDER_15: max(0.0, 1.0 - over_15),
         FootballMarket.OVER_25: over_25,
         FootballMarket.UNDER_25: max(0.0, 1.0 - over_25),
+        FootballMarket.OVER_35: over_35,
+        FootballMarket.UNDER_35: max(0.0, 1.0 - over_35),
         FootballMarket.BTTS_YES: btts_yes,
         FootballMarket.BTTS_NO: max(0.0, 1.0 - btts_yes),
+        FootballMarket.HOME_CS: home_cs,
+        FootballMarket.AWAY_CS: away_cs,
+        FootballMarket.HOME_BTTS_Y: home_btts_y,
+        FootballMarket.HOME_BTTS_N: home_btts_n,
+        FootballMarket.DRAW_BTTS_Y: draw_btts_y,
+        FootballMarket.DRAW_BTTS_N: draw_btts_n,
+        FootballMarket.AWAY_BTTS_Y: away_btts_y,
+        FootballMarket.AWAY_BTTS_N: away_btts_n,
+        FootballMarket.HOME_O25: home_o25,
+        FootballMarket.HOME_U25: home_u25,
+        FootballMarket.DRAW_O25: draw_o25,
+        FootballMarket.DRAW_U25: draw_u25,
+        FootballMarket.AWAY_O25: away_o25,
+        FootballMarket.AWAY_U25: away_u25,
     }
 
 

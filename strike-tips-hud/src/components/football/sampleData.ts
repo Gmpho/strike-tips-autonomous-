@@ -7,6 +7,19 @@ export type CoreLeague = Exclude<LeagueCode, 'ALL'>;
 export type OddsFormat = 'decimal' | 'fractional';
 export type OddsDirection = 'up' | 'down' | 'flat';
 export type FootballMarketKey = '1' | 'X' | '2' | 'O2.5' | 'U2.5' | 'BTTS Y' | 'BTTS N';
+export type SlipMarketKey = FootballMarketKey | (string & {});
+export type ValueEdgeCategory = '1x2' | 'double_chance' | 'goals' | 'btts' | 'dnb_teams' | 'combos';
+
+export interface ValueEdgeEntry {
+  marketKey: string;
+  category: ValueEdgeCategory;
+  bookOdds: number;
+  fairOdds: number;
+  fairProb: number;
+  edgePct: number;
+  kellyPct: number;
+  outlierFlag: boolean;
+}
 
 export interface OddsQuote {
   current: number | null;
@@ -285,12 +298,13 @@ export interface SampleFixture {
     bttsNo: OddsQuote;
   };
   fairOdds: { home: number; draw: number; away: number };
-  bestMarket: FootballMarketKey;
+  bestMarket: string;
   bestBookOdds: number;
   bestFairOdds: number;
   bestFairProb: number;
   bestEdgePct: number;
   kellyPct: number;
+  edges?: ValueEdgeEntry[];
   isFreePick: boolean;
   isLive: boolean;
   minute: number;

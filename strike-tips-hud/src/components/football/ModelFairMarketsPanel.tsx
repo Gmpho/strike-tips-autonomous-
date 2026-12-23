@@ -48,9 +48,10 @@ const FairRow: React.FC<{
 export const UnavailablePropsNote: React.FC<{ compact?: boolean }> = ({ compact = false }) => (
   <div className={`rounded-xl border border-theme bg-theme-secondary/60 ${compact ? 'px-3 py-2.5' : 'px-4 py-3'} text-xs text-theme-secondary leading-relaxed`}>
     <span className="font-semibold text-theme-primary">Model vs market scope:</span>{' '}
-    Live market prices for <span className="text-theme-primary">Bookings</span> (cards),{' '}
-    <span className="text-theme-primary">Corners</span>, <span className="text-theme-primary">Halves</span>, and{' '}
-    <span className="text-theme-primary">Player Specials</span> load on demand in the 10-category board when available from the feed. Independent model edge % is not claimed for them until historical referee, corner, and player-xG datasets are connected.
+    Live bookmaker prices for <span className="text-theme-primary">Bookings</span> (cards),{' '}
+    <span className="text-theme-primary">Corners</span>, <span className="text-theme-primary">Halves</span>,{' '}
+    <span className="text-theme-primary">Handicaps</span>, <span className="text-theme-primary">Scores</span>,{' '}
+    <span className="text-theme-primary">Combos</span>, and <span className="text-theme-primary">Player Specials</span> load on demand in <span className="text-theme-primary">Live Market Categories</span> and can be added to your Slip. Calculated Dixon-Coles fair odds evaluate full-time goals/result markets from league standings; independent model edge % is not fabricated for cards, corners, or player props without referee/corner/player-xG feeds.
   </div>
 );
 
@@ -87,7 +88,7 @@ export const ModelFairMarketsPanel: React.FC<ModelFairMarketsPanelProps> = ({
       {/* Model xG & Calibration Header */}
       <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-theme text-xs">
         <div className="flex flex-wrap items-center gap-x-2 gap-y-1 tabular">
-          <span className="font-semibold text-theme-primary">Model Fair Only</span>
+          <span className="font-semibold text-theme-primary">Calculated Model Fair (Not Bookie Prices)</span>
           <span className="text-theme-secondary opacity-70">·</span>
           <span className="text-theme-secondary">
             xG{' '}
@@ -125,8 +126,8 @@ export const ModelFairMarketsPanel: React.FC<ModelFairMarketsPanelProps> = ({
         </p>
       )}
 
-      <p className="text-[11px] text-theme-secondary opacity-70">
-        Derived from the Dixon-Coles scoreline grid (no live bookmaker price attached for these markets).
+      <p className="text-[11px] text-theme-secondary opacity-75">
+        Statistical fair odds derived from the Dixon-Coles score grid and league standings (not bookmaker quotes). Open Live Market Categories below for real Betway odds clickable into Slip &amp; Calc.
       </p>
 
       {/* Market Groups */}

@@ -458,7 +458,18 @@ async def fetch_global_event_details(client: httpx.AsyncClient, event_ids: List[
             "EventMarketSets": [{
                 "EventIds": batch,
                 "IncludeAllMarkets": True,
-                "MarketCNames": ["win-draw-win", "total-goals", "both-teams-to-score", "double-chance"],
+                "MarketCNames": [
+                    "win-draw-win",
+                    "total-goals",
+                    "both-teams-to-score",
+                    "double-chance",
+                    "draw-no-bet",
+                    "clean-sheet",
+                    "1x2-and-both-teams-to-score",
+                    "both-teams-to-score-and-match-result",
+                    "win-draw-win-and-both-teams-to-score",
+                    "result-and-total-goals",
+                ],
             }],
             "ScoreboardRequest": {"IncidentRequest": {}, "ScoreboardType": 3},
         }
@@ -520,14 +531,38 @@ def _global_score(sb: Optional[Dict[str, Any]]) -> Tuple[Optional[int], Optional
         return _safe_int(score[0], 0), _safe_int(score[1], 0)
     return None, None
 
-def _parse_global_prices(markets: List[Dict[str, Any]]) -> Dict[str, float]:
+def _match_side_token(label: str, home_n: str, away_n: str) -> Optional[str]:
+    """Identify whether an outcome label refers to 'home', 'draw', or 'away'."""
+    t = _norm_name(label)
+    if not t:
+        return None
+    if t in {"1", "home"}:
+        return "home"
+    if t in {"x", "draw"}:
+        return "draw"
+    if t in {"2", "away"}:
+        return "away"
+    if home_n and (t == home_n or home_n in t or t in home_n):
+        return "home"
+    if away_n and (t == away_n or away_n in t or t in away_n):
+        return "away"
+    return None
+
+
+def _parse_global_prices(
+    markets: List[Dict[str, Any]],
+    home_name: str = "",
+    away_name: str = "",
+) -> Dict[str, float]:
     prices: Dict[str, float] = {}
+    home_n = _norm_name(home_name)
+    away_n = _norm_name(away_name)
+
     for m in markets:
-        cname = str(m.get("MarketCName") or "")
+        cname = str(m.get("MarketCName") or "").lower()
         title = str(m.get("Title") or m.get("MarketName") or "").lower()
         handicap = m.get("Handicap")
         outcomes = m.get("Outcomes") or []
-        # flatten nested outcome id arrays? we replaced with objects in fetcher
         flat = []
         for o in outcomes:
             if isinstance(o, list):
@@ -536,12 +571,36 @@ def _parse_global_prices(markets: List[Dict[str, Any]]) -> Dict[str, float]:
                 flat.append(o)
         outcomes = [o for o in flat if isinstance(o, dict)]
 
-        is_wdw = cname == "win-draw-win" or title == "win/draw/win" or title.startswith("win/draw/win -")
-        is_btts = cname == "both-teams-to-score" or "both teams to score" in title
-        is_total = cname == "total-goals" or title.startswith("total goals") or title.startswith("over/under")
+        is_half = "1st half" in title or "2nd half" in title or "first half" in title or "second half" in title
+        is_booking = "booking" in title or "card" in title
+        is_corner = "corner" in title
 
-        if is_wdw and "1up" not in title.replace(" ", "") and "2up" not in title.replace(" ", ""):
-            # prefer standard market
+        is_wdw = cname == "win-draw-win" or title == "win/draw/win" or title.startswith("win/draw/win -")
+        is_dc = cname == "double-chance" or title == "double chance" or title.startswith("double chance ")
+        is_dnb = cname == "draw-no-bet" or title == "draw no bet"
+        is_btts = cname == "both-teams-to-score" or title == "both teams to score" or title.startswith("both teams to score (")
+        is_total = (
+            (cname == "total-goals" or title.startswith("total goals") or title.startswith("over/under"))
+            and not is_half
+            and not is_booking
+            and not is_corner
+            and "team" not in title
+        )
+        is_clean_sheet = ("clean sheet" in title) and not is_half and "both" not in title
+        is_combo_btts = (
+            ("1x2" in title or "result" in title or "win/draw/win" in title)
+            and ("both teams to score" in title or "btts" in title)
+            and not is_half
+        )
+        is_combo_ou25 = (
+            ("1x2" in title or "result" in title or "win/draw/win" in title)
+            and ("total" in title or "over/under" in title)
+            and not is_half
+            and not is_booking
+            and not is_corner
+        )
+
+        if is_wdw and not is_half and "1up" not in title.replace(" ", "") and "2up" not in title.replace(" ", ""):
             for o in outcomes:
                 name = str(o.get("BetName") or o.get("OutcomeName") or "").strip().lower()
                 dec = _safe_float(o.get("OddsDecimal"), 0)
@@ -555,32 +614,123 @@ def _parse_global_prices(markets: List[Dict[str, Any]]) -> Dict[str, float]:
                     prices.setdefault("away", dec)
                 else:
                     prices.setdefault(f"wdw::{name}", dec)
-        elif is_btts and "1st half" not in title and "2nd half" not in title:
+        elif is_dc and not is_half:
+            for o in outcomes:
+                name = _norm_name(str(o.get("BetName") or o.get("OutcomeName") or ""))
+                dec = _safe_float(o.get("OddsDecimal"), 0)
+                if dec <= 1.01 or not o.get("IsActive", True) or not o.get("IsDisplay", True):
+                    continue
+                compact = name.replace(" ", "")
+                if compact in {"1x", "home/draw", "1/x", "1orx", "homeordraw"} or (("draw" in name) and (("home" in name) or (home_n and home_n in name))):
+                    prices.setdefault("dc_1x", dec)
+                elif compact in {"x2", "draw/away", "x/2", "xor2", "draworaway"} or (("draw" in name) and (("away" in name) or (away_n and away_n in name))):
+                    prices.setdefault("dc_x2", dec)
+                elif compact in {"12", "home/away", "1/2", "1or2", "homeoraway"} or (
+                    (("home" in name) or (home_n and home_n in name))
+                    and (("away" in name) or (away_n and away_n in name))
+                ):
+                    prices.setdefault("dc_12", dec)
+        elif is_dnb and not is_half:
+            for o in outcomes:
+                name = str(o.get("BetName") or o.get("OutcomeName") or "")
+                dec = _safe_float(o.get("OddsDecimal"), 0)
+                if dec <= 1.01 or not o.get("IsActive", True) or not o.get("IsDisplay", True):
+                    continue
+                side = _match_side_token(name, home_n, away_n)
+                if side == "home":
+                    prices.setdefault("dnb_home", dec)
+                elif side == "away":
+                    prices.setdefault("dnb_away", dec)
+        elif is_btts and not is_half and not is_combo_btts:
             for o in outcomes:
                 name = str(o.get("BetName") or "").lower()
                 dec = _safe_float(o.get("OddsDecimal"), 0)
                 if dec <= 1.01 or not o.get("IsActive", True):
                     continue
-                if "yes" in name: prices.setdefault("btts_yes", dec)
-                elif "no" in name: prices.setdefault("btts_no", dec)
+                if "yes" in name:
+                    prices.setdefault("btts_yes", dec)
+                elif "no" in name:
+                    prices.setdefault("btts_no", dec)
         elif is_total:
             try:
                 hcp = float(handicap) if handicap is not None else None
             except Exception:
                 hcp = None
-            # also try parse from title like "Total Goals (2.5)"
             if hcp is None:
-                import re as _re
-                m2 = _re.search(r'(\d+\.\d+)', title)
-                if m2: hcp = float(m2.group(1))
-            if hcp is not None and abs(hcp - 2.5) < 0.01:
+                m2 = re.search(r"(\d+\.\d+)", title)
+                if m2:
+                    hcp = float(m2.group(1))
+            for o in outcomes:
+                name = str(o.get("BetName") or "").lower()
+                dec = _safe_float(o.get("OddsDecimal"), 0)
+                if dec <= 1.01 or not o.get("IsActive", True):
+                    continue
+                line = hcp
+                if line is None:
+                    m_out = re.search(r"(\d+\.\d+)", name)
+                    if m_out:
+                        line = float(m_out.group(1))
+                if line is None:
+                    continue
+                for target, suffix in ((1.5, "15"), (2.5, "25"), (3.5, "35")):
+                    if abs(line - target) < 0.01:
+                        if "over" in name:
+                            prices.setdefault(f"over{suffix}", dec)
+                        elif "under" in name:
+                            prices.setdefault(f"under{suffix}", dec)
+        elif is_clean_sheet:
+            t_norm = _norm_name(title)
+            side = None
+            if (home_n and home_n in t_norm) or "home" in t_norm:
+                side = "cs_home"
+            elif (away_n and away_n in t_norm) or "away" in t_norm:
+                side = "cs_away"
+            if side:
                 for o in outcomes:
-                    name = str(o.get("BetName") or "").lower()
+                    name = str(o.get("BetName") or "").strip().lower()
                     dec = _safe_float(o.get("OddsDecimal"), 0)
-                    if dec <= 1.01 or not o.get("IsActive", True):
-                        continue
-                    if "over" in name: prices.setdefault("over25", dec)
-                    elif "under" in name: prices.setdefault("under25", dec)
+                    if dec > 1.01 and o.get("IsActive", True) and name == "yes":
+                        prices.setdefault(side, dec)
+        elif is_combo_btts:
+            for o in outcomes:
+                name = _norm_name(str(o.get("BetName") or o.get("OutcomeName") or ""))
+                dec = _safe_float(o.get("OddsDecimal"), 0)
+                if dec <= 1.01 or not o.get("IsActive", True) or not o.get("IsDisplay", True):
+                    continue
+                toks = name.replace("/", " ").replace("&", " ").split()
+                yn = "y" if ("yes" in toks) else ("n" if ("no" in toks) else None)
+                if not yn:
+                    continue
+                side = None
+                if (toks and toks[0] == "1") or "home" in toks or (home_n and home_n in name):
+                    side = "1"
+                elif (toks and toks[0] in {"x", "draw"}) or "draw" in toks:
+                    side = "x"
+                elif (toks and toks[0] == "2") or "away" in toks or (away_n and away_n in name):
+                    side = "2"
+                if side:
+                    prices.setdefault(f"btts_{side}_{yn}", dec)
+        elif is_combo_ou25:
+            for o in outcomes:
+                name = _norm_name(str(o.get("BetName") or o.get("OutcomeName") or ""))
+                dec = _safe_float(o.get("OddsDecimal"), 0)
+                if dec <= 1.01 or not o.get("IsActive", True) or not o.get("IsDisplay", True):
+                    continue
+                if "2 5" not in name and "2.5" not in str(o.get("BetName") or "") and str(handicap or "") != "2.5":
+                    continue
+                ou = "o" if "over" in name else ("u" if "under" in name else None)
+                if not ou:
+                    continue
+                toks = name.replace("/", " ").replace("&", " ").split()
+                side = None
+                if (toks and toks[0] == "1") or "home" in toks or (home_n and home_n in name):
+                    side = "1"
+                elif (toks and toks[0] in {"x", "draw"}) or "draw" in toks:
+                    side = "x"
+                elif (toks and toks[0] == "2") or "away" in toks or (away_n and away_n in name):
+                    side = "2"
+                if side:
+                    prices.setdefault(f"ou25_{side}_{ou}", dec)
     return prices
 
 async def fetch_global_league_snapshot(client: httpx.AsyncClient, league: FootballLeague, standings: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
@@ -612,7 +762,7 @@ async def fetch_global_league_snapshot(client: httpx.AsyncClient, league: Footba
             kickoff_iso = st.replace(" ", "T") + "+00:00" if st and "+" not in st and "Z" not in st else (st or _now_iso())
         status = _global_status(ev, sb)
         hs, as_ = _global_score(sb)
-        prices = _parse_global_prices(item.get("markets") or [])
+        prices = _parse_global_prices(item.get("markets") or [], home_name=home_name, away_name=away_name)
         # map wdw by team names
         if ("home" not in prices or "away" not in prices):
             hn = _norm_name(home_name); an = _norm_name(away_name)
@@ -724,7 +874,7 @@ def _decimal_price(price: Dict[str, Any]) -> Optional[float]:
 
 
 def _extract_market_prices(emop_item: Dict[str, Any], home_name: str = "", away_name: str = "") -> Dict[str, float]:
-    """Extract 1X2 / BTTS / O2.5 / U2.5 decimal prices from one EMOP item."""
+    """Extract 1X2 / Double Chance / DNB / BTTS / O/U 1.5-3.5 prices from one EMOP item."""
     markets = emop_item.get("markets") or []
     outcomes = emop_item.get("outcomes") or []
     prices = emop_item.get("prices") or []
@@ -745,8 +895,8 @@ def _extract_market_prices(emop_item: Dict[str, Any], home_name: str = "", away_
         mid = str(o.get("marketId") or "")
         m = market_by_id.get(mid, {})
         mtype = str(m.get("marketTypeCName") or m.get("name") or "")
+        mtype_l = mtype.lower()
         name = str(o.get("name") or o.get("displayName") or "").strip().lower()
-        # Prefer outcome handicap (EMOP total-goal lines put handicap on outcome).
         hcp = o.get("handicap", m.get("handicap"))
         try:
             hcp_f = float(hcp) if hcp is not None else None
@@ -770,16 +920,36 @@ def _extract_market_prices(emop_item: Dict[str, Any], home_name: str = "", away_
                     result["away"] = price
                 else:
                     result.setdefault(f"wdw::{name}", price)
+        elif mtype == "double-chance" or "double chance" in mtype_l:
+            norm_o = _norm_name(name)
+            compact = norm_o.replace(" ", "")
+            if compact in {"1x", "home/draw", "1/x"} or (("draw" in norm_o) and (("home" in norm_o) or (home_n and home_n in norm_o))):
+                result["dc_1x"] = price
+            elif compact in {"x2", "draw/away", "x/2"} or (("draw" in norm_o) and (("away" in norm_o) or (away_n and away_n in norm_o))):
+                result["dc_x2"] = price
+            elif compact in {"12", "home/away", "1/2"} or (
+                (("home" in norm_o) or (home_n and home_n in norm_o))
+                and (("away" in norm_o) or (away_n and away_n in norm_o))
+            ):
+                result["dc_12"] = price
+        elif mtype == "draw-no-bet" or "draw no bet" in mtype_l:
+            side = _match_side_token(name, home_n, away_n)
+            if side == "home":
+                result["dnb_home"] = price
+            elif side == "away":
+                result["dnb_away"] = price
         elif mtype == "both-teams-to-score":
             if name == "yes":
                 result["btts_yes"] = price
             elif name == "no":
                 result["btts_no"] = price
-        elif mtype == "Total" and hcp_f is not None and abs(hcp_f - 2.5) < 0.01:
-            if name == "over":
-                result["over25"] = price
-            elif name == "under":
-                result["under25"] = price
+        elif mtype == "Total" and hcp_f is not None:
+            for target, suffix in ((1.5, "15"), (2.5, "25"), (3.5, "35")):
+                if abs(hcp_f - target) < 0.01:
+                    if name == "over":
+                        result[f"over{suffix}"] = price
+                    elif name == "under":
+                        result[f"under{suffix}"] = price
     return result
 
 
@@ -846,10 +1016,33 @@ def _market_prices_to_odds(prices: Dict[str, float]) -> Dict[FootballMarket, flo
         "home": FootballMarket.HOME_WIN,
         "draw": FootballMarket.DRAW,
         "away": FootballMarket.AWAY_WIN,
+        "dc_1x": FootballMarket.DC_1X,
+        "dc_12": FootballMarket.DC_12,
+        "dc_x2": FootballMarket.DC_X2,
+        "dnb_home": FootballMarket.DNB_HOME,
+        "dnb_away": FootballMarket.DNB_AWAY,
+        "over15": FootballMarket.OVER_15,
+        "under15": FootballMarket.UNDER_15,
         "over25": FootballMarket.OVER_25,
         "under25": FootballMarket.UNDER_25,
+        "over35": FootballMarket.OVER_35,
+        "under35": FootballMarket.UNDER_35,
         "btts_yes": FootballMarket.BTTS_YES,
         "btts_no": FootballMarket.BTTS_NO,
+        "cs_home": FootballMarket.HOME_CS,
+        "cs_away": FootballMarket.AWAY_CS,
+        "btts_1_y": FootballMarket.HOME_BTTS_Y,
+        "btts_1_n": FootballMarket.HOME_BTTS_N,
+        "btts_x_y": FootballMarket.DRAW_BTTS_Y,
+        "btts_x_n": FootballMarket.DRAW_BTTS_N,
+        "btts_2_y": FootballMarket.AWAY_BTTS_Y,
+        "btts_2_n": FootballMarket.AWAY_BTTS_N,
+        "ou25_1_o": FootballMarket.HOME_O25,
+        "ou25_1_u": FootballMarket.HOME_U25,
+        "ou25_x_o": FootballMarket.DRAW_O25,
+        "ou25_x_u": FootballMarket.DRAW_U25,
+        "ou25_2_o": FootballMarket.AWAY_O25,
+        "ou25_2_u": FootballMarket.AWAY_U25,
     }
     for key, market in mapping.items():
         val = prices.get(key)
@@ -1319,11 +1512,48 @@ def _format_market_key(market: str) -> str:
         "HOME_WIN": "1",
         "DRAW": "X",
         "AWAY_WIN": "2",
+        "DC_1X": "1X",
+        "DC_12": "12",
+        "DC_X2": "X2",
+        "DNB_HOME": "DNB 1",
+        "DNB_AWAY": "DNB 2",
+        "OVER_15": "O1.5",
+        "UNDER_15": "U1.5",
         "OVER_25": "O2.5",
         "UNDER_25": "U2.5",
+        "OVER_35": "O3.5",
+        "UNDER_35": "U3.5",
         "BTTS_YES": "BTTS Y",
         "BTTS_NO": "BTTS N",
+        "HOME_CS": "1 CS",
+        "AWAY_CS": "2 CS",
+        "HOME_BTTS_Y": "1 & BTTS Y",
+        "HOME_BTTS_N": "1 & BTTS N",
+        "DRAW_BTTS_Y": "X & BTTS Y",
+        "DRAW_BTTS_N": "X & BTTS N",
+        "AWAY_BTTS_Y": "2 & BTTS Y",
+        "AWAY_BTTS_N": "2 & BTTS N",
+        "HOME_O25": "1 & O2.5",
+        "HOME_U25": "1 & U2.5",
+        "DRAW_O25": "X & O2.5",
+        "DRAW_U25": "X & U2.5",
+        "AWAY_O25": "2 & O2.5",
+        "AWAY_U25": "2 & U2.5",
     }.get(market, market)
+
+
+def _market_category(market: str) -> str:
+    if market in {"HOME_WIN", "DRAW", "AWAY_WIN"}:
+        return "1x2"
+    if market in {"DC_1X", "DC_12", "DC_X2"}:
+        return "double_chance"
+    if market in {"OVER_15", "UNDER_15", "OVER_25", "UNDER_25", "OVER_35", "UNDER_35"}:
+        return "goals"
+    if market in {"BTTS_YES", "BTTS_NO"}:
+        return "btts"
+    if market in {"DNB_HOME", "DNB_AWAY", "HOME_CS", "AWAY_CS"}:
+        return "dnb_teams"
+    return "combos"
 
 
 def _event_to_fixture_payload(
@@ -1391,6 +1621,7 @@ def _event_to_fixture_payload(
             {
                 "market": ev.market.value,
                 "market_key": _format_market_key(ev.market.value),
+                "category": _market_category(ev.market.value),
                 "bookmaker": ev.bookmaker,
                 "book_odds": ev.book_odds,
                 "fair_odds": ev.fair_odds,
