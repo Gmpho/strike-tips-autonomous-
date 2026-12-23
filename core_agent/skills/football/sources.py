@@ -2923,7 +2923,9 @@ async def fetch_event_full_markets(
             except Exception as exc:
                 logger.warning("Global full markets failed for %s: %r", fixture_id, exc)
 
-        # 2) ZA EMOP fallback (expanded market request headers).
+        # 2) ZA EMOP fallback (full unfiltered market list — filtering by
+        # marketNames truncates the feed to the 4 headline markets and drops
+        # Bookings / Corners / Halves / Player Specials).
         if numeric_id is not None:
             try:
                 url = f"{ZA_BASE}/v3/Feeds/EMOP"
@@ -2932,8 +2934,6 @@ async def fetch_event_full_markets(
                     ("countryCode", "ZA"),
                     ("cultureCode", "en-ZA"),
                 ]
-                for name in EMOP_MARKET_NAMES:
-                    params.append(("marketNames", name))
                 data = await _get_json(client, url, params=params)
                 items = data if isinstance(data, list) else []
                 for item in items:
