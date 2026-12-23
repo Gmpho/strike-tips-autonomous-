@@ -63,8 +63,8 @@ export const TacticalLineupPitch: React.FC<TacticalLineupPitchProps> = ({ fixtur
       primaryColor: fixture.home.primaryColor,
       accentColor: fixture.home.accentColor,
       player: p,
-      cx: p.x,
-      cy: scope === 'home' ? 10 + p.y * 0.8 : 6.5 + p.y * 0.415,
+      cx: p.x ?? 50,
+      cy: scope === 'home' ? 10 + (p.y ?? 50) * 0.8 : 6.5 + (p.y ?? 50) * 0.415,
     });
 
     const mapAway = (p: LineupPlayer): PositionedNode => ({
@@ -74,8 +74,8 @@ export const TacticalLineupPitch: React.FC<TacticalLineupPitchProps> = ({ fixtur
       primaryColor: fixture.away.primaryColor,
       accentColor: fixture.away.accentColor,
       player: p,
-      cx: scope === 'away' ? p.x : 100 - p.x,
-      cy: scope === 'away' ? 10 + p.y * 0.8 : 93.5 - p.y * 0.415,
+      cx: scope === 'away' ? (p.x ?? 50) : 100 - (p.x ?? 50),
+      cy: scope === 'away' ? 10 + (p.y ?? 50) * 0.8 : 93.5 - (p.y ?? 50) * 0.415,
     });
 
     if (scope === 'home') return fixture.lineups.home.starters.map(mapHome);
@@ -533,7 +533,7 @@ export const TacticalLineupPitch: React.FC<TacticalLineupPitchProps> = ({ fixtur
           <div className="flex flex-col">
             {substitutions.map((sub, idx) => (
               <div
-                key={`${sub.side}-${sub.minute}-${sub.inPlayer}-${idx}`}
+                key={`${sub.side}-${sub.minute}-${(sub.inPlayer ?? sub.playerIn ?? '')}-${idx}`}
                 className="py-2.5 border-b border-theme last:border-b-0 flex items-start gap-2.5 text-xs"
               >
                 <span className="tabular font-bold text-theme-secondary w-8 shrink-0 pt-0.5">
@@ -551,15 +551,15 @@ export const TacticalLineupPitch: React.FC<TacticalLineupPitchProps> = ({ fixtur
                   <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
                     <span className="inline-flex items-center gap-0.5 font-semibold text-emerald-400">
                       <ArrowUpRight className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                      {sub.inPlayer}
+                      {(sub.inPlayer ?? sub.playerIn ?? '')}
                     </span>
                     <span className="inline-flex items-center gap-0.5 text-rose-400">
                       <ArrowDownRight className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                      {sub.outPlayer}
+                      {(sub.outPlayer ?? sub.playerOut ?? '')}
                     </span>
                   </div>
-                  {sub.reason && (
-                    <p className="text-[11px] text-theme-secondary opacity-75">{sub.reason}</p>
+                  {(sub.reason ?? '') && (
+                    <p className="text-[11px] text-theme-secondary opacity-75">{(sub.reason ?? '')}</p>
                   )}
                 </div>
               </div>

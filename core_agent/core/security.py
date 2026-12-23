@@ -64,6 +64,10 @@ async def auth_middleware(request: Request, call_next):
         or path.startswith("/mcp")
         or path.startswith("/api/league/tipster/")
         or path.startswith("/api/league/me")
+        # Football routes enforce their own auth: public teaser endpoints,
+        # Supabase JWT + entitlement on paid endpoints, and Paystack HMAC on
+        # the webhook (which cannot carry the machine API key).
+        or path.startswith("/api/football/")
     ):
         return await call_next(request)
 

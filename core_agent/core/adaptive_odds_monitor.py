@@ -2924,6 +2924,9 @@ class AdaptiveOddsMonitor:
             # otherwise races added by the spine never receive form or prices.
             _apply_fallback_merges(state, bf_snapshot, ss_snapshot, sb_snapshot)
             _apply_sportybet_spine(state, sb_snapshot)
+            # Spine sources (HK SportyBet/Betfair) can re-add races after the
+            # first close pass; re-close so a stale/yesterday card cannot survive.
+            state["events"] = _close_overdue_races(state.get("events") or {})
             if not state["events"]:
                 state = _recover_empty_snapshot(state)
             state["count"] = len(state["events"])
@@ -3116,6 +3119,9 @@ class AdaptiveOddsMonitor:
                 # the spine or spine-only races stay unpriced and unformed.
                 _apply_fallback_merges(state, bf_snapshot, ss_snapshot, sb_snapshot)
                 _apply_sportybet_spine(state, sb_snapshot)
+                # Re-close after spine adds (prevents stale HK SportyBet cards
+                # from being reintroduced after the pre-spine close pass).
+                state["events"] = _close_overdue_races(state.get("events") or {})
                 if not state["events"]:
                     state = _recover_empty_snapshot(state)
                 state["count"] = len(state["events"])

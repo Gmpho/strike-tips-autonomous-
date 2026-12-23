@@ -338,10 +338,12 @@ class SportyBetAPI:
                 r_num = int(r.get("number") or 0)
                 start_at = r.get("start_at") or ""
                 race_time = "00:00"
+                start_epoch = None
                 if start_at:
                     try:
                         dt = datetime.fromisoformat(start_at.replace("Z", "+00:00"))
                         race_time = dt.strftime("%H:%M")
+                        start_epoch = int(dt.timestamp())
                     except Exception:
                         pass
 
@@ -402,7 +404,7 @@ class SportyBetAPI:
                     })
 
                 eid = f"sportybet_{rid}"
-                events[eid] = {
+                event = {
                     "id": eid,
                     "en": f"{m_country}: {course}",
                     "course": course,
@@ -414,6 +416,13 @@ class SportyBetAPI:
                     "runners": runners,
                     "price_source": "sportybet",
                 }
+                # Preserve exact start time so monitor/snapshot pruning can close
+                # the race by date+time (bare HH:MM rolls to the nearest day and
+                # resurrects yesterday's HK cards as "upcoming").
+                if start_epoch:
+                    event["bw_start_epoch"] = start_epoch
+                    event["start_at"] = start_at
+                events[eid] = event
 
         return {"events": events, "count": len(events), "fetch_ok": True}
 

@@ -1,7 +1,10 @@
-// v2.17.0 — PDF polish + cache safety: never cache HTML fallback as JS asset.
-const CACHE_VERSION = 'v2.17.0';
+// v2.20.0 — Offline football: cache keyless cross-origin API reads (Modal /
+// Worker), cache club/league badge images, and fall back to the cached SPA
+// shell for deep links like /football.
+const CACHE_VERSION = 'v2.20.0';
 const STATIC_CACHE = `strike-static-${CACHE_VERSION}`;
 const DYNAMIC_CACHE = `strike-dynamic-${CACHE_VERSION}`;
+const IMAGE_CACHE = `strike-images-${CACHE_VERSION}`;
 
 // User-scoped endpoints must NEVER be written to Cache Storage.
 //
@@ -25,6 +28,41 @@ function isUserScoped(request, url) {
     (p) => url.pathname === p || url.pathname.startsWith(`${p}/`)
   );
 }
+
+// Keyless direct-origin APIs (mirrors src/lib/backend-origin.ts). Football
+// fixtures/standings/results/match-center go straight to Modal, and racing
+// reads go to the Cloudflare Worker, so they never hit the same-origin branch
+// below. User-scoped and Authorization-bearing reads stay network-only.
+const KEYLESS_API_ORIGINS = [
+  'https://gmpho--strike-tips-racing-serve-api.modal.run',
+  'https://striketips-mcp.gmphorg379.workers.dev',
+];
+
+// Club crests come from ESPN's CDN and league badges from API-Football's
+// media CDN. Browsers request them as no-cors <img> loads, so responses are
+// opaque (status 0) and must be cached with a dedicated image strategy.
+const BADGE_IMAGE_HOSTS = [
+  'a.espncdn.com',
+  'media.api-sports.io',
+];
+
+function isBadgeImageRequest(url) {
+  if (!BADGE_IMAGE_HOSTS.some((host) => url.hostname === host || url.hostname.endsWith(`.${host}`))) {
+    return false;
+  }
+  return /\.(png|jpe?g|webp|svg|gif|avif)$/i.test(url.pathname);
+}
+
+// League badges used in the static LEAGUES map. Pre-cache them at install so
+// the league tabs/detail headers still show crests on a first offline launch.
+const LEAGUE_BADGE_URLS = [
+  'https://media.api-sports.io/football/leagues/288.png', // PSL
+  'https://media.api-sports.io/football/leagues/39.png',  // EPL
+  'https://media.api-sports.io/football/leagues/2.png',   // UCL
+  'https://media.api-sports.io/football/leagues/140.png', // La Liga
+  'https://media.api-sports.io/football/leagues/135.png', // Serie A
+  'https://media.api-sports.io/football/leagues/78.png',  // Bundesliga
+];
 
 // Core assets to pre-cache immediately on SW installation (App Shell)
 const APP_SHELL = [
@@ -63,7 +101,30 @@ self.addEventListener('install', (event) => {
       });
     })
   );
+  event.waitUntil(precacheBadgeImages());
 });
+
+async function precacheBadgeImages() {
+  try {
+    const cache = await caches.open(IMAGE_CACHE);
+    await Promise.allSettled(LEAGUE_BADGE_URLS.map(async (url) => {
+      const req = new Request(url, { mode: 'no-cors' });
+      if (await cache.match(req, { ignoreVary: true })) return;
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 8000);
+      try {
+        const response = await fetch(req, { signal: controller.signal });
+        if (response && (response.ok || response.type === 'opaque')) {
+          await cache.put(req, response);
+        }
+      } finally {
+        clearTimeout(timer);
+      }
+    }));
+  } catch (err) {
+    console.warn('[SW] Badge pre-cache skipped:', err);
+  }
+}
 
 // Limit total cache storage to 30 MB — evict oldest entries when exceeded
 const MAX_CACHE_SIZE = 30 * 1024 * 1024; // 30 MB
@@ -141,6 +202,23 @@ self.addEventListener('fetch', (event) => {
 
   // 2. Ignore Chrome extensions, dev-server HMR websockets, or Ollama requests
   if (url.origin !== location.origin) {
+    // Club/league badge images (ESPN + API-Football CDNs): cache them so the
+    // crests still render offline instead of falling back to initials.
+    if (isBadgeImageRequest(url)) {
+      event.respondWith(badgeImageFirst(request));
+      return;
+    }
+    // Keyless backend API reads (e.g. direct Modal /api/football/*): cache
+    // network-first with offline fallback so the last feed still renders.
+    // Never cache the user-scoped paths or requests carrying Authorization.
+    if (
+      url.pathname.startsWith('/api/') &&
+      KEYLESS_API_ORIGINS.includes(url.origin) &&
+      !isUserScoped(request, url)
+    ) {
+      event.respondWith(networkFirst(request));
+      return;
+    }
     // For external static assets (e.g., Telegram scripts or Web Fonts), we can cache them dynamically
     if (url.pathname.endsWith('.js') || url.hostname.includes('telegram.org') || url.hostname.includes('fonts.')) {
       event.respondWith(staleWhileRevalidate(request));
@@ -215,6 +293,27 @@ async function cacheFirst(request) {
   }
 }
 
+// Strategy: Cache First for remote badge/crest images. Opaque no-cors image
+// responses have status 0, so accept them alongside normal 2xx responses.
+async function badgeImageFirst(request) {
+  const cache = await caches.open(IMAGE_CACHE);
+  const cached = await cache.match(request, { ignoreVary: true });
+  if (cached) return cached;
+  try {
+    const response = await fetch(request);
+    if (response && (response.ok || response.type === 'opaque')) {
+      try {
+        await cache.put(request, response.clone());
+      } catch (err) {
+        // Cache quota / opaque-response edge case — still return the image.
+      }
+    }
+    return response;
+  } catch (err) {
+    return new Response('', { status: 504, statusText: 'Badge unavailable offline' });
+  }
+}
+
 // Strategy: Network First, fallback to Cache, then fallback to offline.html
 async function networkFirst(request) {
   // Hard guard: an authenticated response must never enter Cache Storage,
@@ -236,8 +335,12 @@ async function networkFirst(request) {
     const cached = await caches.match(request);
     if (cached) return cached;
 
-    // If it's a page navigation request, show the offline fallback page
+    // If it's a page navigation request, fall back to the cached app shell
+    // first so unvisited SPA routes (/football-stats, etc.) still boot offline,
+    // then to the dedicated offline page.
     if (request.headers.get('Accept')?.includes('text/html')) {
+      const shell = (await caches.match('/index.html')) || (await caches.match('/'));
+      if (shell) return shell;
       const fallback = await caches.match('/offline.html');
       if (fallback) return fallback;
     }

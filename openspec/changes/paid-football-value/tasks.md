@@ -6,10 +6,10 @@
 - [x] Add `PAYSTACK_SECRET_KEY=` placeholder to `.env.example`.
 - [x] Add unit tests in `core_agent/tests/test_football_value.py`.
 - [ ] Run local/Docker suite: `docker exec strike-bot-new python -m pytest core_agent/tests/test_football_value.py -v` (and full `core_agent/tests/`).
-- [ ] Apply `supabase/schemas/football.sql` to the Strike Tips Supabase project (`supabase db push` or `psql -f`).
-- [ ] With explicit sign-off on protected path `core_agent/api_pkg/__init__.py`: import `football` from `core_agent.routes` and call `app.include_router(football.router)`.
-- [ ] Add `/api/football/fixtures`, `/api/football/free-pick`, `/api/football/entitlement`, `/api/football/evaluate`, `/api/football/alerts/check`, and `/api/football/webhooks/paystack` to `SAFE_PATHS` in `core_agent/core/security.py` (they enforce their own JWT/entitlement or HMAC auth).
-- [ ] Set `PAYSTACK_SECRET_KEY` in Modal secrets and verify webhook test delivery from Paystack dashboard.
+- [x] Apply `supabase/schemas/football.sql` to the Strike Tips Supabase project (`supabase db push` or `psql -f`) — applied via migrations `football_schema_v1`, `football_schema_grants_v1`, `football_edges_policy_merge_v1`; repo schema synced (grants + merged edge policies).
+- [x] With explicit sign-off on protected path `core_agent/api_pkg/__init__.py`: import `football` from `core_agent.routes` and call `app.include_router(football.router)`.
+- [x] Add `/api/football/*` to `core_agent/core/security.py` auth allowlist (routes enforce their own JWT/entitlement or Paystack HMAC auth).
+- [ ] Set `PAYSTACK_SECRET_KEY` in Modal secrets (`strike-tips-paystack`, already attached in `core_agent/core/modal_app.py`) and verify webhook test delivery from Paystack dashboard — blocked on real key value.
 - [ ] Build `FootballView` behind `strike-tips-hud/src/lib/beta.ts` (`football`) flag once backend endpoints are live.
 - [ ] Wire EPL + PSL fixture/odds/result ingestion job without adding a new Modal cron or heavy Cloudflare KV writes.
 - [x] Build `FootballView` preview suite (`LiveScoreTicker`, `ClubBadge`, `OddsButton`, `MatchCenterDrawer` with Goal Scorers Timeline & `TacticalLineupPitch`, `BetSlipWidget`, `sampleData`).

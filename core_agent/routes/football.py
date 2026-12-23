@@ -1,14 +1,15 @@
 """Paid Football API routes for Strike Tips.
 
 Auth model:
-- Public teaser: GET /api/football/fixtures, GET /api/football/free-pick
+- Public teaser: GET /api/football/fixtures, /results, /standings, /free-pick
 - Paid routes:   Supabase Bearer JWT + active ``premium_entitlements`` row
                  (``football`` or ``pro_bundle``) — never trust client flags.
 - Webhook:       POST /api/football/webhooks/paystack verified via HMAC-SHA512
                  using PAYSTACK_SECRET_KEY (fails closed if unset or invalid).
 
-Note: Mount in core_agent/api_pkg/__init__.py and allowlist public/JWT paths
-in core_agent/core/security.py only after explicit approval (protected path).
+Data sources (real, no mock):
+- Betway ZA public feeds (fixtures + odds) — primary
+- ESPN public APIs (standings + scoreboard results/stats) — enrichment/fallback
 """
 
 from __future__ import annotations
@@ -36,6 +37,13 @@ from core_agent.skills.football.models import (
     TeamStrength,
 )
 from core_agent.skills.football.poisson import evaluate_fixture
+from core_agent.skills.football.sources import (
+    DEFAULT_LEAGUES,
+    fetch_all_fixtures,
+    fetch_match_center,
+    fetch_recent_results,
+    fetch_standings_payload,
+)
 
 logger = logging.getLogger("football-routes")
 
@@ -129,7 +137,20 @@ def _require_football_entitlement(authorization: Optional[str]) -> str:
     return user_id
 
 
-def _load_fixtures(league: Optional[str], limit: int) -> List[dict]:
+def _resolve_leagues(league: Optional[str]) -> Optional[List[FootballLeague]]:
+    if not league or league.upper() in {"ALL", "*"}:
+        return None
+    parts = [p.strip().upper() for p in league.split(",") if p.strip()]
+    resolved: List[FootballLeague] = []
+    for p in parts:
+        try:
+            resolved.append(FootballLeague(p))
+        except Exception:
+            continue
+    return resolved or None
+
+
+def _load_fixtures_db(league: Optional[str], limit: int) -> List[dict]:
     from core_agent.db.client import get_service_client
 
     query = (
@@ -150,16 +171,88 @@ def _load_fixtures(league: Optional[str], limit: int) -> List[dict]:
 
 @router.get("/fixtures")
 async def list_fixtures(
-    league: Optional[str] = Query(default=None, max_length=24),
-    limit: int = Query(default=25, ge=1, le=100),
+    league: Optional[str] = Query(default=None, max_length=64),
+    limit: int = Query(default=200, ge=1, le=500),
+    source: str = Query(default="live", pattern="^(live|db)$"),
+    include_prices: bool = Query(default=True),
 ):
-    """Public teaser list of upcoming fixtures (no paid edge math exposed)."""
+    """Public fixtures feed (real Betway ZA odds + ESPN standings enrichment)."""
+    if source == "db":
+        try:
+            rows = _load_fixtures_db(league, limit)
+        except Exception as exc:
+            logger.warning("fixtures DB lookup unavailable: %r", exc)
+            return {"fixtures": [], "source": "db", "note": "Football DB not configured yet."}
+        return {"fixtures": rows[:limit], "source": "db"}
+
     try:
-        rows = _load_fixtures(league, limit)
+        leagues = _resolve_leagues(league)
+        payload = await fetch_all_fixtures(leagues=leagues, include_prices=include_prices)
+        # Trim to limit while preserving per-league structure.
+        fixtures = (payload.get("fixtures") or [])[:limit]
+        payload["fixtures"] = fixtures
+        payload["count"] = len(fixtures)
+        return payload
     except Exception as exc:
-        logger.warning("fixtures lookup unavailable: %r", exc)
-        return {"fixtures": [], "note": "Football feed not configured yet."}
-    return {"fixtures": rows}
+        logger.exception("live fixtures failed: %r", exc)
+        # Honest empty response (never mock data).
+        return {
+            "ok": False,
+            "fixtures": [],
+            "leagues": [],
+            "source": "live",
+            "error": "Football feed temporarily unavailable.",
+        }
+
+
+@router.get("/results")
+async def list_results(
+    league: Optional[str] = Query(default=None, max_length=64),
+    days: int = Query(default=5, ge=1, le=14),
+    limit: int = Query(default=60, ge=1, le=200),
+):
+    """Public recent results feed (real ESPN scoreboard data)."""
+    try:
+        leagues = _resolve_leagues(league)
+        payload = await fetch_recent_results(leagues=leagues, days_back=days)
+        payload["results"] = (payload.get("results") or [])[:limit]
+        payload["count"] = len(payload["results"])
+        return payload
+    except Exception as exc:
+        logger.exception("results fetch failed: %r", exc)
+        return {"ok": False, "results": [], "source": "espn_scoreboard", "error": "Results temporarily unavailable."}
+
+
+@router.get("/standings")
+async def list_standings(
+    league: Optional[str] = Query(default=None, max_length=64),
+):
+    """Public standings feed (real ESPN standings)."""
+    try:
+        leagues = _resolve_leagues(league)
+        return await fetch_standings_payload(leagues=leagues)
+    except Exception as exc:
+        logger.exception("standings fetch failed: %r", exc)
+        return {"ok": False, "standings": [], "source": "espn_standings", "error": "Standings temporarily unavailable."}
+
+
+@router.get("/match-center")
+async def get_match_center(
+    league: str = Query(..., min_length=2, max_length=20),
+    home: str = Query(..., min_length=1, max_length=120),
+    away: str = Query(..., min_length=1, max_length=120),
+    kickoff: str = Query(default="", max_length=64),
+):
+    """Public match-center details (real ESPN summary: stats/timeline/lineups)."""
+    try:
+        lg = FootballLeague(league.upper())
+    except Exception:
+        return {"ok": False, "error": f"Unknown league '{league}'."}
+    try:
+        return await fetch_match_center(lg, home=home, away=away, kickoff_iso=kickoff)
+    except Exception as exc:
+        logger.warning("match-center failed for %s %s v %s: %r", league, home, away, exc)
+        return {"ok": False, "source": "espn_summary", "error": "Match center temporarily unavailable."}
 
 
 @router.get("/free-pick")

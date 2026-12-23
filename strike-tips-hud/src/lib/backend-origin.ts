@@ -33,7 +33,7 @@ const MODAL_KEYLESS_EXACT = new Set([
 ])
 
 // Prefixes keyless on Modal (boundary-aware: exact or followed by '/').
-const MODAL_KEYLESS_PREFIXES = ['/api/legal/']
+const MODAL_KEYLESS_PREFIXES = ['/api/legal/', '/api/football/']
 
 function matchesPrefix(path: string, prefix: string): boolean {
   return path === prefix || path.startsWith(prefix.endsWith('/') ? prefix : prefix + '/')

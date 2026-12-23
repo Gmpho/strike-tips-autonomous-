@@ -46,7 +46,7 @@ BROWSER_PROFILE_DIR = "/app/browser/profile"
 # so the ATR browser tier always writes its profile outside the data volume.
 VOLUMES = {"/app/data": data_volume, "/app/browser": browser_volume}
 
-secrets = [modal.Secret.from_name("strike-tips-secrets"), modal.Secret.from_name("strike-tips-api-key"), modal.Secret.from_name("strike-tips-search"), modal.Secret.from_name("supabase-strike-tips"), modal.Secret.from_name("cloudflare-kv")]
+secrets = [modal.Secret.from_name("strike-tips-secrets"), modal.Secret.from_name("strike-tips-api-key"), modal.Secret.from_name("strike-tips-search"), modal.Secret.from_name("supabase-strike-tips"), modal.Secret.from_name("cloudflare-kv"), modal.Secret.from_name("strike-tips-paystack")]
 
 
 # ── ASGI: FastAPI + Telegram webhook ──────────────────────────────────
@@ -66,9 +66,12 @@ secrets = [modal.Secret.from_name("strike-tips-secrets"), modal.Secret.from_name
          # exhausted provider quota (only the first meeting analysed). The
          # heartbeat is the documented owner; opt this side out as docker does.
          "SCHEDULER_DISABLE": "europe_scan"},
-    scaledown_window=60,
+    # Keep one container warm so idle-tab returns don't hit a cold start
+    # (football fixtures aggregate 6 leagues and can exceed the HUD timeout
+    # on cold boot). scaledown_window keeps burst containers alive a bit longer.
+    scaledown_window=300,
     startup_timeout=300,
-    min_containers=0,
+    min_containers=1,
     max_containers=3,
 )
 @modal.concurrent(max_inputs=10)

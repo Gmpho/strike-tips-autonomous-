@@ -4,9 +4,17 @@
 export const STORAGE_KEYS = {
   BET_SLIP: 'st_bet_slip_v1',
   FOOTBALL_PRESETS: 'st_football_presets_v1',
+  FOOTBALL_FIXTURES_CACHE: 'st_football_fixtures_cache_v1',
+  FOOTBALL_RESULTS_CACHE: 'st_football_results_cache_v1',
+  FOOTBALL_STANDINGS_CACHE: 'st_football_standings_cache_v1',
   PREDICTOR_WEIGHTS: 'st_predictor_weights_v1',
   CALC_PREFS: 'st_calc_prefs_v1',
 } as const;
+
+export interface CachedEntry<T> {
+  savedAt: string;
+  data: T;
+}
 
 export function loadLocalJson<T>(key: string, fallback: T): T {
   try {
@@ -27,4 +35,17 @@ export function saveLocalJson<T>(key: string, value: T): void {
   } catch {
     // Storage quota full or blocked — fail silently in client UI
   }
+}
+
+/** Last-good snapshot helper for offline reads (football fixtures/stats). */
+export function loadCachedEntry<T>(key: string): CachedEntry<T> | null {
+  const parsed = loadLocalJson<CachedEntry<T> | null>(key, null);
+  if (!parsed || typeof parsed !== 'object' || typeof parsed.savedAt !== 'string' || !('data' in parsed)) {
+    return null;
+  }
+  return parsed;
+}
+
+export function saveCachedEntry<T>(key: string, data: T, savedAt = new Date().toISOString()): void {
+  saveLocalJson<CachedEntry<T>>(key, { savedAt, data });
 }

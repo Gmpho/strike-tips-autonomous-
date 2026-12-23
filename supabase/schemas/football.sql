@@ -78,12 +78,14 @@ create policy football_fixtures_public_read on public.football_fixtures for sele
 create policy football_fixtures_service_all on public.football_fixtures for all
     to service_role using (true) with check (true);
 
--- Edges: free pick readable by all; paid edges readable only with active entitlement.
-create policy football_edges_free_read on public.football_edges for select
-    using (is_free_pick = true);
-create policy football_edges_entitled_read on public.football_edges for select
+-- Edges: one SELECT policy per role (avoids multiple_permissive_policies advisor).
+-- anon sees free picks; authenticated sees free picks plus paid edges with active entitlement.
+create policy football_edges_anon_free_read on public.football_edges for select
+    to anon using (is_free_pick = true);
+create policy football_edges_authenticated_read on public.football_edges for select
     to authenticated using (
-        exists (
+        is_free_pick = true
+        or exists (
             select 1 from public.premium_entitlements e
             where e.user_id = (select auth.uid())
               and e.feature in ('football', 'pro_bundle')
@@ -112,3 +114,17 @@ create index if not exists football_edges_free_idx
     where is_free_pick = true;
 create index if not exists football_alert_rules_user_idx
     on public.football_alert_rules (user_id);
+
+-- API role grants (migration football_schema_grants_v1).
+-- Supabase default privileges only give REFERENCES/TRIGGER/TRUNCATE, so DML must be explicit.
+grant select on public.premium_entitlements to authenticated;
+grant all on public.premium_entitlements to service_role;
+
+grant select on public.football_fixtures to anon, authenticated;
+grant all on public.football_fixtures to service_role;
+
+grant select on public.football_edges to anon, authenticated;
+grant all on public.football_edges to service_role;
+
+grant select, insert, update, delete on public.football_alert_rules to authenticated;
+grant all on public.football_alert_rules to service_role;

@@ -8,6 +8,7 @@ interface OddsButtonProps {
   format: OddsFormat;
   highlightEdge?: boolean;
   selected?: boolean;
+  disabled?: boolean;
   onClick?: () => void;
   compact?: boolean;
 }
@@ -18,14 +19,19 @@ export const OddsButton: React.FC<OddsButtonProps> = ({
   format,
   highlightEdge = false,
   selected = false,
+  disabled = false,
   onClick,
   compact = false,
 }) => {
-  const isUp = quote.direction === 'up';
-  const isDown = quote.direction === 'down';
+  const hasPrice = typeof quote.current === 'number' && quote.current > 1;
+  const isUp = hasPrice && quote.direction === 'up';
+  const isDown = hasPrice && quote.direction === 'down';
+  const isDisabled = disabled || !hasPrice;
 
   const toneClass = selected
     ? 'bg-emerald-600 border-emerald-400 text-white shadow-sm ring-1 ring-emerald-400/50'
+    : isDisabled
+    ? 'bg-theme-secondary/60 border-theme text-theme-secondary opacity-60 cursor-not-allowed'
     : isUp
     ? 'bg-emerald-500/15 border-emerald-500/50 text-emerald-400'
     : isDown
@@ -34,16 +40,13 @@ export const OddsButton: React.FC<OddsButtonProps> = ({
     ? 'bg-emerald-500/12 border-emerald-500/40 text-emerald-400'
     : 'bg-theme-secondary border-theme text-theme-primary hover:border-emerald-500/40';
 
-  const ariaMovement = isUp
-    ? ', odds rose'
-    : isDown
-    ? ', odds shortened'
-    : '';
+  const ariaMovement = isUp ? ', odds rose' : isDown ? ', odds shortened' : '';
 
   return (
     <button
       type="button"
-      onClick={onClick}
+      onClick={isDisabled ? undefined : onClick}
+      disabled={isDisabled}
       aria-pressed={selected}
       aria-label={`${label} ${formatOdds(quote.current, format)}${ariaMovement}${selected ? ', in bet slip' : ''}`}
       className={`min-h-[42px] rounded-xl border transition-all duration-200 flex items-center justify-between gap-1 ${
@@ -55,18 +58,8 @@ export const OddsButton: React.FC<OddsButtonProps> = ({
       </span>
       <span className="inline-flex items-center gap-1 tabular font-bold text-xs sm:text-sm whitespace-nowrap">
         {formatOdds(quote.current, format)}
-        {isUp && (
-          <ArrowUp
-            className={`w-3 h-3 ${selected ? 'text-white' : 'text-emerald-400'} transition-transform duration-200 -translate-y-px`}
-            aria-hidden="true"
-          />
-        )}
-        {isDown && (
-          <ArrowDown
-            className={`w-3 h-3 ${selected ? 'text-white' : 'text-rose-400'} transition-transform duration-200 translate-y-px`}
-            aria-hidden="true"
-          />
-        )}
+        {isUp && <ArrowUp className={`w-3 h-3 ${selected ? 'text-white' : 'text-emerald-400'}`} aria-hidden="true" />}
+        {isDown && <ArrowDown className={`w-3 h-3 ${selected ? 'text-white' : 'text-rose-400'}`} aria-hidden="true" />}
       </span>
     </button>
   );

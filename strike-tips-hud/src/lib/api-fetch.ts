@@ -7,12 +7,15 @@ const RETRY_DELAYS = [1000, 2000]
 // cold backend hangs for minutes — cap every call so the UI fails fast
 // instead of pending for 2.5 min (Sep-2026 outage pattern).
 const DIRECT_TIMEOUT_MS = 25_000
+const FOOTBALL_TIMEOUT_MS = 60_000
 const PODCAST_GEN_TIMEOUT_MS = 65_000
 const PODCAST_TTS_TIMEOUT_MS = 45_000
 
 function timeoutForUrl(url: string): number {
   if (url.includes('/api/podcast/generate')) return PODCAST_GEN_TIMEOUT_MS
   if (url.includes('/api/podcast/synthesize-line')) return PODCAST_TTS_TIMEOUT_MS
+  // Football fixtures aggregate 6 leagues + standings; cold Modal starts can exceed 25s.
+  if (url.includes('/api/football/')) return FOOTBALL_TIMEOUT_MS
   return DIRECT_TIMEOUT_MS
 }
 

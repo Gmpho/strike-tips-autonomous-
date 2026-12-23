@@ -8,6 +8,13 @@ import { cronFetchBetway, cronFetchSportyBet, RAW_CURSOR_KEY, RAW_SLOTS } from "
 import { createTrafficFetcher } from "./betway-traffic";
 import { BETFAIR_FORM_KEY, cronFetchBetfairForm } from "./betfair-form";
 import { RACING_ODDS_KEY, cronFetchRacingOdds } from "./racing-odds";
+import {
+  FOOTBALL_INTERNAL_REFRESH_PATH,
+  decodeFeedProxyTarget,
+  handleFootballZaRefresh,
+  resolveFootballZaFeed,
+  triggerFootballZaRefresh,
+} from "./football-za";
 
 // The cron's colo is refused by Betway; HUD requests arrive at a colo that
 // answers 200. Refresh from that traffic instead, in the background.
@@ -47,6 +54,8 @@ export interface Env {
   EXA_API_KEY?: string;
   DB: D1Database;
   ODDS_KV: KVNamespace;
+  /** Service binding to this Worker; lets scheduled() reach the placed fetch(). */
+  SELF?: Fetcher;
 }
 
 // ── Security helpers ────────────────────────────────────────────────
@@ -788,6 +797,75 @@ async function handleGET(request: Request, url: URL, env: Env, ctx?: ExecutionCo
       }
     }
 
+    // ── Betway ZA Football feeds proxy ─────────────────────────────────────────
+    // Modal/cloud egress can be blocked by Betway feeds. Proxy through CF edge.
+    // Host allowlisted to prevent open-proxy abuse.
+    if (path === "/api/fetch-football-feed") {
+      // Public read proxy: host allowlist prevents open-proxy abuse.
+      // `u` is URL-safe base64 of the target URL: Cloudflare's edge WAF
+      // rejects a raw `?url=https%3A...` from Modal with its own 403 page
+      // before this Worker even runs. Opaque base64 passes the WAF.
+      // Do NOT run `u` through getStr(): its 500-char cap truncated 20-event
+      // EMOP targets (~780 chars) and made upstream report missing cultureCode.
+      let target = (q.get("url") || "").slice(0, 4096);
+      const encoded = q.get("u") || "";
+      if (!target && encoded) {
+        const decoded = decodeFeedProxyTarget(encoded);
+        if (decoded === null) return json({ error: "invalid_u" }, 400);
+        target = decoded;
+      }
+      let u: URL;
+      try { u = new URL(target); } catch { return json({ error: "invalid_url" }, 400); }
+      const allowedHosts = new Set(["feeds-za2.betwayafrica.com", "feeds-roa2.betwayafrica.com", "feeds-api.betwayafrica.com"]);
+      if (!allowedHosts.has(u.hostname) || !u.pathname.startsWith("/br/_apis/sport/")) {
+        return json({ error: "host_not_allowed" }, 400);
+      }
+      // ZA league feeds + EMOP prices: D1 cache maintained by the placed
+      // refresh (cron via SELF binding + on-demand refresh from this handler).
+      const zaCached = await resolveFootballZaFeed(u, env);
+      if (zaCached) {
+        return new Response(zaCached.body, { status: zaCached.status, headers: zaCached.headers });
+      }
+      const cacheKey = `fbfeed:${u.toString()}`;
+      const freshTtlMs = 60_000;
+      const now = Date.now();
+      const memCached = betwayMemoryCache.get(cacheKey);
+      if (memCached && now < memCached.expiresAt) {
+        return new Response(memCached.body, { status: memCached.status, headers: { "Content-Type": memCached.contentType, "X-Cache": "HIT-EDGE-MEM" } });
+      }
+      const lastGood = await readLastGood(cacheKey);
+      if (lastGood && lastGood.ageMs >= 0 && lastGood.ageMs < freshTtlMs) {
+        return new Response(lastGood.body, { status: 200, headers: { "Content-Type": lastGood.contentType, "X-Cache": "HIT-EDGE-SHARED", "X-Stale-Age-Ms": String(lastGood.ageMs) } });
+      }
+      try {
+        const upstream = await fetch(u.toString(), {
+          headers: {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            "Accept": "application/json, text/plain, */*",
+            "Accept-Language": "en-ZA,en;q=0.9",
+            "Origin": "https://www.betway.co.za",
+            "Referer": "https://www.betway.co.za/sport/soccer",
+          },
+        });
+        const body = await upstream.text();
+        const contentType = upstream.headers.get("Content-Type") || "application/json";
+        if (upstream.status === 200 && body.length > 20) {
+          betwayMemoryCache.set(cacheKey, { body, status: upstream.status, contentType, expiresAt: now + freshTtlMs });
+          await writeLastGood(cacheKey, body, contentType);
+        } else if (memCached || lastGood) {
+          const stale = memCached ?? lastGood!;
+          return new Response(stale.body, { status: 200, headers: { "Content-Type": stale.contentType, "X-Cache": "STALE-FALLBACK" } });
+        }
+        return new Response(body, { status: upstream.status, headers: { "Content-Type": contentType, "X-Cache": "MISS" } });
+      } catch (err) {
+        if (memCached || lastGood) {
+          const stale = memCached ?? lastGood!;
+          return new Response(stale.body, { status: 200, headers: { "Content-Type": stale.contentType, "X-Cache": "STALE-FALLBACK" } });
+        }
+        return json({ error: "football_feed_proxy_failed", detail: String(err) }, 502);
+      }
+    }
+
     return json({ error: "not found" }, 404);
   } catch {
     return json({ error: "internal error" }, 500);
@@ -1030,6 +1108,13 @@ export default {
     }
 
     try {
+      // Internal placed refresh endpoint: called by scheduled() through the
+      // SELF service binding. Secret-gated here because the Worker route is
+      // also publicly reachable.
+      if (pathname === FOOTBALL_INTERNAL_REFRESH_PATH) {
+        return await handleFootballZaRefresh(request, env);
+      }
+
       if (pathname === "/mcp") {
         const resp = await handleMCP(request, env);
         // Add CORS headers to MCP response
@@ -1087,5 +1172,9 @@ export default {
         .then((r) => console.log("racing-odds-cron", JSON.stringify(r)))
         .catch((e) => console.error("racing-odds-cron failed", String(e))),
     );
+    // Football ZA feeds: fetch handler runs in the placed colo (South Africa),
+    // unlike this scheduled() invocation. SELF.fetch hops to that handler via
+    // the service binding so Betway ZA answers 200 and D1 gets real prices.
+    triggerFootballZaRefresh(env, ctx);
   },
 };

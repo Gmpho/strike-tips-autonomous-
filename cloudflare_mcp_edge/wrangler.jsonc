@@ -3,6 +3,13 @@
   "main": "src/index.ts",
   "compatibility_date": "2026-06-25",
   "compatibility_flags": ["nodejs_compat"],
+  // Feeds-za2.betwayafrica.com refuses non-SA Cloudflare egress; the nearest
+  // data center to Azure South Africa North is JNB. Explicit Placement Hint
+  // (not smart mode) because cron-only/low-traffic Workers never gather enough
+  // smart-placement measurements. Applies to the default fetch() handler only.
+  "placement": {
+    "region": "azure:southafricanorth"
+  },
   "vars": {
     "BACKEND_API_URL": "https://gmpho--strike-tips-racing-serve-api.modal.run"
   },
@@ -14,6 +21,13 @@
   "kv_namespaces": [{
     "binding": "ODDS_KV",
     "id": "3e60752804c4489c9542a6e211ea549d"
+  }],
+  // Self-binding: scheduled() is not placed, so it calls the Worker's own
+  // fetch() handler through SELF to run the football refresh in the placed
+  // (South African) colo. Binding a Worker to itself is the documented pattern.
+  "services": [{
+    "binding": "SELF",
+    "service": "striketips-mcp"
   }],
   "triggers": {
     // Hourly fallback only. The 5-minute refresh now rides on HUD traffic

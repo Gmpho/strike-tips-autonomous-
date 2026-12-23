@@ -4,6 +4,8 @@ import { X } from 'lucide-react';
 import { ClubBadge } from './ClubBadge';
 import { OddsButton } from './OddsButton';
 import { TacticalLineupPitch } from './TacticalLineupPitch';
+import { apiFetch } from '../../lib/api-fetch';
+import { loadCachedEntry, saveCachedEntry } from '../../lib/local-prefs';
 import {
   LEAGUES,
   formatOdds,
@@ -209,6 +211,16 @@ const MomentumChart: React.FC<{
   );
 };
 
+type MatchCenterPayload = {
+  ok?: boolean;
+  source?: string;
+  stats?: { rows?: Array<{label:string; home:number|null; away:number|null}>; possession?: [number,number] };
+  events?: MatchEvent[];
+  lineups?: any;
+  h2h?: any;
+  matchInfo?: { venue?: string|null; referee?: string|null; attendance?: number|null };
+};
+
 export const MatchCenterDrawer: React.FC<MatchCenterDrawerProps> = ({
   fixture,
   oddsFormat,
@@ -218,6 +230,8 @@ export const MatchCenterDrawer: React.FC<MatchCenterDrawerProps> = ({
   onToggleSelection,
 }) => {
   const [tab, setTab] = useState<DrawerTab>('tracker');
+  const [matchCenter, setMatchCenter] = useState<MatchCenterPayload | null>(null);
+  const [mcLoading, setMcLoading] = useState(false);
 
   useEffect(() => {
     if (!fixture) return;
@@ -228,7 +242,72 @@ export const MatchCenterDrawer: React.FC<MatchCenterDrawerProps> = ({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [fixture, onClose]);
 
+  useEffect(() => {
+    if (!fixture) { setMatchCenter(null); return; }
+    let cancelled = false;
+    const cacheKey = `st_football_mc_v1:${fixture.league}:${fixture.home.name}:${fixture.away.name}:${fixture.kickoff}`;
+    const cached = loadCachedEntry<MatchCenterPayload>(cacheKey);
+    setMatchCenter(cached?.data ?? null);
+    const load = async () => {
+      try {
+        setMcLoading(true);
+        const qs = new URLSearchParams({
+          league: fixture.league,
+          home: fixture.home.name,
+          away: fixture.away.name,
+          kickoff: fixture.kickoff || '',
+        });
+        const res = await apiFetch(`/api/football/match-center?${qs.toString()}`);
+        const data = await res.json().catch(() => null);
+        if (!cancelled) {
+          if (data && data.ok) {
+            setMatchCenter(data);
+            saveCachedEntry(cacheKey, data);
+          } else if (!cached?.data) {
+            setMatchCenter(null);
+          }
+        }
+      } catch {
+        if (!cancelled) setMatchCenter((prev) => prev ?? cached?.data ?? null);
+      } finally {
+        if (!cancelled) setMcLoading(false);
+      }
+    };
+    void load();
+    const t = window.setInterval(() => { void load(); }, fixture.isLive ? 60000 : 300000);
+    return () => { cancelled = true; window.clearInterval(t); };
+  }, [fixture?.id, fixture?.league, fixture?.home?.name, fixture?.away?.name, fixture?.kickoff, fixture?.isLive]);
+
   const leagueMeta = fixture ? LEAGUES[fixture.league] : null;
+  const displayEvents: MatchEvent[] = (matchCenter?.events && matchCenter.events.length > 0) ? (matchCenter.events as MatchEvent[]) : (fixture?.events || []);
+  const displayStats = (() => {
+    const rows = matchCenter?.stats?.rows;
+    if (rows && rows.length > 0) {
+      const find = (label: string) => rows.find(r => r.label.toLowerCase() === label.toLowerCase());
+      const pair = (_label: string, keys: string[]) => {
+        for (const k of keys) { const r = find(k); if (r && (r.home !== null || r.away !== null)) return [Number(r.home||0), Number(r.away||0)] as [number,number]; }
+        return null;
+      };
+      return {
+        possession: pair('Possession (%)', ['Possession (%)']) || fixture?.stats.possession || [0,0],
+        shots: pair('Shots', ['Shots', 'Total shots']) || fixture?.stats.shots || [0,0],
+        onTarget: pair('Shots on target', ['Shots on target']) || fixture?.stats.onTarget || [0,0],
+        corners: pair('Corners', ['Corners']) || fixture?.stats.corners || [0,0],
+        dangerousAttacks: pair('Dangerous attacks', ['Dangerous attacks']) || fixture?.stats.dangerousAttacks || [0,0],
+        yellowCards: pair('Yellow cards', ['Yellow cards']) || fixture?.stats.yellowCards || [0,0],
+        redCards: pair('Red cards', ['Red cards']) || fixture?.stats.redCards || [0,0],
+        fouls: pair('Fouls', ['Fouls']),
+        saves: pair('Saves', ['Saves']),
+        offsides: pair('Offsides', ['Offsides']),
+        _rows: rows,
+      };
+    }
+    return fixture ? { ...fixture.stats, fouls: null, saves: null, offsides: null, _rows: [] as any[] } : null;
+  })();
+  const displayH2h = (matchCenter?.h2h && ((matchCenter.h2h.recent || []).length > 0 || matchCenter.h2h.homeWins || matchCenter.h2h.awayWins || matchCenter.h2h.draws))
+    ? matchCenter.h2h : fixture?.h2h;
+  const displayLineups = (matchCenter?.lineups && ((matchCenter.lineups.home?.starters || []).length > 0 || (matchCenter.lineups.away?.starters || []).length > 0))
+    ? matchCenter.lineups : fixture?.lineups;
 
   return (
     <AnimatePresence>
@@ -304,7 +383,11 @@ export const MatchCenterDrawer: React.FC<MatchCenterDrawerProps> = ({
                       fixture.isLive ? 'text-emerald-400' : 'text-theme-secondary opacity-75'
                     }`}
                   >
-                    {fixture.isLive ? `Live · ${fixture.countdown}` : `${fixture.kickoff} · ${fixture.countdown}`}
+                    {fixture.isLive
+                      ? `Live · ${fixture.countdown}`
+                      : fixture.countdown && fixture.countdown !== fixture.kickoff
+                      ? `${fixture.kickoff} · ${fixture.countdown}`
+                      : fixture.kickoff}
                   </p>
                 </div>
 
@@ -333,7 +416,7 @@ export const MatchCenterDrawer: React.FC<MatchCenterDrawerProps> = ({
                   selected={isSelectionActive?.(fixture.id, '1')}
                   onClick={() =>
                     onToggleSelection
-                      ? onToggleSelection(fixture, '1', `Home (${fixture.home.name})`, fixture.markets.home.current)
+                      ? onToggleSelection(fixture, '1', `Home (${fixture.home.name})`, fixture.markets.home.current ?? 0)
                       : onJumpToValue()
                   }
                 />
@@ -345,7 +428,7 @@ export const MatchCenterDrawer: React.FC<MatchCenterDrawerProps> = ({
                   selected={isSelectionActive?.(fixture.id, 'X')}
                   onClick={() =>
                     onToggleSelection
-                      ? onToggleSelection(fixture, 'X', 'Draw (X)', fixture.markets.draw.current)
+                      ? onToggleSelection(fixture, 'X', 'Draw (X)', fixture.markets.draw.current ?? 0)
                       : onJumpToValue()
                   }
                 />
@@ -357,7 +440,7 @@ export const MatchCenterDrawer: React.FC<MatchCenterDrawerProps> = ({
                   selected={isSelectionActive?.(fixture.id, '2')}
                   onClick={() =>
                     onToggleSelection
-                      ? onToggleSelection(fixture, '2', `Away (${fixture.away.name})`, fixture.markets.away.current)
+                      ? onToggleSelection(fixture, '2', `Away (${fixture.away.name})`, fixture.markets.away.current ?? 0)
                       : onJumpToValue()
                   }
                 />
@@ -394,27 +477,27 @@ export const MatchCenterDrawer: React.FC<MatchCenterDrawerProps> = ({
                   {/* Possession */}
                   <div>
                     <div className="flex justify-between text-xs tabular font-semibold text-theme-primary mb-1.5">
-                      <span>{fixture.stats.possession[0]}%</span>
+                      <span>{(displayStats?.possession?.[0] ?? 0)}%</span>
                       <span className="font-normal text-theme-secondary opacity-75">
-                        Possession
+                        Possession {mcLoading ? <span className="opacity-60">· updating…</span> : null}
                       </span>
-                      <span>{fixture.stats.possession[1]}%</span>
+                      <span>{(displayStats?.possession?.[1] ?? 0)}%</span>
                     </div>
                     <div className="h-2.5 rounded-full bg-theme-secondary overflow-hidden flex">
                       <div
                         className="h-full bg-emerald-500 transition-all duration-300"
-                        style={{ width: `${fixture.stats.possession[0]}%` }}
+                        style={{ width: `${displayStats?.possession?.[0] ?? 0}%` }}
                       />
                       <div
                         className="h-full bg-rose-500/80 transition-all duration-300"
-                        style={{ width: `${fixture.stats.possession[1]}%` }}
+                        style={{ width: `${displayStats?.possession?.[1] ?? 0}%` }}
                       />
                     </div>
                   </div>
 
                   {/* Goal Scorers Timeline */}
                   <GoalScorersTimeline
-                    events={fixture.events}
+                    events={displayEvents}
                     homeName={fixture.home.name}
                     awayName={fixture.away.name}
                     isLive={fixture.isLive}
@@ -434,7 +517,9 @@ export const MatchCenterDrawer: React.FC<MatchCenterDrawerProps> = ({
                       Minute-by-Minute Timeline
                     </h3>
                     <div className="flex flex-col">
-                      {fixture.events.map((ev) => (
+                      {displayEvents.length === 0 ? (
+                        <p className="text-xs text-theme-secondary opacity-70 py-2">No timeline events available yet.</p>
+                      ) : displayEvents.map((ev) => (
                         <div
                           key={ev.id}
                           className="py-3 border-b border-theme last:border-b-0 flex items-start gap-3 text-xs"
@@ -474,37 +559,38 @@ export const MatchCenterDrawer: React.FC<MatchCenterDrawerProps> = ({
 
               {tab === 'stats' && (
                 <div className="flex flex-col gap-4">
-                  {[
-                    { label: 'Possession (%)', left: fixture.stats.possession[0], right: fixture.stats.possession[1] },
-                    { label: 'Total shots', left: fixture.stats.shots[0], right: fixture.stats.shots[1] },
-                    { label: 'Shots on target', left: fixture.stats.onTarget[0], right: fixture.stats.onTarget[1] },
-                    { label: 'Dangerous attacks', left: fixture.stats.dangerousAttacks[0], right: fixture.stats.dangerousAttacks[1] },
-                    { label: 'Corners', left: fixture.stats.corners[0], right: fixture.stats.corners[1] },
-                    { label: 'Yellow cards', left: fixture.stats.yellowCards[0], right: fixture.stats.yellowCards[1] },
-                    { label: 'Red cards', left: fixture.stats.redCards[0], right: fixture.stats.redCards[1] },
-                  ].map((row) => {
-                    const total = row.left + row.right;
-                    const leftPct = total > 0 ? Math.round((row.left / total) * 100) : 50;
-                    return (
-                      <div key={row.label} className="flex flex-col gap-1.5">
-                        <div className="flex items-center justify-between text-xs tabular">
-                          <span className="font-bold text-theme-primary w-10">{row.left}</span>
-                          <span className="text-theme-secondary opacity-75">{row.label}</span>
-                          <span className="font-bold text-theme-primary w-10 text-right">{row.right}</span>
+                  {(() => {
+                    const rows = (displayStats as any)?._rows?.length
+                      ? (displayStats as any)._rows.map((r: any) => ({ label: String(r.label), left: Number(r.home ?? 0), right: Number(r.away ?? 0) }))
+                      : [
+                          { label: 'Possession (%)', left: displayStats?.possession?.[0] ?? 0, right: displayStats?.possession?.[1] ?? 0 },
+                          { label: 'Total shots', left: displayStats?.shots?.[0] ?? 0, right: displayStats?.shots?.[1] ?? 0 },
+                          { label: 'Shots on target', left: displayStats?.onTarget?.[0] ?? 0, right: displayStats?.onTarget?.[1] ?? 0 },
+                          { label: 'Dangerous attacks', left: displayStats?.dangerousAttacks?.[0] ?? 0, right: displayStats?.dangerousAttacks?.[1] ?? 0 },
+                          { label: 'Corners', left: displayStats?.corners?.[0] ?? 0, right: displayStats?.corners?.[1] ?? 0 },
+                          { label: 'Yellow cards', left: displayStats?.yellowCards?.[0] ?? 0, right: displayStats?.yellowCards?.[1] ?? 0 },
+                          { label: 'Red cards', left: displayStats?.redCards?.[0] ?? 0, right: displayStats?.redCards?.[1] ?? 0 },
+                        ];
+                    const hasData = rows.some((r: any) => (r.left || 0) !== 0 || (r.right || 0) !== 0);
+                    if (!hasData) return <p className="text-xs text-theme-secondary opacity-70">No match stats available yet for this fixture.</p>;
+                    return rows.map((row: any) => {
+                      const total = row.left + row.right;
+                      const leftPct = total > 0 ? Math.round((row.left / total) * 100) : 50;
+                      return (
+                        <div key={row.label} className="flex flex-col gap-1.5">
+                          <div className="flex items-center justify-between text-xs tabular">
+                            <span className="font-bold text-theme-primary w-10">{row.left}</span>
+                            <span className="text-theme-secondary opacity-75">{row.label}</span>
+                            <span className="font-bold text-theme-primary w-10 text-right">{row.right}</span>
+                          </div>
+                          <div className="h-1.5 rounded-full bg-theme-secondary overflow-hidden flex">
+                            <div className="h-full bg-emerald-500 transition-all duration-300" style={{ width: `${leftPct}%` }} />
+                            <div className="h-full bg-rose-500/75 transition-all duration-300" style={{ width: `${100 - leftPct}%` }} />
+                          </div>
                         </div>
-                        <div className="h-1.5 rounded-full bg-theme-secondary overflow-hidden flex">
-                          <div
-                            className="h-full bg-emerald-500 transition-all duration-300"
-                            style={{ width: `${leftPct}%` }}
-                          />
-                          <div
-                            className="h-full bg-rose-500/75 transition-all duration-300"
-                            style={{ width: `${100 - leftPct}%` }}
-                          />
-                        </div>
-                      </div>
-                    );
-                  })}
+                      );
+                    });
+                  })()}
 
                   <div className="pt-2 border-t border-theme flex flex-col gap-2">
                     <h3 className="text-xs font-semibold text-theme-secondary">
@@ -519,7 +605,7 @@ export const MatchCenterDrawer: React.FC<MatchCenterDrawerProps> = ({
                         selected={isSelectionActive?.(fixture.id, 'O2.5')}
                         onClick={() =>
                           onToggleSelection
-                            ? onToggleSelection(fixture, 'O2.5', 'Over 2.5 Goals', fixture.markets.over25.current)
+                            ? onToggleSelection(fixture, 'O2.5', 'Over 2.5 Goals', fixture.markets.over25.current ?? 0)
                             : onJumpToValue()
                         }
                       />
@@ -531,7 +617,7 @@ export const MatchCenterDrawer: React.FC<MatchCenterDrawerProps> = ({
                         selected={isSelectionActive?.(fixture.id, 'U2.5')}
                         onClick={() =>
                           onToggleSelection
-                            ? onToggleSelection(fixture, 'U2.5', 'Under 2.5 Goals', fixture.markets.under25.current)
+                            ? onToggleSelection(fixture, 'U2.5', 'Under 2.5 Goals', fixture.markets.under25.current ?? 0)
                             : onJumpToValue()
                         }
                       />
@@ -543,7 +629,7 @@ export const MatchCenterDrawer: React.FC<MatchCenterDrawerProps> = ({
                         selected={isSelectionActive?.(fixture.id, 'BTTS Y')}
                         onClick={() =>
                           onToggleSelection
-                            ? onToggleSelection(fixture, 'BTTS Y', 'BTTS Yes', fixture.markets.bttsYes.current)
+                            ? onToggleSelection(fixture, 'BTTS Y', 'BTTS Yes', fixture.markets.bttsYes.current ?? 0)
                             : onJumpToValue()
                         }
                       />
@@ -555,14 +641,14 @@ export const MatchCenterDrawer: React.FC<MatchCenterDrawerProps> = ({
                         selected={isSelectionActive?.(fixture.id, 'BTTS N')}
                         onClick={() =>
                           onToggleSelection
-                            ? onToggleSelection(fixture, 'BTTS N', 'BTTS No', fixture.markets.bttsNo.current)
+                            ? onToggleSelection(fixture, 'BTTS N', 'BTTS No', fixture.markets.bttsNo.current ?? 0)
                             : onJumpToValue()
                         }
                       />
                     </div>
                   </div>
 
-                  {/* Average Goals Per Period (Betway-style 15' intervals) */}
+                  {/* Average Goals Per Period (15' intervals) */}
                   {(() => {
                     const periodGoals = getPeriodGoals(fixture);
                     const propsSnap = getMatchPropsSnapshot(fixture);
@@ -652,7 +738,7 @@ export const MatchCenterDrawer: React.FC<MatchCenterDrawerProps> = ({
               )}
 
               {tab === 'lineups' && (
-                <TacticalLineupPitch fixture={fixture} />
+                <TacticalLineupPitch fixture={{ ...fixture, lineups: (displayLineups || fixture.lineups) } as any} />
               )}
 
               {tab === 'h2h' && (
@@ -660,7 +746,7 @@ export const MatchCenterDrawer: React.FC<MatchCenterDrawerProps> = ({
                   <div className="grid grid-cols-3 gap-2.5 text-center">
                     <div className="rounded-xl border border-theme bg-theme-secondary p-3">
                       <p className="text-xl font-bold tabular text-emerald-400">
-                        {fixture.h2h.homeWins}
+                        {(displayH2h?.homeWins ?? 0)}
                       </p>
                       <p className="text-[11px] text-theme-secondary opacity-75 mt-0.5 truncate">
                         {fixture.home.name} wins
@@ -668,13 +754,13 @@ export const MatchCenterDrawer: React.FC<MatchCenterDrawerProps> = ({
                     </div>
                     <div className="rounded-xl border border-theme bg-theme-secondary p-3">
                       <p className="text-xl font-bold tabular text-theme-primary">
-                        {fixture.h2h.draws}
+                        {(displayH2h?.draws ?? 0)}
                       </p>
                       <p className="text-[11px] text-theme-secondary opacity-75 mt-0.5">Draws</p>
                     </div>
                     <div className="rounded-xl border border-theme bg-theme-secondary p-3">
                       <p className="text-xl font-bold tabular text-rose-400">
-                        {fixture.h2h.awayWins}
+                        {(displayH2h?.awayWins ?? 0)}
                       </p>
                       <p className="text-[11px] text-theme-secondary opacity-75 mt-0.5 truncate">
                         {fixture.away.name} wins
@@ -686,13 +772,13 @@ export const MatchCenterDrawer: React.FC<MatchCenterDrawerProps> = ({
                     <span>
                       Avg goals:{' '}
                       <strong className="tabular text-theme-primary">
-                        {fixture.h2h.avgGoals.toFixed(1)}
+                        {Number(displayH2h?.avgGoals ?? 0).toFixed(1)}
                       </strong>
                     </span>
                     <span>
                       BTTS hit rate:{' '}
                       <strong className="tabular text-emerald-400">
-                        {fixture.h2h.bttsPct}%
+                        {Number(displayH2h?.bttsPct ?? 0)}%
                       </strong>
                     </span>
                   </div>
@@ -701,7 +787,7 @@ export const MatchCenterDrawer: React.FC<MatchCenterDrawerProps> = ({
                     <h3 className="text-xs font-semibold text-theme-secondary mb-1">
                       Recent Meetings
                     </h3>
-                    {fixture.h2h.recent.map((m, idx) => (
+                    {((displayH2h?.recent || []) as any[]).length === 0 ? (<p className="text-xs text-theme-secondary opacity-70">No recent meeting data available.</p>) : ((displayH2h?.recent || []) as any[]).map((m: any, idx: number) => (
                       <div
                         key={`${m.date}-${idx}`}
                         className="py-3 border-b border-theme last:border-b-0 flex items-center justify-between gap-3 text-xs sm:text-sm"

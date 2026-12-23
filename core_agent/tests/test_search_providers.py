@@ -106,4 +106,6 @@ def test_daily_cap_blocks_paid_providers(monkeypatch, tmp_path):
         }, f)
     s2._cache.clear()
     out = asyncio.run(s2.search_racing("vaal odds unique-query-xyz", limit=2))
-    assert out["provider"] in ("none", "ddgs")
+    # Daily cap must block paid providers; zero-key RSS/DDGS fallback is allowed.
+    assert out["provider"] in ("none", "ddgs", "bing_rss", "google_news_rss")
+    assert out["provider"] not in ("tavily", "exa")
