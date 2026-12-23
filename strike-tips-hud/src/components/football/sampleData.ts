@@ -125,9 +125,145 @@ export interface H2HRecord {
   homeWins: number;
   draws: number;
   awayWins: number;
-  avgGoals: number;
-  bttsPct: number;
+  avgGoals: number | null;
+  bttsPct: number | null;
   recent: H2HMatch[];
+}
+
+export interface ModelFairQuote {
+  prob: number;
+  fairOdds: number | null;
+}
+
+export interface ModelMeta {
+  lambdaHome: number;
+  lambdaAway: number;
+  leagueAvgGoals: number;
+  homeAdvantage: number;
+  strengthQuality: 'matched_both' | 'partial' | 'unmatched';
+  homePlayed: number;
+  awayPlayed: number;
+  outlierFlag: boolean;
+  qualityNote?: string | null;
+}
+
+export type MarketCategoryId =
+  | 'winner'
+  | 'goals'
+  | 'teams'
+  | 'halves'
+  | 'handicaps'
+  | 'combos'
+  | 'scores'
+  | 'bookings'
+  | 'corners'
+  | 'player_specials';
+
+export const MARKET_CATEGORIES: Array<{ id: MarketCategoryId; label: string }> = [
+  { id: 'winner', label: 'Winner' },
+  { id: 'goals', label: 'Goals' },
+  { id: 'teams', label: 'Teams' },
+  { id: 'halves', label: 'Halves' },
+  { id: 'handicaps', label: 'Handicaps' },
+  { id: 'combos', label: 'Combos' },
+  { id: 'scores', label: 'Scores' },
+  { id: 'bookings', label: 'Bookings' },
+  { id: 'corners', label: 'Corners' },
+  { id: 'player_specials', label: 'Player Specials' },
+];
+
+export interface EventMarketOutcome {
+  label: string;
+  odds: number;
+  impliedProb: number;
+}
+
+export interface EventMarketItem {
+  id: string;
+  title: string;
+  category: MarketCategoryId;
+  tags: MarketCategoryId[];
+  handicap: number | null;
+  modelSupport: 'dixon_coles' | 'market_only';
+  outcomes: EventMarketOutcome[];
+}
+
+export interface EventMarketsPayload {
+  ok: boolean;
+  fixtureId: string;
+  league: CoreLeague;
+  home?: string;
+  away?: string;
+  bookmaker?: string;
+  source?: string;
+  categories?: Array<{ id: MarketCategoryId; label: string }>;
+  markets: EventMarketItem[];
+  counts?: Partial<Record<MarketCategoryId, number>>;
+  note?: string | null;
+  error?: string;
+}
+
+export interface ModelMarkets {
+  doubleChance: { '1X': ModelFairQuote; '12': ModelFairQuote; 'X2': ModelFairQuote };
+  drawNoBet: { home: ModelFairQuote; away: ModelFairQuote };
+  goalLines: {
+    over15: ModelFairQuote;
+    under15: ModelFairQuote;
+    over35: ModelFairQuote;
+    under35: ModelFairQuote;
+  };
+  goalRanges: {
+    '0-1': ModelFairQuote;
+    '2-3': ModelFairQuote;
+    '4-5': ModelFairQuote;
+    '6+': ModelFairQuote;
+  };
+  exactGoals?: Record<'0' | '1' | '2' | '3' | '4' | '5' | '6+', ModelFairQuote>;
+  whichTeamToScore?: {
+    none: ModelFairQuote;
+    homeOnly: ModelFairQuote;
+    awayOnly: ModelFairQuote;
+    both: ModelFairQuote;
+  };
+  handicaps: {
+    homeMinus15: ModelFairQuote;
+    homeMinus05: ModelFairQuote;
+    homePlus05: ModelFairQuote;
+    homePlus15: ModelFairQuote;
+    awayMinus15: ModelFairQuote;
+    awayMinus05: ModelFairQuote;
+    awayPlus05: ModelFairQuote;
+    awayPlus15: ModelFairQuote;
+  };
+  euroHandicaps?: {
+    home0_1: { home: ModelFairQuote; draw: ModelFairQuote; away: ModelFairQuote };
+    home1_0: { home: ModelFairQuote; draw: ModelFairQuote; away: ModelFairQuote };
+  };
+  firstGoal: { home: ModelFairQuote; away: ModelFairQuote; noGoal: ModelFairQuote };
+  lastGoal?: { home: ModelFairQuote; away: ModelFairQuote; noGoal: ModelFairQuote };
+  cleanSheet: {
+    home: ModelFairQuote;
+    away: ModelFairQuote;
+    homeWinToNil: ModelFairQuote;
+    awayWinToNil: ModelFairQuote;
+  };
+  bttsAndResult?: {
+    homeYes: ModelFairQuote;
+    homeNo: ModelFairQuote;
+    drawYes: ModelFairQuote;
+    drawNo: ModelFairQuote;
+    awayYes: ModelFairQuote;
+    awayNo: ModelFairQuote;
+  };
+  resultAndTotal25?: {
+    homeOver: ModelFairQuote;
+    homeUnder: ModelFairQuote;
+    drawOver: ModelFairQuote;
+    drawUnder: ModelFairQuote;
+    awayOver: ModelFairQuote;
+    awayUnder: ModelFairQuote;
+  };
+  correctScores: Array<{ score: string; prob: number; fairOdds: number | null }>;
 }
 
 export interface SampleFixture {
@@ -164,6 +300,8 @@ export interface SampleFixture {
   events: MatchEvent[];
   h2h: H2HRecord;
   lineups: { home: TeamLineup; away: TeamLineup };
+  modelMeta?: ModelMeta | null;
+  modelMarkets?: ModelMarkets | null;
 }
 
 export interface GoalAlert {
@@ -187,11 +325,11 @@ export interface SampleResult {
   away: TeamIdentity;
   score: string;
   htScore: string;
-  possession: [number, number];
-  shots: [number, number];
-  onTarget: [number, number];
-  yellowCards: [number, number];
-  corners: [number, number];
+  possession: [number, number] | null;
+  shots: [number, number] | null;
+  onTarget: [number, number] | null;
+  yellowCards: [number, number] | null;
+  corners: [number, number] | null;
 }
 
 export interface LeaguePulse {
@@ -265,13 +403,6 @@ export interface PeriodGoalStat {
   period: "15'" | "30'" | "45'" | "60'" | "75'" | "90'";
   home: number;
   away: number;
-}
-
-export interface MatchPropsSnapshot {
-  cornersLine: number;
-  cornersOver: number;
-  cornersUnder: number;
-  sotTargets: Array<{ line: string; odds: number }>;
 }
 
 export interface AlertRuleConfig {
@@ -365,39 +496,25 @@ export function formatOdds(decimalOdds: number | null | undefined, format: OddsF
   return `${bestNum}/${bestDen}`;
 }
 
-export function getPeriodGoals(fixture: SampleFixture): PeriodGoalStat[] {
+export function getPeriodGoals(events: MatchEvent[]): PeriodGoalStat[] {
   const periods: PeriodGoalStat['period'][] = ["15'", "30'", "45'", "60'", "75'", "90'"];
   return periods.map((period) => {
     const limit = Number(period.replace("'", ''));
     let home = 0;
     let away = 0;
-    for (const ev of fixture.events) {
+    for (const ev of events) {
       if (ev.type !== 'goal') continue;
       const minute = Math.max(1, ev.minute);
-      if (minute <= limit && minute > limit - 15) {
+      const inBucket = limit === 90
+        ? minute > 75
+        : minute <= limit && minute > limit - 15;
+      if (inBucket) {
         if (ev.side === 'home') home += 1;
         else away += 1;
       }
     }
     return { period, home, away };
   });
-}
-
-export function getMatchPropsSnapshot(fixture: SampleFixture): MatchPropsSnapshot {
-  const cornersTotal = fixture.stats.corners[0] + fixture.stats.corners[1];
-  const cornersLine = Math.max(6.5, Math.round((cornersTotal + 1) * 2) / 2 - 0.5);
-  const sotTotal = fixture.stats.onTarget[0] + fixture.stats.onTarget[1];
-  const base = Math.max(2.5, Math.round(sotTotal * 2) / 2 + 0.5);
-  return {
-    cornersLine,
-    cornersOver: 1.72,
-    cornersUnder: 2.05,
-    sotTargets: [
-      { line: `O${base.toFixed(1)}`, odds: 1.68 },
-      { line: `O${(base + 1).toFixed(1)}`, odds: 2.12 },
-      { line: `O${(base + 2).toFixed(1)}`, odds: 2.95 },
-    ],
-  };
 }
 
 export const DEFAULT_ALERT_RULES: AlertRuleConfig[] = [

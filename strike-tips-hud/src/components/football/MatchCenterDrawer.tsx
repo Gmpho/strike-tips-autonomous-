@@ -2,16 +2,30 @@ import React, { useEffect, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import { X } from 'lucide-react';
 import { ClubBadge } from './ClubBadge';
+import { EventMarketsBoard } from './EventMarketsBoard';
+import { GoalsOddsTimeline } from './GoalsOddsTimeline';
+import { ModelFairMarketsPanel } from './ModelFairMarketsPanel';
 import { OddsButton } from './OddsButton';
 import { TacticalLineupPitch } from './TacticalLineupPitch';
 import { apiFetch } from '../../lib/api-fetch';
+import {
+  ODDS_HISTORY_EVENT,
+  getFixtureOddsHistory,
+  mergeH2HMeetings,
+  type OddsHistoryTick,
+} from '../../lib/football-odds-history';
+import {
+  fetchTeamFormBatchClient,
+  loadCachedTeamFormMap,
+  saveCachedTeamFormMap,
+  teamFormPairKey,
+  type FixtureFormPair,
+} from '../../lib/football-team-form';
 import { loadCachedEntry, saveCachedEntry } from '../../lib/local-prefs';
 import {
   LEAGUES,
-  formatOdds,
   getGoalTypeLabel,
   getGoalTypeShort,
-  getMatchPropsSnapshot,
   getPeriodGoals,
   type FootballMarketKey,
   type GoalType,
@@ -153,8 +167,8 @@ const MomentumChart: React.FC<{
 }> = ({ series, homeName, awayName }) => {
   if (series.length === 0) {
     return (
-      <div className="py-6 text-center text-xs text-theme-secondary opacity-70 border border-dashed border-theme rounded-xl">
-        Momentum graph activates once the match kicks off.
+      <div className="py-5 text-center text-xs text-theme-secondary opacity-70 border border-dashed border-theme rounded-xl">
+        Live attacking momentum is not provided by the current feed.
       </div>
     );
   }
@@ -232,6 +246,8 @@ export const MatchCenterDrawer: React.FC<MatchCenterDrawerProps> = ({
   const [tab, setTab] = useState<DrawerTab>('tracker');
   const [matchCenter, setMatchCenter] = useState<MatchCenterPayload | null>(null);
   const [mcLoading, setMcLoading] = useState(false);
+  const [oddsTicks, setOddsTicks] = useState<OddsHistoryTick[]>([]);
+  const [scheduleForm, setScheduleForm] = useState<FixtureFormPair | null>(null);
 
   useEffect(() => {
     if (!fixture) return;
@@ -278,6 +294,56 @@ export const MatchCenterDrawer: React.FC<MatchCenterDrawerProps> = ({
     return () => { cancelled = true; window.clearInterval(t); };
   }, [fixture?.id, fixture?.league, fixture?.home?.name, fixture?.away?.name, fixture?.kickoff, fixture?.isLive]);
 
+  useEffect(() => {
+    if (!fixture) {
+      setOddsTicks([]);
+      return;
+    }
+    const syncTicks = () => {
+      const entry = getFixtureOddsHistory(fixture.id);
+      setOddsTicks(entry?.ticks ?? []);
+    };
+    syncTicks();
+    window.addEventListener(ODDS_HISTORY_EVENT, syncTicks);
+    window.addEventListener('storage', syncTicks);
+    return () => {
+      window.removeEventListener(ODDS_HISTORY_EVENT, syncTicks);
+      window.removeEventListener('storage', syncTicks);
+    };
+  }, [fixture?.id]);
+
+  useEffect(() => {
+    if (!fixture) {
+      setScheduleForm(null);
+      return;
+    }
+    let cancelled = false;
+    const key = teamFormPairKey(fixture.league, fixture.home.name, fixture.away.name);
+    const cachedMap = loadCachedTeamFormMap();
+    if (cachedMap[key]) {
+      setScheduleForm(cachedMap[key]);
+      return;
+    }
+    setScheduleForm(null);
+    const loadForm = async () => {
+      try {
+        const pairs = await fetchTeamFormBatchClient([
+          { league: fixture.league, homeName: fixture.home.name, awayName: fixture.away.name },
+        ]);
+        if (!cancelled && pairs[0]) {
+          setScheduleForm(pairs[0]);
+          const current = loadCachedTeamFormMap();
+          current[key] = pairs[0];
+          saveCachedTeamFormMap(current);
+        }
+      } catch {
+        // Keep match-center H2H honest when team schedules are unavailable.
+      }
+    };
+    void loadForm();
+    return () => { cancelled = true; };
+  }, [fixture?.id, fixture?.league, fixture?.home?.name, fixture?.away?.name]);
+
   const leagueMeta = fixture ? LEAGUES[fixture.league] : null;
   const displayEvents: MatchEvent[] = (matchCenter?.events && matchCenter.events.length > 0) ? (matchCenter.events as MatchEvent[]) : (fixture?.events || []);
   const displayStats = (() => {
@@ -304,8 +370,47 @@ export const MatchCenterDrawer: React.FC<MatchCenterDrawerProps> = ({
     }
     return fixture ? { ...fixture.stats, fouls: null, saves: null, offsides: null, _rows: [] as any[] } : null;
   })();
-  const displayH2h = (matchCenter?.h2h && ((matchCenter.h2h.recent || []).length > 0 || matchCenter.h2h.homeWins || matchCenter.h2h.awayWins || matchCenter.h2h.draws))
-    ? matchCenter.h2h : fixture?.h2h;
+  const displayH2h = (() => {
+    const mcH2h = matchCenter?.h2h;
+    const schedH2h = scheduleForm?.h2h;
+    const mergedRecent = mergeH2HMeetings(
+      Array.isArray(mcH2h?.recent) ? mcH2h.recent : [],
+      Array.isArray(schedH2h?.recent) ? schedH2h.recent : [],
+    );
+    if (mergedRecent.length > 0 && fixture) {
+      let homeWins = 0;
+      let draws = 0;
+      let awayWins = 0;
+      let goals = 0;
+      let btts = 0;
+      let scored = 0;
+      const norm = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, '');
+      const homeNorm = norm(fixture.home.name);
+      for (const m of mergedRecent) {
+        const match = /^\s*(\d+)\s*[-–]\s*(\d+)\s*$/.exec(String(m.score || ''));
+        if (!match) continue;
+        const sh = Number(match[1]);
+        const sa = Number(match[2]);
+        scored += 1;
+        goals += sh + sa;
+        if (sh > 0 && sa > 0) btts += 1;
+        const mHome = norm(m.home);
+        const sameOrder = mHome === homeNorm || mHome.includes(homeNorm) || homeNorm.includes(mHome);
+        if (sh === sa) draws += 1;
+        else if ((sh > sa && sameOrder) || (sa > sh && !sameOrder)) homeWins += 1;
+        else awayWins += 1;
+      }
+      return {
+        homeWins,
+        draws,
+        awayWins,
+        avgGoals: scored > 0 ? goals / scored : null,
+        bttsPct: scored > 0 ? Math.round((btts / scored) * 100) : null,
+        recent: mergedRecent,
+      };
+    }
+    return mcH2h || schedH2h || fixture?.h2h;
+  })();
   const displayLineups = (matchCenter?.lineups && ((matchCenter.lineups.home?.starters || []).length > 0 || (matchCenter.lineups.away?.starters || []).length > 0))
     ? matchCenter.lineups : fixture?.lineups;
 
@@ -376,7 +481,9 @@ export const MatchCenterDrawer: React.FC<MatchCenterDrawerProps> = ({
 
                 <div className="text-center px-2">
                   <p className="text-2xl sm:text-3xl font-bold tabular text-theme-primary">
-                    {fixture.isLive ? `${fixture.score.home} – ${fixture.score.away}` : 'vs'}
+                    {fixture.score.home != null && fixture.score.away != null
+                      ? `${fixture.score.home} – ${fixture.score.away}`
+                      : 'vs'}
                   </p>
                   <p
                     className={`text-xs tabular mt-1 font-semibold ${
@@ -389,6 +496,15 @@ export const MatchCenterDrawer: React.FC<MatchCenterDrawerProps> = ({
                       ? `${fixture.kickoff} · ${fixture.countdown}`
                       : fixture.kickoff}
                   </p>
+                  {matchCenter?.matchInfo && (matchCenter.matchInfo.venue || matchCenter.matchInfo.referee || matchCenter.matchInfo.attendance) && (
+                    <p className="text-[11px] text-theme-secondary opacity-65 mt-1 truncate max-w-[180px] mx-auto">
+                      {[
+                        matchCenter.matchInfo.venue,
+                        matchCenter.matchInfo.referee ? `Ref: ${matchCenter.matchInfo.referee}` : null,
+                        matchCenter.matchInfo.attendance ? `${matchCenter.matchInfo.attendance.toLocaleString()} att.` : null,
+                      ].filter(Boolean).join(' · ')}
+                    </p>
+                  )}
                 </div>
 
                 <div className="flex flex-col items-center gap-1.5 text-center">
@@ -475,25 +591,48 @@ export const MatchCenterDrawer: React.FC<MatchCenterDrawerProps> = ({
               {tab === 'tracker' && (
                 <>
                   {/* Possession */}
-                  <div>
-                    <div className="flex justify-between text-xs tabular font-semibold text-theme-primary mb-1.5">
-                      <span>{(displayStats?.possession?.[0] ?? 0)}%</span>
-                      <span className="font-normal text-theme-secondary opacity-75">
-                        Possession {mcLoading ? <span className="opacity-60">· updating…</span> : null}
-                      </span>
-                      <span>{(displayStats?.possession?.[1] ?? 0)}%</span>
-                    </div>
-                    <div className="h-2.5 rounded-full bg-theme-secondary overflow-hidden flex">
-                      <div
-                        className="h-full bg-emerald-500 transition-all duration-300"
-                        style={{ width: `${displayStats?.possession?.[0] ?? 0}%` }}
-                      />
-                      <div
-                        className="h-full bg-rose-500/80 transition-all duration-300"
-                        style={{ width: `${displayStats?.possession?.[1] ?? 0}%` }}
-                      />
-                    </div>
-                  </div>
+                  {(() => {
+                    const homePoss = displayStats?.possession?.[0] ?? 0;
+                    const awayPoss = displayStats?.possession?.[1] ?? 0;
+                    const hasPoss = homePoss > 0 || awayPoss > 0;
+                    return (
+                      <div>
+                        <div className="flex justify-between text-xs tabular font-semibold text-theme-primary mb-1.5">
+                          <span>{hasPoss ? `${homePoss}%` : '—'}</span>
+                          <span className="font-normal text-theme-secondary opacity-75">
+                            Possession {mcLoading ? <span className="opacity-60">· updating…</span> : null}
+                          </span>
+                          <span>{hasPoss ? `${awayPoss}%` : '—'}</span>
+                        </div>
+                        <div className="h-2.5 rounded-full bg-theme-secondary overflow-hidden flex">
+                          {hasPoss && (
+                            <>
+                              <div
+                                className="h-full bg-emerald-500 transition-all duration-300"
+                                style={{ width: `${homePoss}%` }}
+                              />
+                              <div
+                                className="h-full bg-rose-500/80 transition-all duration-300"
+                                style={{ width: `${awayPoss}%` }}
+                              />
+                            </>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })()}
+
+                  {/* Chronological Goals & Odds Swings Timeline */}
+                  <GoalsOddsTimeline
+                    events={displayEvents}
+                    ticks={oddsTicks}
+                    homeName={fixture.home.name}
+                    awayName={fixture.away.name}
+                    homeCode={fixture.home.code}
+                    awayCode={fixture.away.code}
+                    isLive={fixture.isLive}
+                    currentMinute={fixture.minute}
+                  />
 
                   {/* Goal Scorers Timeline */}
                   <GoalScorersTimeline
@@ -561,7 +700,9 @@ export const MatchCenterDrawer: React.FC<MatchCenterDrawerProps> = ({
                 <div className="flex flex-col gap-4">
                   {(() => {
                     const rows = (displayStats as any)?._rows?.length
-                      ? (displayStats as any)._rows.map((r: any) => ({ label: String(r.label), left: Number(r.home ?? 0), right: Number(r.away ?? 0) }))
+                      ? (displayStats as any)._rows
+                          .filter((r: any) => r.home !== null || r.away !== null)
+                          .map((r: any) => ({ label: String(r.label), left: Number(r.home ?? 0), right: Number(r.away ?? 0) }))
                       : [
                           { label: 'Possession (%)', left: displayStats?.possession?.[0] ?? 0, right: displayStats?.possession?.[1] ?? 0 },
                           { label: 'Total shots', left: displayStats?.shots?.[0] ?? 0, right: displayStats?.shots?.[1] ?? 0 },
@@ -648,92 +789,94 @@ export const MatchCenterDrawer: React.FC<MatchCenterDrawerProps> = ({
                     </div>
                   </div>
 
-                  {/* Average Goals Per Period (15' intervals) */}
+                  {/* Goals by 15' period from real match events */}
                   {(() => {
-                    const periodGoals = getPeriodGoals(fixture);
-                    const propsSnap = getMatchPropsSnapshot(fixture);
+                    const goalEvents = displayEvents.filter((ev) => ev.type === 'goal');
+                    const periodGoals = getPeriodGoals(goalEvents);
                     const maxVal = Math.max(
-                      0.5,
+                      1,
                       ...periodGoals.map((p) => Math.max(p.home, p.away)),
                     );
                     return (
-                      <>
-                        <div className="pt-2 border-t border-theme flex flex-col gap-2.5">
-                          <div className="flex items-center justify-between gap-2 text-xs">
-                            <h3 className="font-semibold text-theme-secondary">
-                              Average Goals Per Period
-                            </h3>
-                            <span className="text-[11px] text-theme-secondary opacity-80">
-                              <span className="text-emerald-400 font-semibold">{fixture.home.code}</span>
-                              {' · '}
-                              <span className="text-rose-400 font-semibold">{fixture.away.code}</span>
-                            </span>
-                          </div>
+                      <div className="pt-2 border-t border-theme flex flex-col gap-2.5">
+                        <div className="flex items-center justify-between gap-2 text-xs">
+                          <h3 className="font-semibold text-theme-secondary">
+                            Goals by Period
+                          </h3>
+                          <span className="text-[11px] text-theme-secondary opacity-80">
+                            <span className="text-emerald-400 font-semibold">{fixture.home.code}</span>
+                            {' · '}
+                            <span className="text-rose-400 font-semibold">{fixture.away.code}</span>
+                          </span>
+                        </div>
+                        {goalEvents.length === 0 ? (
+                          <p className="text-xs text-theme-secondary opacity-70">
+                            No goal-timing events reported for this fixture yet.
+                          </p>
+                        ) : (
                           <div className="grid grid-cols-6 gap-2 rounded-xl border border-theme bg-theme-secondary p-3 items-end">
                             {periodGoals.map((bucket) => {
-                              const homeH = Math.max(12, Math.round((bucket.home / maxVal) * 56));
-                              const awayH = Math.max(12, Math.round((bucket.away / maxVal) * 56));
+                              const homeH = bucket.home > 0 ? Math.max(8, Math.round((bucket.home / maxVal) * 56)) : 0;
+                              const awayH = bucket.away > 0 ? Math.max(8, Math.round((bucket.away / maxVal) * 56)) : 0;
                               return (
                                 <div key={bucket.period} className="flex flex-col items-center gap-1.5">
                                   <div className="flex items-end gap-1 h-16">
                                     <div
                                       className="w-2.5 rounded-t bg-emerald-500 transition-all"
                                       style={{ height: `${homeH}px` }}
-                                      title={`${fixture.home.name} ${bucket.period}: ${bucket.home.toFixed(2)}`}
+                                      title={`${fixture.home.name} ${bucket.period}: ${bucket.home}`}
                                     />
                                     <div
                                       className="w-2.5 rounded-t bg-rose-500/80 transition-all"
                                       style={{ height: `${awayH}px` }}
-                                      title={`${fixture.away.name} ${bucket.period}: ${bucket.away.toFixed(2)}`}
+                                      title={`${fixture.away.name} ${bucket.period}: ${bucket.away}`}
                                     />
                                   </div>
                                   <span className="text-[11px] tabular font-semibold text-theme-secondary">
                                     {bucket.period}
                                   </span>
                                   <span className="text-[10px] tabular text-theme-secondary opacity-70">
-                                    {bucket.home.toFixed(2)}/{bucket.away.toFixed(2)}
+                                    {bucket.home}/{bucket.away}
                                   </span>
                                 </div>
                               );
                             })}
                           </div>
-                        </div>
-
-                        <div className="pt-2 border-t border-theme flex flex-col gap-2">
-                          <h3 className="text-xs font-semibold text-theme-secondary">
-                            Corners &amp; Shots on Target Markets (Reference)
-                          </h3>
-                          <div className="grid grid-cols-2 gap-2 text-xs">
-                            <div className="rounded-lg border border-theme bg-theme-secondary px-3 py-2 flex items-center justify-between">
-                              <span className="text-theme-secondary">Over {propsSnap.cornersLine} Crn</span>
-                              <span className="tabular font-bold text-theme-primary">
-                                {formatOdds(propsSnap.cornersOver, oddsFormat)}
-                              </span>
-                            </div>
-                            <div className="rounded-lg border border-theme bg-theme-secondary px-3 py-2 flex items-center justify-between">
-                              <span className="text-theme-secondary">Under {propsSnap.cornersLine} Crn</span>
-                              <span className="tabular font-bold text-theme-primary">
-                                {formatOdds(propsSnap.cornersUnder, oddsFormat)}
-                              </span>
-                            </div>
-                          </div>
-                          <div className="grid grid-cols-3 gap-2 text-xs">
-                            {propsSnap.sotTargets.map((item) => (
-                              <div
-                                key={item.line}
-                                className="rounded-lg border border-theme bg-theme-secondary px-2.5 py-2 flex items-center justify-between"
-                              >
-                                <span className="text-theme-secondary">{item.line}</span>
-                                <span className="tabular font-bold text-theme-primary">
-                                  {formatOdds(item.odds, oddsFormat)}
-                                </span>
-                              </div>
-                            ))}
-                          </div>
-                        </div>
-                      </>
+                        )}
+                      </div>
                     );
                   })()}
+
+                  <div className="pt-3 border-t border-theme flex flex-col gap-3">
+                    <div className="flex items-baseline justify-between gap-2">
+                      <h3 className="text-xs font-semibold text-theme-primary">
+                        Model Fair Markets
+                      </h3>
+                      <span className="text-[11px] text-theme-secondary opacity-70">
+                        Dixon-Coles derived
+                      </span>
+                    </div>
+                    <ModelFairMarketsPanel
+                      homeName={fixture.home.name}
+                      awayName={fixture.away.name}
+                      homeCode={fixture.home.code}
+                      awayCode={fixture.away.code}
+                      oddsFormat={oddsFormat}
+                      modelMeta={fixture.modelMeta}
+                      modelMarkets={fixture.modelMarkets}
+                      compact
+                    />
+                    <div className="pt-3 border-t border-theme">
+                      <EventMarketsBoard
+                        league={fixture.league}
+                        fixtureId={fixture.id}
+                        homeName={fixture.home.name}
+                        awayName={fixture.away.name}
+                        oddsFormat={oddsFormat}
+                        compact
+                      />
+                    </div>
+                  </div>
                 </div>
               )}
 
@@ -772,13 +915,13 @@ export const MatchCenterDrawer: React.FC<MatchCenterDrawerProps> = ({
                     <span>
                       Avg goals:{' '}
                       <strong className="tabular text-theme-primary">
-                        {Number(displayH2h?.avgGoals ?? 0).toFixed(1)}
+                        {typeof displayH2h?.avgGoals === 'number' ? displayH2h.avgGoals.toFixed(1) : '—'}
                       </strong>
                     </span>
                     <span>
                       BTTS hit rate:{' '}
                       <strong className="tabular text-emerald-400">
-                        {Number(displayH2h?.bttsPct ?? 0)}%
+                        {typeof displayH2h?.bttsPct === 'number' ? `${displayH2h.bttsPct}%` : '—'}
                       </strong>
                     </span>
                   </div>

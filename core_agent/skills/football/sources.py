@@ -38,7 +38,12 @@ from core_agent.skills.football.models import (
     MarketOdds,
     TeamStrength,
 )
-from core_agent.skills.football.poisson import evaluate_fixture
+from core_agent.skills.football.poisson import (
+    derived_markets,
+    evaluate_fixture,
+    expected_goals,
+    score_matrix,
+)
 
 logger = logging.getLogger("football-sources")
 
@@ -853,26 +858,158 @@ def _market_prices_to_odds(prices: Dict[str, float]) -> Dict[FootballMarket, flo
     return out
 
 
+_CLUB_ALIASES: Dict[str, str] = {
+    "psg": "paris saint germain",
+    "paris sg": "paris saint germain",
+    "inter": "internazionale",
+    "inter milan": "internazionale",
+    "ac milan": "ac milan",
+    "man utd": "manchester united",
+    "man united": "manchester united",
+    "man city": "manchester city",
+    "spurs": "tottenham hotspur",
+    "wolves": "wolverhampton wanderers",
+    "west ham": "west ham united",
+    "nottm forest": "nottingham forest",
+    "nott forest": "nottingham forest",
+    "brighton": "brighton hove albion",
+    "newcastle": "newcastle united",
+    "leeds": "leeds united",
+    "leicester": "leicester city",
+    "bayern": "bayern munich",
+    "dortmund": "borussia dortmund",
+    "gladbach": "borussia monchengladbach",
+    "leverkusen": "bayer leverkusen",
+    "barca": "barcelona",
+    "atletico": "atletico madrid",
+    "ath madrid": "atletico madrid",
+    "real sociedad": "real sociedad",
+    "betis": "real betis",
+    "sundowns": "mamelodi sundowns",
+    "pirates": "orlando pirates",
+    "chiefs": "kaizer chiefs",
+    "supersport": "supersport united",
+    "stellenbosch": "stellenbosch fc",
+}
+
+_SHRINKAGE_PRIOR_DOMESTIC = 8.0
+_SHRINKAGE_PRIOR_UCL = 10.0
+_OUTLIER_EDGE_FLAG_PCT = 15.0
+_OUTLIER_KELLY_CUTOFF_PCT = 18.0
+
+
+def _compute_league_avg_per_team(standings: Dict[str, Dict[str, Any]]) -> float:
+    """Compute real average goals scored per team per game from the table."""
+    total_gf = 0.0
+    total_played = 0
+    for row in standings.values():
+        played = _safe_int(row.get("gamesPlayed"), 0)
+        if played <= 0:
+            continue
+        total_gf += max(0.0, _safe_float(row.get("pointsFor"), 0.0))
+        total_played += played
+    if total_played < 10:
+        return 1.32
+    return min(1.85, max(0.95, total_gf / total_played))
+
+
+def _resolve_standings_row(
+    standings: Dict[str, Dict[str, Any]], team_name: str
+) -> Optional[Dict[str, Any]]:
+    """Alias + fuzzy standings lookup so Betway names match ESPN reliably."""
+    norm = _norm_name(team_name)
+    if not norm or not standings:
+        return None
+    if norm in standings:
+        return standings[norm]
+    alias = _CLUB_ALIASES.get(norm)
+    if alias:
+        alias_norm = _norm_name(alias)
+        if alias_norm in standings:
+            return standings[alias_norm]
+        norm = alias_norm
+    best_row: Optional[Dict[str, Any]] = None
+    best_score = 0.0
+    for key, row in standings.items():
+        if len(norm) >= 4 and len(key) >= 4 and (norm in key or key in norm):
+            score = 0.88 + min(len(norm), len(key)) / max(len(norm), len(key), 1) * 0.1
+        else:
+            score = SequenceMatcher(None, norm, key).ratio()
+        if score > best_score:
+            best_score = score
+            best_row = row
+    return best_row if best_score >= 0.72 else None
+
+
+def _compute_strengths_with_meta(
+    standings: Dict[str, Dict[str, Any]],
+    home: str,
+    away: str,
+    league: FootballLeague,
+) -> Tuple[TeamStrength, TeamStrength, Dict[str, Any]]:
+    """Derive empirical-Bayes-shrunk attack/defense strengths + match quality meta."""
+    home_row = _resolve_standings_row(standings, home)
+    away_row = _resolve_standings_row(standings, away)
+    league_avg_per_team = _compute_league_avg_per_team(standings)
+    prior = _SHRINKAGE_PRIOR_UCL if league == FootballLeague.UCL else _SHRINKAGE_PRIOR_DOMESTIC
+
+    def shrunk_strength(row: Optional[Dict[str, Any]]) -> Tuple[TeamStrength, int]:
+        if not row:
+            return TeamStrength(attack=1.0, defense=1.0), 0
+        played = max(0, _safe_int(row.get("gamesPlayed"), 0))
+        if played <= 0:
+            return TeamStrength(attack=1.0, defense=1.0), 0
+        gf = max(0.0, _safe_float(row.get("pointsFor"), played * league_avg_per_team))
+        ga = max(0.0, _safe_float(row.get("pointsAgainst"), played * league_avg_per_team))
+        raw_atk = (gf / played) / league_avg_per_team
+        raw_def = (ga / played) / league_avg_per_team
+        # Empirical Bayes shrinkage toward neutral 1.0 prevents small-sample extremes.
+        atk = ((played * raw_atk) + (prior * 1.0)) / (played + prior)
+        dfn = ((played * raw_def) + (prior * 1.0)) / (played + prior)
+        return (
+            TeamStrength(
+                attack=round(min(1.65, max(0.65, atk)), 4),
+                defense=round(min(1.65, max(0.65, dfn)), 4),
+            ),
+            played,
+        )
+
+    h_str, h_played = shrunk_strength(home_row)
+    a_str, a_played = shrunk_strength(away_row)
+
+    matched_home = home_row is not None and h_played > 0
+    matched_away = away_row is not None and a_played > 0
+    if matched_home and matched_away:
+        quality = "matched_both"
+        note: Optional[str] = None
+    elif matched_home or matched_away:
+        quality = "partial"
+        missing = away if matched_home else home
+        note = f"No standings data for {missing} (neutral 1.0 used)."
+    else:
+        quality = "unmatched"
+        note = "Neither club matched current league standings (neutral 1.0 used)."
+
+    meta: Dict[str, Any] = {
+        "strengthQuality": quality,
+        "homePlayed": h_played,
+        "awayPlayed": a_played,
+        "leagueAvgGoals": round(league_avg_per_team * 2.0, 2),
+        "qualityNote": note,
+        "homeRow": home_row,
+        "awayRow": away_row,
+    }
+    return h_str, a_str, meta
+
+
 def _compute_strengths_from_standings(
     standings: Dict[str, Dict[str, Any]], home: str, away: str
 ) -> Tuple[TeamStrength, TeamStrength]:
-    """Derive attack/defense strengths from ESPN standings; neutral fallback."""
-    home_row = standings.get(_norm_name(home))
-    away_row = standings.get(_norm_name(away))
-
-    def strength(row: Optional[Dict[str, Any]]) -> TeamStrength:
-        if not row:
-            return TeamStrength(attack=1.0, defense=1.0)
-        played = max(1, _safe_int(row.get("gamesPlayed"), 1))
-        gf = _safe_float(row.get("pointsFor"), played * 1.3)
-        ga = _safe_float(row.get("pointsAgainst"), played * 1.3)
-        # League avg proxy from row's own context not available; use 1.35/team/game baseline.
-        league_avg = 1.35
-        attack = min(2.2, max(0.55, (gf / played) / league_avg))
-        defense = min(2.2, max(0.55, (ga / played) / league_avg))
-        return TeamStrength(attack=round(attack, 4), defense=round(defense, 4))
-
-    return strength(home_row), strength(away_row)
+    """Backwards-compatible wrapper returning calibrated TeamStrength pair."""
+    h_str, a_str, _ = _compute_strengths_with_meta(
+        standings, home, away, FootballLeague.EPL
+    )
+    return h_str, a_str
 
 
 async def fetch_espn_standings(
@@ -902,6 +1039,7 @@ async def fetch_espn_standings(
                 continue
             stats = {s.get("name"): s.get("displayValue") or s.get("value") for s in (entry.get("stats") or []) if isinstance(s, dict)}
             row = {
+                "teamId": str(team.get("id") or "") or None,
                 "team": name,
                 "team_short": str(team.get("shortDisplayName") or team.get("abbreviation") or name),
                 "abbreviation": str(team.get("abbreviation") or _team_code(name)),
@@ -984,8 +1122,25 @@ def _espn_event_to_synth(event: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     except Exception:
         return None
     bucket = _espn_status_bucket(comp)
-    hs = _safe_int(home.get("score"), 0)
-    as_ = _safe_int(away.get("score"), 0)
+    status_obj = comp.get("status") or {}
+    status_type = status_obj.get("type") or {}
+    status_name = str(status_type.get("name") or "")
+    period = _safe_int(status_obj.get("period"), 0)
+    live_state: Optional[str] = None
+    if bucket == "live":
+        if status_name in {"STATUS_HALFTIME", "STATUS_HALF_TIME", "STATUS_END_PERIOD"}:
+            live_state = "halftime"
+        elif period == 1:
+            live_state = "1st half"
+        elif period == 2:
+            live_state = "2nd half"
+        elif period > 2:
+            live_state = "extra time"
+    # Only attach a score pair for started/finished matches so scheduled
+    # fixtures render "vs" instead of a fake 0-0 score.
+    score_pair: Optional[List[str]] = None
+    if bucket in {"live", "finished"} and home.get("score") is not None and away.get("score") is not None:
+        score_pair = [str(_safe_int(home.get("score"), 0)), str(_safe_int(away.get("score"), 0))]
     return {
         "eventId": str(event.get("id") or ""),
         "homeTeam": home_name,
@@ -994,8 +1149,8 @@ def _espn_event_to_synth(event: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         "isFinished": bucket == "finished",
         "isLive": bucket == "live",
         "gameStateTimeScore": {
-            "score": [str(hs), str(as_)],
-            "state": "2nd half" if bucket == "live" else None,
+            "score": score_pair,
+            "state": live_state,
             "comments": "Ended" if bucket == "finished" else (
                 "Postponed" if bucket == "postponed" else "NotStarted"
             ),
@@ -1114,6 +1269,14 @@ def _espn_event_to_result(event: Dict[str, Any], league: FootballLeague) -> Opti
         if c.get("homeAway") == "away" and ls:
             ht_away = _safe_int((ls[0] or {}).get("displayValue"), 0)
     cfg = LEAGUE_CONFIG[league]
+    def _stat_pair(key: str, as_float: bool = False) -> Optional[List[float]]:
+        hv = hstats.get(key)
+        av = astats.get(key)
+        if hv is None and av is None:
+            return None
+        conv = _safe_float if as_float else _safe_int
+        return [conv(hv, 0), conv(av, 0)]
+
     return {
         "id": str(event.get("id") or ""),
         "league": league.value,
@@ -1135,11 +1298,11 @@ def _espn_event_to_result(event: Dict[str, Any], league: FootballLeague) -> Opti
         },
         "score": f"{hs}–{as_}",
         "htScore": f"{ht_home}–{ht_away}" if ht_home is not None and ht_away is not None else "-",
-        "possession": [_safe_float(hstats.get("possessionPct"), 0), _safe_float(astats.get("possessionPct"), 0)],
-        "shots": [_safe_int(hstats.get("totalShots"), 0), _safe_int(astats.get("totalShots"), 0)],
-        "onTarget": [_safe_int(hstats.get("shotsOnTarget"), 0), _safe_int(astats.get("shotsOnTarget"), 0)],
-        "yellowCards": [0, 0],
-        "corners": [_safe_int(hstats.get("wonCorners"), 0), _safe_int(astats.get("wonCorners"), 0)],
+        "possession": _stat_pair("possessionPct", as_float=True),
+        "shots": _stat_pair("totalShots"),
+        "onTarget": _stat_pair("shotsOnTarget"),
+        "yellowCards": _stat_pair("yellowCards"),
+        "corners": _stat_pair("wonCorners"),
     }
 
 
@@ -1179,8 +1342,13 @@ def _event_to_fixture_payload(
     hs, as_ = _score_pair(event)
     kickoff_iso = _epoch_to_iso(event.get("expectedStartEpoch"))
 
-    # Real strengths from standings (or neutral 1.0 when unavailable).
-    home_strength, away_strength = _compute_strengths_from_standings(standings, home_name, away_name)
+    # Calibrated empirical-Bayes strengths + dynamic per-league avg goals.
+    home_strength, away_strength, strength_meta = _compute_strengths_with_meta(
+        standings, home_name, away_name, league
+    )
+    strength_quality = str(strength_meta["strengthQuality"])
+    league_avg_goals = float(strength_meta["leagueAvgGoals"])
+    home_advantage = 1.12 if league == FootballLeague.UCL else 1.15
     gs = event.get("gameStateTimeScore") or {}
     phase = str(gs.get("state") or "")
     fixture_model = Fixture(
@@ -1191,18 +1359,34 @@ def _event_to_fixture_payload(
         kickoff_iso=kickoff_iso,
         home_strength=home_strength,
         away_strength=away_strength,
-        league_avg_goals=2.65,
-        home_advantage=1.18,
+        league_avg_goals=league_avg_goals,
+        home_advantage=home_advantage,
         dixon_coles_rho=-0.05,
         is_live=status == "live",
         minute=_minute_from_state(event) if status == "live" else (90 if status == "finished" else 0),
         home_score=hs or 0,
         away_score=as_ or 0,
     )
+    lam_h, lam_a = expected_goals(
+        home=fixture_model.home_strength,
+        away=fixture_model.away_strength,
+        league_avg_goals=fixture_model.league_avg_goals,
+        home_advantage=fixture_model.home_advantage,
+    )
+    grid = score_matrix(lam_h, lam_a, rho=fixture_model.dixon_coles_rho)
+    model_markets = derived_markets(grid, lam_h, lam_a)
+
     market_odds = MarketOdds(prices=_market_prices_to_odds(prices), bookmaker=bookmaker)
     evaluations = evaluate_fixture(fixture_model, market_odds) if market_odds.prices else []
     edges: List[Dict[str, Any]] = []
     for ev in evaluations:
+        edge_pct = round(ev.edge * 100, 2)
+        is_unmatched = strength_quality != "matched_both"
+        is_extreme = edge_pct >= _OUTLIER_KELLY_CUTOFF_PCT
+        is_outlier = is_unmatched or edge_pct >= _OUTLIER_EDGE_FLAG_PCT
+        # Zero Kelly on unmatched/partial clubs or extreme >=18% outliers so
+        # noisy estimates never recommend max-stake positions.
+        safe_kelly = 0.0 if (is_unmatched or is_extreme) else ev.kelly_fraction
         edges.append(
             {
                 "market": ev.market.value,
@@ -1213,22 +1397,31 @@ def _event_to_fixture_payload(
                 "fair_prob": ev.fair_prob,
                 "implied_prob": ev.implied_prob,
                 "edge": ev.edge,
-                "edge_pct": round(ev.edge * 100, 2),
+                "edge_pct": edge_pct,
                 "expected_value": ev.expected_value,
-                "kelly_fraction": ev.kelly_fraction,
+                "kelly_fraction": safe_kelly,
                 "confidence": ev.confidence.value,
+                "outlier_flag": is_outlier,
+                "strength_quality": strength_quality,
             }
         )
 
     best = _pick_best_edge(edges)
+    best_edge_pct = float(best.get("edge_pct") or 0.0) if best else 0.0
+    outlier_flag = bool(
+        strength_quality != "matched_both" or best_edge_pct >= _OUTLIER_EDGE_FLAG_PCT
+    )
+    quality_note = strength_meta.get("qualityNote")
+    if not quality_note and best_edge_pct >= _OUTLIER_EDGE_FLAG_PCT:
+        quality_note = "Large raw edge (≥15%) — verify team news & lineups before staking."
 
     def q(price: Optional[float]) -> Dict[str, Any]:
         p = float(price) if price and price > 1.01 else None
         return {"current": p, "previous": p, "direction": "flat", "changedAt": 0}
 
-    # Team identity: try standings logos/colors, else deterministic neutral.
-    home_row = standings.get(_norm_name(home_name), {})
-    away_row = standings.get(_norm_name(away_name), {})
+    # Team identity: reuse resolved standings rows so logos match aliased clubs too.
+    home_row = strength_meta.get("homeRow") or standings.get(_norm_name(home_name), {})
+    away_row = strength_meta.get("awayRow") or standings.get(_norm_name(away_name), {})
 
     def team_payload(name: str, row: Dict[str, Any]) -> Dict[str, Any]:
         logo = row.get("logo")
@@ -1268,6 +1461,18 @@ def _event_to_fixture_payload(
         },
         "bestEdge": best,
         "edges": edges,
+        "modelMeta": {
+            "lambdaHome": round(lam_h, 2),
+            "lambdaAway": round(lam_a, 2),
+            "leagueAvgGoals": league_avg_goals,
+            "homeAdvantage": home_advantage,
+            "strengthQuality": strength_quality,
+            "homePlayed": strength_meta["homePlayed"],
+            "awayPlayed": strength_meta["awayPlayed"],
+            "outlierFlag": outlier_flag,
+            "qualityNote": quality_note,
+        },
+        "modelMarkets": model_markets,
         "source": source,
     }
 
@@ -1813,6 +2018,29 @@ def _normalize_match_center(summary: Dict[str, Any], league: FootballLeague, hom
     stats = _normalize_match_stats(summary)
     lineups = _normalize_lineups(summary, home_name, away_name)
 
+    h2h_home_wins = h2h_draws = h2h_away_wins = 0
+    h2h_goals = 0
+    h2h_btts = 0
+    h2h_scored = 0
+    norm_home = _norm_name(home_name)
+    for m in recent:
+        sc = str(m.get("score") or "")
+        parts = re.match(r"^\s*(\d+)\s*[-–]\s*(\d+)\s*$", sc)
+        if not parts:
+            continue
+        sh, sa = int(parts.group(1)), int(parts.group(2))
+        h2h_scored += 1
+        h2h_goals += sh + sa
+        if sh > 0 and sa > 0:
+            h2h_btts += 1
+        is_same_order = _norm_name(str(m.get("home") or "")) == norm_home
+        if sh == sa:
+            h2h_draws += 1
+        elif (sh > sa and is_same_order) or (sa > sh and not is_same_order):
+            h2h_home_wins += 1
+        else:
+            h2h_away_wins += 1
+
     return {
         "ok": True,
         "source": "espn_summary",
@@ -1821,11 +2049,11 @@ def _normalize_match_center(summary: Dict[str, Any], league: FootballLeague, hom
         "events": events,
         "lineups": lineups,
         "h2h": {
-            "homeWins": 0,
-            "draws": 0,
-            "awayWins": 0,
-            "avgGoals": 0,
-            "bttsPct": 0,
+            "homeWins": h2h_home_wins,
+            "draws": h2h_draws,
+            "awayWins": h2h_away_wins,
+            "avgGoals": round(h2h_goals / h2h_scored, 2) if h2h_scored else None,
+            "bttsPct": round((h2h_btts / h2h_scored) * 100) if h2h_scored else None,
             "recent": recent[:10],
         },
         "matchInfo": {
@@ -1940,6 +2168,7 @@ async def fetch_standings_payload(leagues: Optional[List[FootballLeague]] = None
                     "team": {
                         "name": r.get("team"),
                         "code": r.get("abbreviation") or _team_code(str(r.get("team") or "")),
+                        "espnTeamId": r.get("teamId"),
                         "logoUrl": r.get("logo"),
                         "primaryColor": "#334155",
                         "accentColor": "#94a3b8",
@@ -1965,3 +2194,772 @@ async def fetch_standings_payload(leagues: Optional[List[FootballLeague]] = None
     payload = {"ok": True, "standings": out, "sources": ["espn_standings"], "fetched_at": _now_iso()}
     _cache_set(cache_key, payload)
     return payload
+
+
+# ── Team Form, Streaks & Schedule-Based H2H (ESPN team schedules) ───────────
+
+_TEAM_SCHEDULE_TTL_SECONDS = 1200.0
+_TEAM_FORM_MAX_PAIRS = 16
+
+
+def _extract_espn_score(raw: Any) -> Optional[int]:
+    """Parse ESPN score values that may be scalar strings, numbers, or dicts."""
+    if raw is None or raw == "":
+        return None
+    val = raw.get("value") if isinstance(raw, dict) else raw
+    if val is None or val == "":
+        return None
+    try:
+        return int(round(float(val)))
+    except (TypeError, ValueError):
+        return None
+
+
+def _match_standing_row_by_name(
+    standings: Dict[str, Dict[str, Any]], team_name: str
+) -> Optional[Dict[str, Any]]:
+    norm = _norm_name(team_name)
+    if not norm:
+        return None
+    if norm in standings:
+        return standings[norm]
+    best_row: Optional[Dict[str, Any]] = None
+    best_score = 0.0
+    for key, row in standings.items():
+        if norm in key or key in norm:
+            score = 0.88 + min(len(norm), len(key)) / max(len(norm), len(key), 1) * 0.1
+        else:
+            score = SequenceMatcher(None, norm, key).ratio()
+        if score > best_score:
+            best_score = score
+            best_row = row
+    return best_row if best_score >= 0.72 else None
+
+
+def _names_match_club(a: str, b: str) -> bool:
+    na, nb = _norm_name(a), _norm_name(b)
+    if not na or not nb:
+        return False
+    if na == nb:
+        return True
+    if len(na) >= 4 and len(nb) >= 4 and (na in nb or nb in na):
+        return True
+    return SequenceMatcher(None, na, nb).ratio() >= 0.82
+
+
+def _compute_streak(chronological_results: List[str]) -> Dict[str, Any]:
+    """Compute active streak and unbeaten run from oldest->newest W/D/L list."""
+    valid = [r for r in chronological_results if r in {"W", "D", "L"}]
+    if not valid:
+        return {"type": None, "count": 0, "unbeatenCount": 0, "label": None}
+    latest = valid[-1]
+    count = 0
+    for r in reversed(valid):
+        if r == latest:
+            count += 1
+        else:
+            break
+    unbeaten = 0
+    for r in reversed(valid):
+        if r in {"W", "D"}:
+            unbeaten += 1
+        else:
+            break
+    return {
+        "type": latest,
+        "count": count,
+        "unbeatenCount": unbeaten,
+        "label": f"{latest}{count}",
+    }
+
+
+def _parse_team_schedule_events(
+    events: List[Dict[str, Any]],
+    team_id: str,
+    team_name: str,
+    default_competition: str,
+) -> List[Dict[str, Any]]:
+    """Parse ESPN team schedule events into completed chronological match rows."""
+    matches: List[Dict[str, Any]] = []
+    target_id = str(team_id or "").strip()
+    for ev in events:
+        if not isinstance(ev, dict):
+            continue
+        comps = ev.get("competitions") or []
+        if not comps:
+            continue
+        comp = comps[0]
+        status_obj = ((comp.get("status") or {}).get("type") or {})
+        state = str(status_obj.get("state") or "").lower()
+        status_name = str(status_obj.get("name") or "")
+        is_completed = state == "post" or status_name in {
+            "STATUS_FULL_TIME",
+            "STATUS_FINAL",
+            "STATUS_FULL_PEN",
+            "STATUS_FULL_AET",
+        }
+        if not is_completed:
+            continue
+        competitors = comp.get("competitors") or []
+        home_c = next((c for c in competitors if c.get("homeAway") == "home"), None)
+        away_c = next((c for c in competitors if c.get("homeAway") == "away"), None)
+        if not home_c or not away_c:
+            continue
+        hs = _extract_espn_score(home_c.get("score"))
+        as_ = _extract_espn_score(away_c.get("score"))
+        if hs is None or as_ is None:
+            continue
+        h_team = home_c.get("team") or {}
+        a_team = away_c.get("team") or {}
+        h_name = str(h_team.get("displayName") or h_team.get("name") or "").strip()
+        a_name = str(a_team.get("displayName") or a_team.get("name") or "").strip()
+        if not h_name or not a_name:
+            continue
+        h_id = str(h_team.get("id") or home_c.get("id") or "").strip()
+        a_id = str(a_team.get("id") or away_c.get("id") or "").strip()
+
+        if target_id and h_id == target_id:
+            is_home = True
+        elif target_id and a_id == target_id:
+            is_home = False
+        elif _names_match_club(h_name, team_name):
+            is_home = True
+        elif _names_match_club(a_name, team_name):
+            is_home = False
+        else:
+            continue
+
+        team_score = hs if is_home else as_
+        opp_score = as_ if is_home else hs
+        if team_score > opp_score:
+            result = "W"
+        elif team_score < opp_score:
+            result = "L"
+        else:
+            result = "D"
+
+        iso_date = str(ev.get("date") or "")
+        league_info = ev.get("league") or {}
+        comp_name = str(
+            league_info.get("abbreviation")
+            or league_info.get("name")
+            or (ev.get("season") or {}).get("displayName")
+            or default_competition
+        )
+        matches.append({
+            "id": str(ev.get("id") or ""),
+            "date": iso_date[:10],
+            "isoDate": iso_date,
+            "competition": comp_name,
+            "home": h_name,
+            "away": a_name,
+            "homeAway": "H" if is_home else "A",
+            "opponent": a_name if is_home else h_name,
+            "teamScore": team_score,
+            "oppScore": opp_score,
+            "score": f"{hs}-{as_}",
+            "result": result,
+        })
+
+    # Deduplicate by date + teams and sort chronologically oldest -> newest.
+    seen: set[tuple[str, str, str]] = set()
+    unique: List[Dict[str, Any]] = []
+    for m in matches:
+        key = (m["date"], _norm_name(m["home"]), _norm_name(m["away"]))
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(m)
+    unique.sort(key=lambda m: m.get("isoDate") or m.get("date") or "")
+    return unique
+
+
+async def fetch_espn_team_schedule(
+    client: httpx.AsyncClient,
+    league: FootballLeague,
+    team_id: str,
+    team_name: str,
+) -> List[Dict[str, Any]]:
+    """Fetch and cache completed chronological results for a single ESPN club."""
+    cfg = LEAGUE_CONFIG[league]
+    slug = cfg["espn"]
+    clean_id = str(team_id or "").strip()
+    if not clean_id:
+        return []
+    cache_key = f"team_schedule:{slug}:{clean_id}"
+    cached = _cache_get(cache_key, ttl=_TEAM_SCHEDULE_TTL_SECONDS)
+    if cached is not None:
+        return cached
+    url = f"{ESPN_BASE}/site/v2/sports/soccer/{slug}/teams/{clean_id}/schedule"
+    try:
+        data = await _get_json(client, url)
+    except Exception as exc:
+        logger.warning("ESPN team schedule failed for %s/%s: %r", slug, clean_id, exc)
+        _cache_set(cache_key, [])
+        return []
+    events = list(data.get("events") or [])
+    parsed = _parse_team_schedule_events(events, clean_id, team_name, cfg["label"])
+    _cache_set(cache_key, parsed)
+    return parsed
+
+
+def _build_team_form_summary(
+    matches: List[Dict[str, Any]], team_name: str, team_id: Optional[str]
+) -> Dict[str, Any]:
+    last5 = matches[-5:]
+    streak = _compute_streak([str(m.get("result") or "") for m in matches])
+    return {
+        "espnTeamId": team_id,
+        "team": team_name,
+        "played": len(matches),
+        "last5": [
+            {
+                "date": m["date"],
+                "opponent": m["opponent"],
+                "homeAway": m["homeAway"],
+                "score": f"{m['teamScore']}-{m['oppScore']}",
+                "result": m["result"],
+                "competition": m["competition"],
+            }
+            for m in last5
+        ],
+        "streak": streak,
+    }
+
+
+def _extract_h2h_from_schedules(
+    home_matches: List[Dict[str, Any]],
+    away_matches: List[Dict[str, Any]],
+    home_name: str,
+    away_name: str,
+) -> Dict[str, Any]:
+    """Extract deduped completed H2H meetings from two teams' schedules."""
+    combined: List[Dict[str, Any]] = []
+    seen: set[tuple[str, str, str]] = set()
+    for m in [*home_matches, *away_matches]:
+        mh = str(m.get("home") or "")
+        ma = str(m.get("away") or "")
+        is_pair = (
+            (_names_match_club(mh, home_name) and _names_match_club(ma, away_name))
+            or (_names_match_club(mh, away_name) and _names_match_club(ma, home_name))
+        )
+        if not is_pair:
+            continue
+        key = (str(m.get("date") or ""), _norm_name(mh), _norm_name(ma))
+        if key in seen:
+            continue
+        seen.add(key)
+        combined.append({
+            "date": str(m.get("date") or ""),
+            "competition": str(m.get("competition") or ""),
+            "home": mh,
+            "away": ma,
+            "score": str(m.get("score") or ""),
+        })
+
+    combined.sort(key=lambda r: r.get("date") or "", reverse=True)
+    home_wins = draws = away_wins = 0
+    total_goals = 0
+    btts_hits = 0
+    scored_count = 0
+    for r in combined:
+        parts = re.match(r"^\s*(\d+)\s*[-–]\s*(\d+)\s*$", r["score"])
+        if not parts:
+            continue
+        sh, sa = int(parts.group(1)), int(parts.group(2))
+        scored_count += 1
+        total_goals += sh + sa
+        if sh > 0 and sa > 0:
+            btts_hits += 1
+        same_order = _names_match_club(r["home"], home_name)
+        if sh == sa:
+            draws += 1
+        elif (sh > sa and same_order) or (sa > sh and not same_order):
+            home_wins += 1
+        else:
+            away_wins += 1
+
+    return {
+        "homeWins": home_wins,
+        "draws": draws,
+        "awayWins": away_wins,
+        "avgGoals": round(total_goals / scored_count, 2) if scored_count else None,
+        "bttsPct": round((btts_hits / scored_count) * 100) if scored_count else None,
+        "recent": combined[:10],
+    }
+
+
+async def fetch_team_form_batch(
+    pairs: List[Tuple[FootballLeague, str, str]],
+) -> Dict[str, Any]:
+    """Return real last-5 form, active streak, and H2H for up to 16 fixture pairs."""
+    limited = pairs[:_TEAM_FORM_MAX_PAIRS]
+    if not limited:
+        return {
+            "ok": True,
+            "source": "espn_team_schedule",
+            "pairs": [],
+            "count": 0,
+            "fetched_at": _now_iso(),
+        }
+
+    distinct_leagues = list({lg for lg, _, _ in limited})
+    timeout = httpx.Timeout(20.0, connect=10.0)
+    async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
+        standings_list = await asyncio.gather(
+            *[fetch_espn_standings(client, lg) for lg in distinct_leagues],
+            return_exceptions=True,
+        )
+        standings_by_league: Dict[FootballLeague, Dict[str, Dict[str, Any]]] = {}
+        for lg, res in zip(distinct_leagues, standings_list):
+            standings_by_league[lg] = res if isinstance(res, dict) else {}
+
+        # Resolve team IDs and deduplicate schedule fetches.
+        schedule_targets: Dict[Tuple[FootballLeague, str], str] = {}
+        resolved_pairs: List[Tuple[FootballLeague, str, str, Optional[str], Optional[str]]] = []
+        for lg, home_name, away_name in limited:
+            table = standings_by_league.get(lg, {})
+            h_row = _match_standing_row_by_name(table, home_name)
+            a_row = _match_standing_row_by_name(table, away_name)
+            h_id = str(h_row.get("teamId") or "") if h_row else ""
+            a_id = str(a_row.get("teamId") or "") if a_row else ""
+            if h_id:
+                schedule_targets[(lg, h_id)] = str(h_row.get("team") or home_name) if h_row else home_name
+            if a_id:
+                schedule_targets[(lg, a_id)] = str(a_row.get("team") or away_name) if a_row else away_name
+            resolved_pairs.append((lg, home_name, away_name, h_id or None, a_id or None))
+
+        sem = asyncio.Semaphore(4)
+        schedules: Dict[Tuple[FootballLeague, str], List[Dict[str, Any]]] = {}
+
+        async def _load_one(lg: FootballLeague, tid: str, tname: str) -> None:
+            async with sem:
+                schedules[(lg, tid)] = await fetch_espn_team_schedule(client, lg, tid, tname)
+
+        await asyncio.gather(
+            *[_load_one(lg, tid, tname) for (lg, tid), tname in schedule_targets.items()],
+            return_exceptions=True,
+        )
+
+    pair_results: List[Dict[str, Any]] = []
+    for lg, home_name, away_name, h_id, a_id in resolved_pairs:
+        h_matches = schedules.get((lg, h_id), []) if h_id else []
+        a_matches = schedules.get((lg, a_id), []) if a_id else []
+        pair_results.append({
+            "league": lg.value,
+            "homeName": home_name,
+            "awayName": away_name,
+            "home": _build_team_form_summary(h_matches, home_name, h_id),
+            "away": _build_team_form_summary(a_matches, away_name, a_id),
+            "h2h": _extract_h2h_from_schedules(h_matches, a_matches, home_name, away_name),
+        })
+
+    return {
+        "ok": True,
+        "source": "espn_team_schedule",
+        "pairs": pair_results,
+        "count": len(pair_results),
+        "fetched_at": _now_iso(),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Full per-event 10-category market board (lazy-loaded on demand)
+# ---------------------------------------------------------------------------
+
+MARKET_CATEGORIES: List[Dict[str, str]] = [
+    {"id": "winner", "label": "Winner"},
+    {"id": "goals", "label": "Goals"},
+    {"id": "teams", "label": "Teams"},
+    {"id": "halves", "label": "Halves"},
+    {"id": "handicaps", "label": "Handicaps"},
+    {"id": "combos", "label": "Combos"},
+    {"id": "scores", "label": "Scores"},
+    {"id": "bookings", "label": "Bookings"},
+    {"id": "corners", "label": "Corners"},
+    {"id": "player_specials", "label": "Player Specials"},
+]
+
+_EVENT_MARKETS_TTL_SECONDS = 90.0
+
+
+def _classify_market_category(title: str, cname: str = "") -> Tuple[str, List[str], str]:
+    """Map a live market title/cname into the 10-category board + model support.
+
+    Returns:
+        (primary_category, tags, model_support) where model_support is
+        'dixon_coles' for full-time score-matrix markets or 'market_only' for
+        markets requiring feeds we do not model independently yet (bookings,
+        corners, player specials, halves, intervals).
+    """
+    t = f"{title} {cname}".lower().replace("_", " ").replace("-", " ")
+    tags: List[str] = []
+
+    is_half = any(k in t for k in ("1st half", "2nd half", "first half", "second half", "both halves"))
+    is_booking = any(k in t for k in ("booking", "bookings", "yellow card", "red card", "card "))
+    is_corner = "corner" in t
+    is_player = any(
+        k in t
+        for k in (
+            "player ",
+            "goalscorer",
+            "to score with",
+            "to score a header",
+            "outside of the box",
+            "assists",
+            "1+ shots",
+            "2+ shots",
+            "3+ shots",
+            "4+ shots",
+            "anytime",
+            "first goalscorer",
+            "last goalscorer",
+        )
+    )
+    is_correct_score = any(k in t for k in ("correct score", "scoreline", "halftime/fulltime correct"))
+    is_handicap = "handicap" in t or "asian" in t or "0 : 1" in t or "1 : 0" in t
+    is_combo = any(
+        k in t
+        for k in (
+            " & ",
+            " and both",
+            " and total",
+            " and over",
+            " and under",
+            "win & ",
+            "draw & ",
+            "1x2 &",
+            "btts &",
+            "double chance &",
+        )
+    )
+    is_team = any(
+        k in t
+        for k in (
+            "clean sheet",
+            "win to nil",
+            "no bet",
+            "multigoal",
+            "to score in",
+            "to win both halves",
+            "team total",
+            "exact bookings",
+        )
+    ) and not ("draw no bet" in t)
+    is_goals = any(
+        k in t
+        for k in (
+            "total goals",
+            "over/under",
+            "exact goals",
+            "both teams to score",
+            "btts",
+            "gg/ng",
+            "first team to score",
+            "last goal",
+            "which team to score",
+            "total (",
+            "1st half - total",
+            "2nd half - total",
+        )
+    )
+    is_htft = "half time / full time" in t or "halftime/fulltime" in t or "ht/ft" in t
+
+    if is_player:
+        primary = "player_specials"
+        support = "market_only"
+    elif is_booking:
+        primary = "bookings"
+        support = "market_only"
+    elif is_corner:
+        primary = "corners"
+        support = "market_only"
+    elif is_correct_score:
+        primary = "scores"
+        support = "market_only" if (is_half or is_htft) else "dixon_coles"
+    elif is_combo:
+        primary = "combos"
+        support = "market_only" if is_half else "dixon_coles"
+    elif is_handicap:
+        primary = "handicaps"
+        support = "market_only" if is_half else "dixon_coles"
+    elif is_htft or is_half:
+        primary = "halves"
+        support = "market_only"
+    elif is_team:
+        primary = "teams"
+        support = "dixon_coles" if ("clean sheet" in t or "win to nil" in t) else "market_only"
+    elif is_goals:
+        primary = "goals"
+        support = "dixon_coles"
+    else:
+        primary = "winner"
+        support = (
+            "dixon_coles"
+            if any(k in t for k in ("win/draw/win", "1x2", "match result", "double chance", "draw no bet"))
+            and "10 minute" not in t
+            and "interval" not in t
+            else "market_only"
+        )
+
+    tags.append(primary)
+    if is_half and primary != "halves":
+        tags.append("halves")
+    if is_combo and primary != "combos":
+        tags.append("combos")
+    if is_goals and primary not in {"goals", "player_specials", "bookings", "corners"}:
+        tags.append("goals")
+    if is_team and primary not in {"teams", "bookings", "corners", "player_specials"}:
+        tags.append("teams")
+    if is_handicap and primary != "handicaps":
+        tags.append("handicaps")
+    return primary, tags, support
+
+
+def _normalize_global_market_catalog(raw_markets: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Convert raw Global API markets into the 10-category HUD catalog."""
+    catalog: List[Dict[str, Any]] = []
+    for m in raw_markets:
+        if not isinstance(m, dict):
+            continue
+        title = str(m.get("Title") or m.get("MarketName") or "").strip()
+        cname = str(m.get("MarketCName") or "").strip()
+        if not title:
+            continue
+        raw_outcomes = m.get("Outcomes") or []
+        flat: List[Dict[str, Any]] = []
+        for o in raw_outcomes:
+            if isinstance(o, list):
+                flat.extend(x for x in o if isinstance(x, dict))
+            elif isinstance(o, dict):
+                flat.append(o)
+        outcomes: List[Dict[str, Any]] = []
+        for o in flat:
+            if not o.get("IsActive", True) or not o.get("IsDisplay", True):
+                continue
+            dec = _safe_float(o.get("OddsDecimal"), 0.0)
+            if dec <= 1.01:
+                continue
+            label = str(o.get("BetName") or o.get("OutcomeName") or o.get("Title") or "").strip()
+            if not label:
+                continue
+            outcomes.append({
+                "label": label,
+                "odds": round(dec, 2),
+                "impliedProb": round(1.0 / dec, 4),
+            })
+        if not outcomes:
+            continue
+        primary, tags, support = _classify_market_category(title, cname)
+        hcp = m.get("Handicap")
+        try:
+            hcp_val: Optional[float] = float(hcp) if hcp is not None else None
+        except Exception:
+            hcp_val = None
+        catalog.append({
+            "id": str(m.get("Id") or m.get("MarketId") or f"{cname}:{title}:{hcp_val}"),
+            "title": title,
+            "category": primary,
+            "tags": tags,
+            "handicap": hcp_val,
+            "modelSupport": support,
+            "outcomes": outcomes,
+        })
+    return catalog
+
+
+def _normalize_emop_market_catalog(emop_item: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Convert one ZA EMOP event item into the 10-category HUD catalog."""
+    markets = emop_item.get("markets") or []
+    outcomes = emop_item.get("outcomes") or []
+    prices = emop_item.get("prices") or []
+    price_by_outcome = {
+        str(p.get("outcomeId")): _decimal_price(p)
+        for p in prices
+        if isinstance(p, dict) and p.get("outcomeId") is not None
+    }
+    by_market: Dict[str, List[Dict[str, Any]]] = {}
+    for o in outcomes:
+        if not isinstance(o, dict):
+            continue
+        dec = price_by_outcome.get(str(o.get("outcomeId")))
+        if dec is None:
+            continue
+        mid = str(o.get("marketId") or "")
+        label = str(o.get("displayName") or o.get("name") or "").strip()
+        if not label:
+            continue
+        by_market.setdefault(mid, []).append({
+            "label": label,
+            "odds": round(dec, 2),
+            "impliedProb": round(1.0 / dec, 4),
+        })
+
+    catalog: List[Dict[str, Any]] = []
+    for m in markets:
+        if not isinstance(m, dict):
+            continue
+        mid = str(m.get("marketId") or "")
+        m_outcomes = by_market.get(mid)
+        if not m_outcomes:
+            continue
+        title = str(m.get("displayName") or m.get("name") or "").strip()
+        cname = str(m.get("marketTypeCName") or "").strip()
+        if not title:
+            continue
+        primary, tags, support = _classify_market_category(title, cname)
+        hcp = m.get("handicap")
+        try:
+            hcp_val: Optional[float] = float(hcp) if hcp is not None else None
+        except Exception:
+            hcp_val = None
+        catalog.append({
+            "id": mid or f"{cname}:{title}:{hcp_val}",
+            "title": title,
+            "category": primary,
+            "tags": tags,
+            "handicap": hcp_val,
+            "modelSupport": support,
+            "outcomes": m_outcomes,
+        })
+    return catalog
+
+
+def _summarize_market_counts(catalog: List[Dict[str, Any]]) -> Dict[str, int]:
+    counts: Dict[str, int] = {cat["id"]: 0 for cat in MARKET_CATEGORIES}
+    for item in catalog:
+        seen: set[str] = set()
+        for tag in item.get("tags") or [item.get("category")]:
+            if tag in counts and tag not in seen:
+                counts[tag] += 1
+                seen.add(tag)
+    return counts
+
+
+async def fetch_event_full_markets(
+    league: FootballLeague,
+    fixture_id: str,
+    *,
+    home: str = "",
+    away: str = "",
+) -> Dict[str, Any]:
+    """Lazily fetch all live markets for one fixture, grouped by 10 categories.
+
+    Returns real market prices only (no fabricated odds). Tries Global API with
+    ``IncludeAllMarkets=True`` and no MarketCNames restriction first, then ZA
+    EMOP. If both are blocked or the fixture is ESPN-only, returns an honest
+    empty list with a short note.
+    """
+    cache_key = f"event_markets:{league.value}:{fixture_id}"
+    cached = _cache_get(cache_key, ttl=_EVENT_MARKETS_TTL_SECONDS)
+    if cached is not None:
+        return cached
+
+    empty_resp: Dict[str, Any] = {
+        "ok": True,
+        "fixtureId": fixture_id,
+        "league": league.value,
+        "home": home,
+        "away": away,
+        "bookmaker": "Market",
+        "source": "unavailable",
+        "categories": MARKET_CATEGORIES,
+        "markets": [],
+        "counts": {cat["id"]: 0 for cat in MARKET_CATEGORIES},
+        "note": "No extended live market prices returned for this fixture yet.",
+        "fetched_at": _now_iso(),
+    }
+
+    numeric_id: Optional[int] = None
+    try:
+        numeric_id = int(str(fixture_id).strip())
+    except Exception:
+        numeric_id = None
+
+    timeout = httpx.Timeout(20.0, connect=10.0)
+    async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
+        # 1) Global API (all markets, unfiltered).
+        if numeric_id is not None:
+            payload = {
+                **_global_envelope(),
+                "EventMarketSets": [{
+                    "EventIds": [numeric_id],
+                    "IncludeAllMarkets": True,
+                }],
+                "ScoreboardRequest": {"IncidentRequest": {}, "ScoreboardType": 3},
+            }
+            try:
+                data = await _post_json(client, f"{GLOBAL_API}/getEventsWithMultipleMarkets", payload)
+                raw_markets = list(data.get("Markets") or [])
+                raw_outcomes = list(data.get("Outcomes") or [])
+                outcomes_by_market: Dict[int, List[Dict[str, Any]]] = {}
+                for o in raw_outcomes:
+                    if isinstance(o, dict):
+                        outcomes_by_market.setdefault(int(o.get("MarketId") or 0), []).append(o)
+                hydrated: List[Dict[str, Any]] = []
+                for m in raw_markets:
+                    if not isinstance(m, dict):
+                        continue
+                    mid = int(m.get("Id") or m.get("MarketId") or 0)
+                    hydrated.append({**m, "Outcomes": outcomes_by_market.get(mid, [])})
+                catalog = _normalize_global_market_catalog(hydrated)
+                if catalog:
+                    resp = {
+                        "ok": True,
+                        "fixtureId": fixture_id,
+                        "league": league.value,
+                        "home": home,
+                        "away": away,
+                        "bookmaker": "Market",
+                        "source": "live_global_markets",
+                        "categories": MARKET_CATEGORIES,
+                        "markets": catalog,
+                        "counts": _summarize_market_counts(catalog),
+                        "note": None,
+                        "fetched_at": _now_iso(),
+                    }
+                    _cache_set(cache_key, resp)
+                    return resp
+            except Exception as exc:
+                logger.warning("Global full markets failed for %s: %r", fixture_id, exc)
+
+        # 2) ZA EMOP fallback (expanded market request headers).
+        if numeric_id is not None:
+            try:
+                url = f"{ZA_BASE}/v3/Feeds/EMOP"
+                params: List[Tuple[str, str]] = [
+                    ("eventIds", str(numeric_id)),
+                    ("countryCode", "ZA"),
+                    ("cultureCode", "en-ZA"),
+                ]
+                for name in EMOP_MARKET_NAMES:
+                    params.append(("marketNames", name))
+                data = await _get_json(client, url, params=params)
+                items = data if isinstance(data, list) else []
+                for item in items:
+                    if not isinstance(item, dict):
+                        continue
+                    catalog = _normalize_emop_market_catalog(item)
+                    if catalog:
+                        resp = {
+                            "ok": True,
+                            "fixtureId": fixture_id,
+                            "league": league.value,
+                            "home": home,
+                            "away": away,
+                            "bookmaker": "Market",
+                            "source": "live_za_markets",
+                            "categories": MARKET_CATEGORIES,
+                            "markets": catalog,
+                            "counts": _summarize_market_counts(catalog),
+                            "note": None,
+                            "fetched_at": _now_iso(),
+                        }
+                        _cache_set(cache_key, resp)
+                        return resp
+            except Exception as exc:
+                logger.warning("ZA full markets failed for %s: %r", fixture_id, exc)
+
+    _cache_set(cache_key, empty_resp)
+    return empty_resp
+

@@ -1,7 +1,6 @@
-// v2.20.0 — Offline football: cache keyless cross-origin API reads (Modal /
-// Worker), cache club/league badge images, and fall back to the cached SPA
-// shell for deep links like /football.
-const CACHE_VERSION = 'v2.20.0';
+// v2.21.0 — Football audio & OS/PWA notification click routing
+// (keeps offline football API cache + badge cache from v2.20.0).
+const CACHE_VERSION = 'v2.21.0';
 const STATIC_CACHE = `strike-static-${CACHE_VERSION}`;
 const DYNAMIC_CACHE = `strike-dynamic-${CACHE_VERSION}`;
 const IMAGE_CACHE = `strike-images-${CACHE_VERSION}`;
@@ -363,3 +362,26 @@ async function staleWhileRevalidate(request) {
 
   return cached || fetchPromise;
 }
+
+// Open or focus the relevant app route when a user taps a football notification.
+self.addEventListener('notificationclick', (event) => {
+  event.notification.close();
+  const targetUrl = (event.notification.data && event.notification.data.url) || '/football';
+  event.waitUntil(
+    self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clientList) => {
+      for (const client of clientList) {
+        if ('focus' in client) {
+          client.focus();
+          if ('navigate' in client && typeof client.navigate === 'function') {
+            return client.navigate(targetUrl).catch(() => client);
+          }
+          return client;
+        }
+      }
+      if (self.clients.openWindow) {
+        return self.clients.openWindow(targetUrl);
+      }
+      return undefined;
+    })
+  );
+});

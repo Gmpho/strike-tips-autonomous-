@@ -2,6 +2,7 @@ import { hudStore } from '../store/hud-store';
 import { BETTING_ENDPOINTS } from '../lib/api-prefixes';
 import { playAlertTone, playSettleTone, playValueBetTone } from './audio';
 import { apiFetch } from '../lib/api-fetch';
+import { isRacingBrowserNotificationsEnabled, sendAppNotification } from '../lib/app-notifications';
 import { MODAL_ORIGIN } from '../lib/backend-origin';
 import { resolveSnapshotHash } from '../lib/snapshot-hash';
 
@@ -267,9 +268,18 @@ export class DataBridge {
   }
 
   private playSoundsForChanges(snapshot: any, _bankroll: any, history: any) {
+    const pushEnabled = isRacingBrowserNotificationsEnabled();
     const eventCount = Object.keys(snapshot.events || {}).length;
     if (eventCount > this.prevEventCount && this.prevEventCount > 0) {
       playAlertTone();
+      if (pushEnabled) {
+        void sendAppNotification(
+          'Horse Racing Card Updated',
+          `${eventCount} active races are now live on StrikeTips.`,
+          'racing-card-update',
+          '/picks',
+        );
+      }
     }
     this.prevEventCount = eventCount;
 
@@ -278,8 +288,18 @@ export class DataBridge {
     const prevSettled = this.prevBetCount;
     if (settledCount > prevSettled && prevSettled > 0) {
       const newSettled = bets.filter((b: any) => b.settled);
-      const won = newSettled[newSettled.length - 1]?.won ?? false;
+      const last = newSettled[newSettled.length - 1];
+      const won = last?.won ?? false;
       playSettleTone(won);
+      if (pushEnabled) {
+        const label = last?.selection || last?.horse_name || last?.horse || 'Selection';
+        void sendAppNotification(
+          won ? 'Horse Racing Bet Won' : 'Horse Racing Bet Settled',
+          String(label),
+          `racing-settle-${settledCount}`,
+          '/results',
+        );
+      }
     }
     this.prevBetCount = settledCount;
 
@@ -299,6 +319,14 @@ export class DataBridge {
               if (!this.playedValueBets.has(key)) {
                 this.playedValueBets.add(key);
                 playValueBetTone();
+                if (pushEnabled) {
+                  void sendAppNotification(
+                    'Priority Racing Edge',
+                    `${runner.name} · ${course}${raceNum ? ` R${raceNum}` : ''} (+${Number(edge).toFixed(1)}% edge)`,
+                    `racing-edge-${key}`,
+                    '/picks',
+                  );
+                }
               }
             }
           });

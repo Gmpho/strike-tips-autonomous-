@@ -51,11 +51,18 @@ export const TacticalLineupPitch: React.FC<TacticalLineupPitchProps> = ({ fixtur
   const [scope, setScope] = useState<PitchScope>('both');
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
 
-  const isProjected =
-    fixture.lineups.home.coach === 'Projected XI' ||
-    fixture.lineups.away.coach === 'Projected XI';
+  const hasAnyStarters =
+    fixture.lineups.home.starters.length > 0 ||
+    fixture.lineups.away.starters.length > 0;
+  const hasAnyCoords =
+    fixture.lineups.home.starters.some((p) => typeof p.x === 'number' && typeof p.y === 'number') ||
+    fixture.lineups.away.starters.some((p) => typeof p.x === 'number' && typeof p.y === 'number');
+  const hasAnyRatings =
+    fixture.lineups.home.starters.some((p) => typeof p.rating === 'number') ||
+    fixture.lineups.away.starters.some((p) => typeof p.rating === 'number');
 
   const nodes = useMemo<PositionedNode[]>(() => {
+    if (!hasAnyCoords) return [];
     const mapHome = (p: LineupPlayer): PositionedNode => ({
       key: `home-${p.number}-${p.name}`,
       side: 'home',
@@ -84,7 +91,7 @@ export const TacticalLineupPitch: React.FC<TacticalLineupPitchProps> = ({ fixtur
       ...fixture.lineups.home.starters.map(mapHome),
       ...fixture.lineups.away.starters.map(mapAway),
     ];
-  }, [fixture, scope]);
+  }, [fixture, scope, hasAnyCoords]);
 
   const substitutions = useMemo<CombinedSub[]>(() => {
     const homeSubs: CombinedSub[] = fixture.lineups.home.substitutions.map((s) => ({
@@ -189,12 +196,12 @@ export const TacticalLineupPitch: React.FC<TacticalLineupPitchProps> = ({ fixtur
         </div>
       </div>
 
-      {isProjected && (
-        <p className="text-[11px] text-theme-secondary opacity-75 -mt-2">
-          Projected shape preview — confirmed starting XIs lock 60m before kickoff.
-        </p>
-      )}
-
+      {!hasAnyStarters ? (
+        <div className="py-8 text-center text-xs text-theme-secondary opacity-75 border border-dashed border-theme rounded-xl">
+          Confirmed lineups are not available from the live feed yet.
+        </div>
+      ) : hasAnyCoords ? (
+      <>
       {/* Tactical SVG Pitch Graphic */}
       <div className="rounded-2xl overflow-hidden border border-emerald-500/30 bg-[#0f4c36] shadow-inner">
         <svg
@@ -512,7 +519,13 @@ export const TacticalLineupPitch: React.FC<TacticalLineupPitchProps> = ({ fixtur
         </div>
       ) : (
         <p className="text-[11px] text-theme-secondary opacity-70 text-center -mt-1">
-          Tap any shirt to inspect full rating, discipline, and sub status.
+          Tap any shirt to inspect {hasAnyRatings ? 'rating, ' : ''}discipline, and sub status.
+        </p>
+      )}
+      </>
+      ) : (
+        <p className="text-xs text-theme-secondary opacity-75 -mt-1">
+          Pitch coordinates are not provided by the live feed; showing confirmed squads below.
         </p>
       )}
 
@@ -569,6 +582,7 @@ export const TacticalLineupPitch: React.FC<TacticalLineupPitchProps> = ({ fixtur
       </div>
 
       {/* Starting XI Ratings & Cards Summary */}
+      {hasAnyStarters && (
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1 border-t border-theme">
         {[
           { label: fixture.home.name, players: fixture.lineups.home.starters },
@@ -576,7 +590,7 @@ export const TacticalLineupPitch: React.FC<TacticalLineupPitchProps> = ({ fixtur
         ].map((group) => (
           <div key={group.label}>
             <p className="text-xs font-semibold text-theme-secondary mb-1.5 truncate">
-              {group.label} Ratings
+              {group.label} {hasAnyRatings ? 'Ratings' : 'Starting XI'}
             </p>
             <div className="flex flex-col">
               {group.players.map((p) => (
@@ -613,8 +627,10 @@ export const TacticalLineupPitch: React.FC<TacticalLineupPitchProps> = ({ fixtur
           </div>
         ))}
       </div>
+      )}
 
       {/* Substitutes Bench */}
+      {(fixture.lineups.home.bench.length > 0 || fixture.lineups.away.bench.length > 0) && (
       <div className="grid grid-cols-2 gap-3 pt-2 border-t border-theme">
         <div>
           <p className="text-xs font-semibold text-theme-secondary mb-2 truncate">
@@ -660,6 +676,7 @@ export const TacticalLineupPitch: React.FC<TacticalLineupPitchProps> = ({ fixtur
           </div>
         </div>
       </div>
+      )}
     </div>
   );
 };

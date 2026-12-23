@@ -7,6 +7,15 @@ import { checkWebGPUSupport, getStorageEstimate, clearWebLLMStorage, StorageEsti
 import { OFFLINE_MODELS, formatMB, isModelEnabled } from '../../lib/offline-models';
 import { downloadPack, type PackProgress } from '../../lib/offline-pack';
 import { usePWA } from '../../hooks/usePWA';
+import { useFootballAlertPrefs } from '../../hooks/useFootballAlerts';
+import {
+  getBrowserNotificationPermission,
+  isRacingBrowserNotificationsEnabled,
+  requestBrowserNotificationPermission,
+  sendAppNotification,
+  setRacingBrowserNotificationsEnabled,
+  type BrowserNotificationState,
+} from '../../lib/app-notifications';
 import { TelegramLinkCard } from './TelegramLinkCard';
 import { SettingsNudge } from '../promos/SettingsNudge';
 
@@ -40,6 +49,46 @@ export const SettingsView: React.FC = () => {
   const [packTick, setPackTick] = useState(0);
   const packCancelRef = useRef(false);
   const { isInstallable, isInstalled, installPWA } = usePWA();
+  const {
+    prefs: footballAlerts,
+    permission: footballNotifPerm,
+    updateAudioPref: updateFootballAudioPref,
+    toggleBrowserNotifications: toggleFootballBrowserNotifs,
+  } = useFootballAlertPrefs();
+  const [racingBrowserNotifs, setRacingBrowserNotifs] = useState<boolean>(() =>
+    isRacingBrowserNotificationsEnabled(),
+  );
+  const [racingNotifPerm, setRacingNotifPerm] = useState<BrowserNotificationState>(() =>
+    getBrowserNotificationPermission(),
+  );
+
+  const toggleRacingBrowserNotifs = async () => {
+    if (racingBrowserNotifs) {
+      setRacingBrowserNotificationsEnabled(false);
+      setRacingBrowserNotifs(false);
+      return;
+    }
+    let perm = getBrowserNotificationPermission();
+    if (perm === 'default') {
+      perm = await requestBrowserNotificationPermission();
+    }
+    setRacingNotifPerm(perm);
+    if (perm === 'granted') {
+      setRacingBrowserNotificationsEnabled(true);
+      setRacingBrowserNotifs(true);
+      initAudio();
+      playAlertTone();
+      await sendAppNotification(
+        'StrikeTips Horse Racing Alerts',
+        'Live race updates, settlements, and priority edges are active.',
+        'racing-test-alert',
+        '/picks',
+      );
+    } else {
+      setRacingBrowserNotificationsEnabled(false);
+      setRacingBrowserNotifs(false);
+    }
+  };
 
   const loadStorageInfo = () => {
     getStorageEstimate().then(est => setStorageEstimate(est));
@@ -335,6 +384,66 @@ export const SettingsView: React.FC = () => {
                 />
               </div>
             ))}
+            <div className="flex items-center justify-between p-5 bg-theme-secondary/30 rounded-2xl border border-theme group hover:bg-theme-secondary/50 transition-all">
+              <div>
+                <div className="text-theme-primary font-black text-lg group-hover:text-purple-500 transition-colors">Horse Racing Browser &amp; App Pop-ups</div>
+                <div className="text-xs text-theme-secondary font-bold mt-1">
+                  {racingNotifPerm === 'denied'
+                    ? 'Blocked — enable in App info → Notifications or browser settings'
+                    : racingNotifPerm === 'unsupported'
+                    ? 'Notifications are not supported in this browser'
+                    : 'Card updates, bet settlements & priority edges via App info / OS settings'}
+                </div>
+              </div>
+              <Toggle
+                on={racingBrowserNotifs && racingNotifPerm === 'granted'}
+                label="Horse Racing Browser and App Pop-ups"
+                onToggle={() => { void toggleRacingBrowserNotifs(); }}
+                color="bg-purple-500 shadow-[0_0_15px_rgba(168,85,247,0.4)]"
+              />
+            </div>
+            <div className="flex items-center justify-between p-5 bg-theme-secondary/30 rounded-2xl border border-theme group hover:bg-theme-secondary/50 transition-all">
+              <div>
+                <div className="text-theme-primary font-black text-lg group-hover:text-emerald-400 transition-colors">Football Goal Audio</div>
+                <div className="text-xs text-theme-secondary font-bold mt-1">Play the notification chime on live football goals</div>
+              </div>
+              <Toggle
+                on={footballAlerts.audioGoals}
+                label="Football Goal Audio"
+                onToggle={() => updateFootballAudioPref('audioGoals')}
+                color="bg-emerald-500 shadow-[0_0_15px_rgba(16,185,129,0.35)]"
+              />
+            </div>
+            <div className="flex items-center justify-between p-5 bg-theme-secondary/30 rounded-2xl border border-theme group hover:bg-theme-secondary/50 transition-all">
+              <div>
+                <div className="text-theme-primary font-black text-lg group-hover:text-emerald-400 transition-colors">Football Odds Shift Audio</div>
+                <div className="text-xs text-theme-secondary font-bold mt-1">Play the notification chime when live football odds move</div>
+              </div>
+              <Toggle
+                on={footballAlerts.audioOddsShifts}
+                label="Football Odds Shift Audio"
+                onToggle={() => updateFootballAudioPref('audioOddsShifts')}
+                color="bg-emerald-500 shadow-[0_0_15px_rgba(16,185,129,0.35)]"
+              />
+            </div>
+            <div className="flex items-center justify-between p-5 bg-theme-secondary/30 rounded-2xl border border-theme group hover:bg-theme-secondary/50 transition-all">
+              <div>
+                <div className="text-theme-primary font-black text-lg group-hover:text-emerald-400 transition-colors">Football Browser &amp; App Pop-ups</div>
+                <div className="text-xs text-theme-secondary font-bold mt-1">
+                  {footballNotifPerm === 'denied'
+                    ? 'Blocked — enable in App info → Notifications or browser settings'
+                    : footballNotifPerm === 'unsupported'
+                    ? 'Notifications are not supported in this browser'
+                    : 'Use device App info / browser sound, badge, and lock-screen settings'}
+                </div>
+              </div>
+              <Toggle
+                on={footballAlerts.browserNotifications && footballNotifPerm === 'granted'}
+                label="Football Browser and App Pop-ups"
+                onToggle={() => { void toggleFootballBrowserNotifs(); }}
+                color="bg-emerald-500 shadow-[0_0_15px_rgba(16,185,129,0.35)]"
+              />
+            </div>
             {settings.alerts.telegramEnabled && (
               <div className="pt-2">
                 <button onClick={testTelegram} className="text-xs font-black text-purple-500 hover:text-purple-400 flex items-center gap-2 transition-colors uppercase tracking-widest">

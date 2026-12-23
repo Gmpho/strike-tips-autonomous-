@@ -15,6 +15,12 @@ import {
 } from 'lucide-react';
 import { apiFetch } from '../../lib/api-fetch';
 import { STORAGE_KEYS, loadLocalJson, saveLocalJson, loadCachedEntry, saveCachedEntry } from '../../lib/local-prefs';
+import { useFootballAlertPrefs, useFootballLiveAlertWatcher } from '../../hooks/useFootballAlerts';
+import type { FootballSnapshotEntry } from '../../lib/football-alerts';
+import {
+  normalizeOddsHistoryFromRawFixture,
+  recordOddsSnapshots,
+} from '../../lib/football-odds-history';
 import {
   BetSlipWidget,
   type BetSlipLeg,
@@ -24,6 +30,7 @@ import { ClubBadge } from './ClubBadge';
 import { LiveScoreTicker } from './LiveScoreTicker';
 import { MatchCenterDrawer } from './MatchCenterDrawer';
 import { OddsButton } from './OddsButton';
+import { ValueBoardSection } from './ValueBoardSection';
 import {
   DEFAULT_ALERT_RULES,
   LEAGUE_ORDER,
@@ -182,11 +189,13 @@ function normalizeFixture(raw: any): SampleFixture | null {
     stats: emptyStats(),
     momentum: [],
     events: [],
-    h2h: { homeWins: 0, draws: 0, awayWins: 0, avgGoals: 0, bttsPct: 0, recent: [] },
+    h2h: { homeWins: 0, draws: 0, awayWins: 0, avgGoals: null, bttsPct: null, recent: [] },
     lineups: {
       home: { formation: '-', coach: '-', starters: [], bench: [], substitutions: [] },
       away: { formation: '-', coach: '-', starters: [], bench: [], substitutions: [] },
     },
+    modelMeta: raw.modelMeta ?? null,
+    modelMarkets: raw.modelMarkets ?? null,
   };
 }
 
@@ -238,7 +247,18 @@ function slimFixtureForCache(raw: any): any {
           kelly_fraction: best.kelly_fraction,
         }
       : null,
+    modelMeta: raw?.modelMeta ?? null,
+    modelMarkets: raw?.modelMarkets ?? null,
   };
+}
+
+function asStatPair(raw: any): [number, number] | null {
+  if (!Array.isArray(raw) || raw.length < 2) return null;
+  if (raw[0] == null && raw[1] == null) return null;
+  const a = Number(raw[0]);
+  const b = Number(raw[1]);
+  if (!Number.isFinite(a) || !Number.isFinite(b)) return null;
+  return [a, b];
 }
 
 function normalizeResult(raw: any): SampleResult | null {
@@ -256,11 +276,11 @@ function normalizeResult(raw: any): SampleResult | null {
     away: { name: String(away.name || 'Away'), code: String(away.code || 'AWY'), primaryColor: String(away.primaryColor || '#334155'), accentColor: String(away.accentColor || '#94a3b8'), logoUrl: away.logoUrl || undefined },
     score: String(raw.score || '-'),
     htScore: String(raw.htScore || '-'),
-    possession: [Number(raw.possession?.[0] || 0), Number(raw.possession?.[1] || 0)],
-    shots: [Number(raw.shots?.[0] || 0), Number(raw.shots?.[1] || 0)],
-    onTarget: [Number(raw.onTarget?.[0] || 0), Number(raw.onTarget?.[1] || 0)],
-    yellowCards: [Number(raw.yellowCards?.[0] || 0), Number(raw.yellowCards?.[1] || 0)],
-    corners: [Number(raw.corners?.[0] || 0), Number(raw.corners?.[1] || 0)],
+    possession: asStatPair(raw.possession),
+    shots: asStatPair(raw.shots),
+    onTarget: asStatPair(raw.onTarget),
+    yellowCards: asStatPair(raw.yellowCards),
+    corners: asStatPair(raw.corners),
   };
 }
 
@@ -344,6 +364,10 @@ export const FootballView: React.FC<FootballViewProps> = ({ onOpenStats }) => {
       setFixtures(normalized);
       if (normalized.length > 0) {
         saveCachedEntry(STORAGE_KEYS.FOOTBALL_FIXTURES_CACHE, list.map(slimFixtureForCache));
+        const snaps = list
+          .map(normalizeOddsHistoryFromRawFixture)
+          .filter(Boolean) as NonNullable<ReturnType<typeof normalizeOddsHistoryFromRawFixture>>[];
+        recordOddsSnapshots(snaps);
       }
       setLastUpdated(typeof data?.fetched_at === 'string' ? data.fetched_at : new Date().toISOString());
       setUsingCache(false);
@@ -415,6 +439,47 @@ export const FootballView: React.FC<FootballViewProps> = ({ onOpenStats }) => {
       window.removeEventListener('offline', onOffline);
     };
   }, []);
+
+  const { prefs: footballAlertPrefs } = useFootballAlertPrefs();
+
+  const alertSnapshotEntries = useMemo<FootballSnapshotEntry[]>(
+    () =>
+      fixtures.map((f) => ({
+        id: f.id,
+        league: f.league,
+        homeName: f.home.name,
+        awayName: f.away.name,
+        isLive: f.isLive,
+        minute: f.minute,
+        homeScore: f.score.home,
+        awayScore: f.score.away,
+        markets: {
+          '1': f.markets.home.current,
+          'X': f.markets.draw.current,
+          '2': f.markets.away.current,
+          'O2.5': f.markets.over25.current,
+          'U2.5': f.markets.under25.current,
+          'BTTS Y': f.markets.bttsYes.current,
+          'BTTS N': f.markets.bttsNo.current,
+        },
+      })),
+    [fixtures],
+  );
+
+  useFootballLiveAlertWatcher(alertSnapshotEntries, footballAlertPrefs, (goal) => {
+    const league = (LEAGUES[goal.league as CoreLeague] ? goal.league : 'EPL') as CoreLeague;
+    setGoalAlert({
+      id: `${goal.fixtureId}-${goal.scoreText}-${Date.now()}`,
+      fixtureId: goal.fixtureId,
+      league,
+      teamName: goal.scoringTeam,
+      scorer: 'Live goal',
+      minute: goal.minute,
+      scoreText: goal.scoreText,
+      matchLabel: `${goal.homeName} vs ${goal.awayName}`,
+      createdAt: Date.now(),
+    });
+  });
 
   const normalizedQuery = query.trim().toLowerCase();
 
@@ -492,7 +557,12 @@ export const FootballView: React.FC<FootballViewProps> = ({ onOpenStats }) => {
   const deleteCustomPreset = (id: string) => setCustomPresets((prev) => prev.filter((p) => p.id !== id));
 
   const topEdge = useMemo(() => {
-    const pool = (filteredFixtures.length ? filteredFixtures : fixtures).filter((f) => f.bestEdgePct > 0);
+    const isCalibrated = (f: SampleFixture) =>
+      f.bestEdgePct > 0 &&
+      !f.modelMeta?.outlierFlag &&
+      (!f.modelMeta || f.modelMeta.strengthQuality === 'matched_both') &&
+      f.bestEdgePct < 15;
+    const pool = (filteredFixtures.length ? filteredFixtures : fixtures).filter(isCalibrated);
     return [...pool].sort((a, b) => b.bestEdgePct - a.bestEdgePct)[0] ?? null;
   }, [filteredFixtures, fixtures]);
 
@@ -515,7 +585,11 @@ export const FootballView: React.FC<FootballViewProps> = ({ onOpenStats }) => {
           hits.push({ rule, fixture, reason: `${fixture.minute}' tied ${fixture.score.home}–${fixture.score.away} · ${totalSot} SOT` });
           continue;
         }
-        if (fixture.bestEdgePct >= rule.minEdgePct) {
+        const flagged =
+          Boolean(fixture.modelMeta?.outlierFlag) ||
+          (fixture.modelMeta && fixture.modelMeta.strengthQuality !== 'matched_both') ||
+          fixture.bestEdgePct >= 15;
+        if (!flagged && fixture.bestEdgePct >= rule.minEdgePct) {
           hits.push({ rule, fixture, reason: `${fixture.bestMarket} edge +${fixture.bestEdgePct.toFixed(1)}% · Fair ${formatOdds(fixture.bestFairOdds, oddsFormat)} vs ${formatOdds(fixture.bestBookOdds, oddsFormat)}` });
         }
       }
@@ -703,7 +777,7 @@ export const FootballView: React.FC<FootballViewProps> = ({ onOpenStats }) => {
               </div>
             </div>
             <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5 pt-2 border-t border-theme">
-              <div><p className="text-[11px] text-theme-secondary opacity-65">Sample</p><p className="text-sm font-bold tabular text-theme-primary">{resultRollup.count} matches</p></div>
+              <div><p className="text-[11px] text-theme-secondary opacity-65">Matches</p><p className="text-sm font-bold tabular text-theme-primary">{resultRollup.count} matches</p></div>
               <div><p className="text-[11px] text-theme-secondary opacity-65">BTTS %</p><p className="text-sm font-bold tabular text-emerald-400">{resultRollup.bttsPct}%</p></div>
               <div><p className="text-[11px] text-theme-secondary opacity-65">Over 2.5 %</p><p className="text-sm font-bold tabular text-theme-primary">{resultRollup.over25Pct}%</p></div>
               <div><p className="text-[11px] text-theme-secondary opacity-65">Avg Goals</p><p className="text-sm font-bold tabular text-theme-primary">{resultRollup.avgGoals.toFixed(2)}</p></div>
@@ -818,7 +892,9 @@ export const FootballView: React.FC<FootballViewProps> = ({ onOpenStats }) => {
                           <div className="flex items-center gap-2 flex-wrap">
                             <span className="text-xs font-semibold text-theme-secondary opacity-70">FT</span>
                             <span className="text-sm font-bold text-theme-primary tabular">{res.score}</span>
-                            <span className="text-xs text-theme-secondary opacity-55">(HT {res.htScore})</span>
+                            {res.htScore && res.htScore !== '-' && (
+                              <span className="text-xs text-theme-secondary opacity-55">(HT {res.htScore})</span>
+                            )}
                           </div>
                           <div className="flex items-center gap-2 mt-1.5 text-sm font-bold text-theme-primary flex-wrap">
                             <span className="inline-flex items-center gap-1.5"><ClubBadge name={res.home.name} code={res.home.code} primaryColor={res.home.primaryColor} accentColor={res.home.accentColor} logoUrl={res.home.logoUrl} size="xs" /><span>{res.home.name}</span></span>
@@ -835,10 +911,32 @@ export const FootballView: React.FC<FootballViewProps> = ({ onOpenStats }) => {
                       {expanded && (
                         <div className="px-4 sm:px-5 pb-4 pt-1 bg-theme-secondary/30 border-t border-theme/60">
                           <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
-                            <div><p className="text-theme-secondary opacity-70">Shots (SOT)</p><p className="font-semibold text-theme-primary tabular">{res.shots[0]} ({res.onTarget[0]}) – {res.shots[1]} ({res.onTarget[1]})</p></div>
-                            <div><p className="text-theme-secondary opacity-70">Possession</p><p className="font-semibold text-theme-primary tabular">{res.possession[0]}% – {res.possession[1]}%</p></div>
-                            <div><p className="text-theme-secondary opacity-70">Corners</p><p className="font-semibold text-theme-primary tabular">{res.corners[0]} – {res.corners[1]}</p></div>
-                            <div><p className="text-theme-secondary opacity-70">Cards</p><p className="font-semibold text-theme-primary tabular">{res.yellowCards[0]} – {res.yellowCards[1]} yellow</p></div>
+                            <div>
+                              <p className="text-theme-secondary opacity-70">Shots (SOT)</p>
+                              <p className="font-semibold text-theme-primary tabular">
+                                {res.shots
+                                  ? `${res.shots[0]}${res.onTarget ? ` (${res.onTarget[0]})` : ''} – ${res.shots[1]}${res.onTarget ? ` (${res.onTarget[1]})` : ''}`
+                                  : '—'}
+                              </p>
+                            </div>
+                            <div>
+                              <p className="text-theme-secondary opacity-70">Possession</p>
+                              <p className="font-semibold text-theme-primary tabular">
+                                {res.possession ? `${res.possession[0]}% – ${res.possession[1]}%` : '—'}
+                              </p>
+                            </div>
+                            <div>
+                              <p className="text-theme-secondary opacity-70">Corners</p>
+                              <p className="font-semibold text-theme-primary tabular">
+                                {res.corners ? `${res.corners[0]} – ${res.corners[1]}` : '—'}
+                              </p>
+                            </div>
+                            <div>
+                              <p className="text-theme-secondary opacity-70">Yellow Cards</p>
+                              <p className="font-semibold text-theme-primary tabular">
+                                {res.yellowCards ? `${res.yellowCards[0]} – ${res.yellowCards[1]}` : '—'}
+                              </p>
+                            </div>
                           </div>
                         </div>
                       )}
@@ -852,56 +950,12 @@ export const FootballView: React.FC<FootballViewProps> = ({ onOpenStats }) => {
       )}
 
       {activeTab === 'value' && (
-        <section className="rounded-2xl border border-theme bg-theme-panel overflow-hidden">
-          <div className="px-4 sm:px-5 py-4 border-b border-theme flex items-center justify-between gap-3">
-            <div>
-              <h2 className="text-base font-bold text-theme-primary">Value Board</h2>
-              <p className="text-xs text-theme-secondary opacity-75 mt-0.5">Live market prices vs Dixon-Coles fair odds (standings-based strengths)</p>
-            </div>
-            {!previewPro && <span className="text-[11px] px-2 py-1 rounded-md border border-amber-500/30 bg-amber-500/10 text-amber-300">Pro preview mode off</span>}
-          </div>
-          {filteredFixtures.filter((f) => f.bestEdgePct > 0).length === 0 ? (
-            <div className="px-4 py-10 text-sm text-theme-secondary opacity-80">No priced value edges right now. This is honest — no fake picks.</div>
-          ) : (
-            <div className="overflow-x-auto">
-              <table className="w-full text-sm">
-                <thead>
-                  <tr className="text-left text-xs text-theme-secondary opacity-75 border-b border-theme">
-                    <th className="py-3 pl-4 pr-3 font-semibold">Match</th>
-                    <th className="py-3 px-3 font-semibold">Market</th>
-                    <th className="py-3 px-3 font-semibold">Book</th>
-                    <th className="py-3 px-3 font-semibold">Fair</th>
-                    <th className="py-3 px-3 font-semibold">Edge</th>
-                    <th className="py-3 px-3 font-semibold">Kelly</th>
-                    <th className="py-3 pl-3 pr-4 font-semibold text-right">Action</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {[...filteredFixtures].filter((f) => f.bestEdgePct > 0).sort((a,b) => b.bestEdgePct - a.bestEdgePct).map((fixture) => {
-                    const locked = !previewPro && !fixture.isFreePick && fixture.bestEdgePct >= 8;
-                    return (
-                      <tr key={fixture.id} className="border-b border-theme last:border-b-0 hover:bg-theme-secondary transition-colors">
-                        <td className="py-3.5 pl-4 pr-3 min-w-[260px]">
-                          <div className="flex items-center gap-2">
-                            <span className="text-xs font-semibold text-theme-secondary opacity-70 w-10 shrink-0">{LEAGUES[fixture.league].shortLabel}</span>
-                            <span className="font-semibold text-theme-primary truncate">{fixture.home.name} <span className="opacity-50 font-normal">vs</span> {fixture.away.name}</span>
-                          </div>
-                          <p className="text-[11px] text-theme-secondary opacity-65 mt-0.5 tabular">{fixture.kickoff}</p>
-                        </td>
-                        <td className="py-3.5 px-3 font-semibold text-theme-primary">{fixture.bestMarket}</td>
-                        <td className="py-3.5 px-3 tabular">{locked ? <span className="text-theme-secondary opacity-50">—</span> : formatOdds(fixture.bestBookOdds, oddsFormat)}</td>
-                        <td className="py-3.5 px-3 tabular">{locked ? <span className="text-theme-secondary opacity-50">—</span> : formatOdds(fixture.bestFairOdds, oddsFormat)}</td>
-                        <td className="py-3.5 px-3">{locked ? <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-amber-400"><Lock className="w-3.5 h-3.5" />Pro</span> : <span className="text-emerald-400 font-bold tabular">+{fixture.bestEdgePct.toFixed(1)}%</span>}</td>
-                        <td className="py-3.5 px-3 tabular text-theme-primary">{locked ? '—' : `${fixture.kellyPct.toFixed(1)}%`}</td>
-                        <td className="py-3.5 pl-3 pr-4 text-right"><button type="button" onClick={() => setSelectedFixtureId(fixture.id)} className="px-3 py-2 min-h-[38px] rounded-lg border border-theme bg-theme-secondary text-xs font-semibold text-theme-primary hover:border-emerald-500/40 transition-colors whitespace-nowrap">Match Center</button></td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
-          )}
-        </section>
+        <ValueBoardSection
+          fixtures={filteredFixtures}
+          oddsFormat={oddsFormat}
+          previewPro={previewPro}
+          onOpenMatchCenter={(id) => setSelectedFixtureId(id)}
+        />
       )}
 
       {activeTab === 'alerts' && (

@@ -40,9 +40,11 @@ from core_agent.skills.football.poisson import evaluate_fixture
 from core_agent.skills.football.sources import (
     DEFAULT_LEAGUES,
     fetch_all_fixtures,
+    fetch_event_full_markets,
     fetch_match_center,
     fetch_recent_results,
     fetch_standings_payload,
+    fetch_team_form_batch,
 )
 
 logger = logging.getLogger("football-routes")
@@ -253,6 +255,77 @@ async def get_match_center(
     except Exception as exc:
         logger.warning("match-center failed for %s %s v %s: %r", league, home, away, exc)
         return {"ok": False, "source": "espn_summary", "error": "Match center temporarily unavailable."}
+
+
+@router.get("/event-markets")
+async def get_event_markets(
+    league: str = Query(..., min_length=2, max_length=20),
+    fixture_id: str = Query(..., min_length=1, max_length=64),
+    home: str = Query(default="", max_length=120),
+    away: str = Query(default="", max_length=120),
+):
+    """Public lazy-loaded full market board grouped into 10 categories."""
+    try:
+        lg = FootballLeague(league.upper())
+    except Exception:
+        return {"ok": False, "markets": [], "error": f"Unknown league '{league}'."}
+    try:
+        return await fetch_event_full_markets(lg, fixture_id, home=home, away=away)
+    except Exception as exc:
+        logger.warning("event-markets failed for %s %s: %r", league, fixture_id, exc)
+        return {
+            "ok": False,
+            "fixtureId": fixture_id,
+            "markets": [],
+            "error": "Full market board temporarily unavailable.",
+        }
+
+
+@router.get("/team-form")
+async def get_team_form(
+    pairs: Optional[str] = Query(
+        default=None,
+        max_length=2500,
+        description="Semicolon-separated LEAGUE|Home|Away entries (max 16).",
+    ),
+    league: Optional[str] = Query(default=None, max_length=20),
+    home: Optional[str] = Query(default=None, max_length=120),
+    away: Optional[str] = Query(default=None, max_length=120),
+):
+    """Public real last-5 form, active streak, and H2H from ESPN team schedules."""
+    resolved: list[tuple[FootballLeague, str, str]] = []
+    if pairs:
+        for raw_item in pairs.split(";"):
+            parts = [p.strip() for p in raw_item.split("|")]
+            if len(parts) != 3 or not parts[1] or not parts[2]:
+                continue
+            try:
+                lg = FootballLeague(parts[0].upper())
+            except Exception:
+                continue
+            resolved.append((lg, parts[1], parts[2]))
+            if len(resolved) >= 16:
+                break
+    elif league and home and away:
+        try:
+            lg = FootballLeague(league.upper())
+            resolved.append((lg, home.strip(), away.strip()))
+        except Exception:
+            return {"ok": False, "pairs": [], "error": f"Unknown league '{league}'."}
+
+    if not resolved:
+        return {"ok": True, "source": "espn_team_schedule", "pairs": [], "count": 0}
+
+    try:
+        return await fetch_team_form_batch(resolved)
+    except Exception as exc:
+        logger.warning("team-form fetch failed: %r", exc)
+        return {
+            "ok": False,
+            "source": "espn_team_schedule",
+            "pairs": [],
+            "error": "Team form temporarily unavailable.",
+        }
 
 
 @router.get("/free-pick")

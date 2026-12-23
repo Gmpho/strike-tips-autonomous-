@@ -149,6 +149,229 @@ def market_probabilities(matrix: List[List[float]]) -> Dict[FootballMarket, floa
     }
 
 
+def _fair_quote(prob: float) -> Dict[str, float | None]:
+    """Return rounded probability in [0, 1] and fair decimal odds (None if ~0)."""
+    p = max(0.0, min(1.0, prob))
+    return {
+        "prob": round(p, 4),
+        "fairOdds": round(1.0 / p, 2) if p >= 0.005 else None,
+    }
+
+
+def derived_markets(
+    matrix: List[List[float]],
+    lam_home: float,
+    lam_away: float,
+    top_scores_limit: int = 6,
+) -> Dict[str, object]:
+    """Derive exact Model Fair probabilities and odds from the Dixon-Coles matrix.
+
+    Includes Double Chance, Draw No Bet, O/U 1.5/3.5, Goal Ranges (0-1, 2-3,
+    4-5, 6+), Handicaps (-1.5, -0.5, +0.5, +1.5), Team to Score First,
+    Clean Sheet / Win to Nil, and top Correct Scores.
+    """
+    home_win = draw = away_win = 0.0
+    over_15 = over_35 = 0.0
+    range_01 = range_23 = range_45 = range_6p = 0.0
+    exact_goals: Dict[str, float] = {str(k): 0.0 for k in range(6)}
+    exact_goals["6+"] = 0.0
+    home_cs = away_cs = home_wtn = away_wtn = 0.0
+    h_minus_15 = h_plus_15 = a_minus_15 = a_plus_15 = 0.0
+    # 3-Way European Handicap: Home starts (-1) or (+1)
+    eh_m1_home = eh_m1_draw = eh_m1_away = 0.0
+    eh_p1_home = eh_p1_draw = eh_p1_away = 0.0
+    # Which team to score
+    wt_none = wt_home_only = wt_away_only = wt_both = 0.0
+    # Combos: 1X2 & BTTS, 1X2 & O/U 2.5
+    combo_btts = {
+        "homeYes": 0.0, "homeNo": 0.0,
+        "drawYes": 0.0, "drawNo": 0.0,
+        "awayYes": 0.0, "awayNo": 0.0,
+    }
+    combo_ou25 = {
+        "homeOver": 0.0, "homeUnder": 0.0,
+        "drawOver": 0.0, "drawUnder": 0.0,
+        "awayOver": 0.0, "awayUnder": 0.0,
+    }
+    scorelines: List[Dict[str, object]] = []
+
+    for h, row in enumerate(matrix):
+        for a, prob in enumerate(row):
+            total = h + a
+            diff = h - a
+            btts = h >= 1 and a >= 1
+            over25 = total >= 3
+
+            if diff > 0:
+                home_win += prob
+                if a == 0:
+                    home_wtn += prob
+                combo_btts["homeYes" if btts else "homeNo"] += prob
+                combo_ou25["homeOver" if over25 else "homeUnder"] += prob
+            elif diff == 0:
+                draw += prob
+                combo_btts["drawYes" if btts else "drawNo"] += prob
+                combo_ou25["drawOver" if over25 else "drawUnder"] += prob
+            else:
+                away_win += prob
+                if h == 0:
+                    away_wtn += prob
+                combo_btts["awayYes" if btts else "awayNo"] += prob
+                combo_ou25["awayOver" if over25 else "awayUnder"] += prob
+
+            if h == 0 and a == 0:
+                wt_none += prob
+            elif h >= 1 and a == 0:
+                wt_home_only += prob
+            elif h == 0 and a >= 1:
+                wt_away_only += prob
+            else:
+                wt_both += prob
+
+            if total >= 2:
+                over_15 += prob
+            if total >= 4:
+                over_35 += prob
+
+            if total <= 5:
+                exact_goals[str(total)] += prob
+            else:
+                exact_goals["6+"] += prob
+
+            if total <= 1:
+                range_01 += prob
+            elif total <= 3:
+                range_23 += prob
+            elif total <= 5:
+                range_45 += prob
+            else:
+                range_6p += prob
+
+            if a == 0:
+                home_cs += prob
+            if h == 0:
+                away_cs += prob
+
+            if diff >= 2:
+                h_minus_15 += prob
+                eh_m1_home += prob
+            elif diff == 1:
+                eh_m1_draw += prob
+            else:
+                eh_m1_away += prob
+
+            if diff >= 0:
+                eh_p1_home += prob
+            elif diff == -1:
+                eh_p1_draw += prob
+            else:
+                eh_p1_away += prob
+
+            if diff >= -1:
+                h_plus_15 += prob
+            if diff <= -2:
+                a_minus_15 += prob
+            if diff <= 1:
+                a_plus_15 += prob
+
+            if h <= 5 and a <= 5:
+                scorelines.append({
+                    "score": f"{h}-{a}",
+                    "prob": round(prob, 4),
+                    "fairOdds": round(1.0 / prob, 2) if prob >= 0.005 else None,
+                })
+
+    scorelines.sort(key=lambda item: float(item["prob"]), reverse=True)
+
+    # Draw No Bet conditions on a decisive result (removes draw mass).
+    decisive = home_win + away_win
+    dnb_home = home_win / decisive if decisive > 0 else 0.5
+    dnb_away = away_win / decisive if decisive > 0 else 0.5
+
+    # Team to Score First / Last from competing Poisson arrival rates.
+    p_no_goal = matrix[0][0] if matrix and matrix[0] else 0.0
+    p_at_least_one = max(0.0, 1.0 - p_no_goal)
+    lam_total = lam_home + lam_away
+    if lam_total > 0:
+        p_home_first = (lam_home / lam_total) * p_at_least_one
+        p_away_first = (lam_away / lam_total) * p_at_least_one
+    else:
+        p_home_first = 0.0
+        p_away_first = 0.0
+
+    return {
+        "doubleChance": {
+            "1X": _fair_quote(home_win + draw),
+            "12": _fair_quote(home_win + away_win),
+            "X2": _fair_quote(draw + away_win),
+        },
+        "drawNoBet": {
+            "home": _fair_quote(dnb_home),
+            "away": _fair_quote(dnb_away),
+        },
+        "goalLines": {
+            "over15": _fair_quote(over_15),
+            "under15": _fair_quote(max(0.0, 1.0 - over_15)),
+            "over35": _fair_quote(over_35),
+            "under35": _fair_quote(max(0.0, 1.0 - over_35)),
+        },
+        "goalRanges": {
+            "0-1": _fair_quote(range_01),
+            "2-3": _fair_quote(range_23),
+            "4-5": _fair_quote(range_45),
+            "6+": _fair_quote(range_6p),
+        },
+        "exactGoals": {k: _fair_quote(v) for k, v in exact_goals.items()},
+        "whichTeamToScore": {
+            "none": _fair_quote(wt_none),
+            "homeOnly": _fair_quote(wt_home_only),
+            "awayOnly": _fair_quote(wt_away_only),
+            "both": _fair_quote(wt_both),
+        },
+        "handicaps": {
+            "homeMinus15": _fair_quote(h_minus_15),
+            "homeMinus05": _fair_quote(home_win),
+            "homePlus05": _fair_quote(home_win + draw),
+            "homePlus15": _fair_quote(h_plus_15),
+            "awayMinus15": _fair_quote(a_minus_15),
+            "awayMinus05": _fair_quote(away_win),
+            "awayPlus05": _fair_quote(draw + away_win),
+            "awayPlus15": _fair_quote(a_plus_15),
+        },
+        "euroHandicaps": {
+            "home0_1": {
+                "home": _fair_quote(eh_m1_home),
+                "draw": _fair_quote(eh_m1_draw),
+                "away": _fair_quote(eh_m1_away),
+            },
+            "home1_0": {
+                "home": _fair_quote(eh_p1_home),
+                "draw": _fair_quote(eh_p1_draw),
+                "away": _fair_quote(eh_p1_away),
+            },
+        },
+        "firstGoal": {
+            "home": _fair_quote(p_home_first),
+            "away": _fair_quote(p_away_first),
+            "noGoal": _fair_quote(p_no_goal),
+        },
+        "lastGoal": {
+            "home": _fair_quote(p_home_first),
+            "away": _fair_quote(p_away_first),
+            "noGoal": _fair_quote(p_no_goal),
+        },
+        "cleanSheet": {
+            "home": _fair_quote(home_cs),
+            "away": _fair_quote(away_cs),
+            "homeWinToNil": _fair_quote(home_wtn),
+            "awayWinToNil": _fair_quote(away_wtn),
+        },
+        "bttsAndResult": {k: _fair_quote(v) for k, v in combo_btts.items()},
+        "resultAndTotal25": {k: _fair_quote(v) for k, v in combo_ou25.items()},
+        "correctScores": scorelines[:top_scores_limit],
+    }
+
+
 def _classify_edge(edge: float) -> EdgeConfidence:
     if edge >= STRONG_EDGE_VALUE:
         return EdgeConfidence.STRONG_VALUE

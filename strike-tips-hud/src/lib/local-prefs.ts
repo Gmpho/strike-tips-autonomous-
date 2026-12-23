@@ -7,6 +7,10 @@ export const STORAGE_KEYS = {
   FOOTBALL_FIXTURES_CACHE: 'st_football_fixtures_cache_v1',
   FOOTBALL_RESULTS_CACHE: 'st_football_results_cache_v1',
   FOOTBALL_STANDINGS_CACHE: 'st_football_standings_cache_v1',
+  FOOTBALL_ODDS_HISTORY: 'st_football_odds_history_v1',
+  FOOTBALL_TEAM_FORM_CACHE: 'st_football_team_form_cache_v1',
+  FOOTBALL_ALERTS_PREFS: 'st_football_alerts_prefs_v1',
+  RACING_BROWSER_NOTIFICATIONS: 'st_racing_browser_notifications_v1',
   PREDICTOR_WEIGHTS: 'st_predictor_weights_v1',
   CALC_PREFS: 'st_calc_prefs_v1',
 } as const;
