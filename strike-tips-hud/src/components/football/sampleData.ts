@@ -318,6 +318,7 @@ export interface SampleFixture {
   home: TeamIdentity;
   away: TeamIdentity;
   kickoff: string;
+  kickoffAt?: string;
   countdown: string;
   bookmaker: string;
   markets: {

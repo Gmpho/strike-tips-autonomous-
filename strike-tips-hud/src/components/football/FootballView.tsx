@@ -207,6 +207,7 @@ function normalizeFixture(raw: any): SampleFixture | null {
       logoUrl: away.logoUrl || undefined,
     },
     kickoff: String(raw.kickoffDisplay || raw.kickoff_iso || raw.kickoff || ''),
+    kickoffAt: String(raw.kickoff || raw.kickoff_iso || raw.kickoffAt || '') || undefined,
     countdown: isLive ? liveClock : (isFinished ? 'FT' : String(raw.kickoffDisplay || '')),
     bookmaker: String(raw.bookmaker || 'Market'),
     markets: {
@@ -550,18 +551,35 @@ export const FootballView: React.FC<FootballViewProps> = ({ onOpenStats }) => {
   });
 
   const normalizedQuery = query.trim().toLowerCase();
+  const [showAllFixtures, setShowAllFixtures] = useState(false);
 
   const filteredFixtures = useMemo(() => {
-    return fixtures.filter((f) => {
-      if (leagueFilter !== 'ALL' && f.league !== leagueFilter) return false;
-      if (!normalizedQuery) return true;
-      return (
-        f.home.name.toLowerCase().includes(normalizedQuery) ||
-        f.away.name.toLowerCase().includes(normalizedQuery) ||
-        f.leagueLabel.toLowerCase().includes(normalizedQuery)
-      );
-    });
-  }, [fixtures, leagueFilter, normalizedQuery]);
+    const now = Date.now();
+    const windowMs = 4 * 24 * 60 * 60 * 1000; // next 4 days
+    const pastMs = 4 * 60 * 60 * 1000; // recently started
+    return fixtures
+      .filter((f) => {
+        if (leagueFilter !== 'ALL' && f.league !== leagueFilter) return false;
+        if (normalizedQuery) {
+          return (
+            f.home.name.toLowerCase().includes(normalizedQuery) ||
+            f.away.name.toLowerCase().includes(normalizedQuery) ||
+            f.leagueLabel.toLowerCase().includes(normalizedQuery)
+          );
+        }
+        if (showAllFixtures) return true;
+        if (f.isLive) return true;
+        const t = Date.parse(f.kickoffAt || '');
+        if (!Number.isFinite(t)) return true; // keep if unknown
+        return t >= now - pastMs && t <= now + windowMs;
+      })
+      .sort((a, b) => {
+        const ta = Date.parse(a.kickoffAt || '') || 0;
+        const tb = Date.parse(b.kickoffAt || '') || 0;
+        if (a.isLive !== b.isLive) return a.isLive ? -1 : 1;
+        return ta - tb;
+      });
+  }, [fixtures, leagueFilter, normalizedQuery, showAllFixtures]);
 
   const leagueSearchResults = useMemo(() => {
     return results.filter((r) => {
@@ -860,7 +878,18 @@ export const FootballView: React.FC<FootballViewProps> = ({ onOpenStats }) => {
                 <h2 className="text-base font-bold text-theme-primary">Fixtures & Odds</h2>
                 <p className="text-xs text-theme-secondary opacity-75 mt-0.5">Live Betway prices · click 1X2 or expand Markets (Bookings, Corners, Goals, Combos, Player Specials) to add to slip</p>
               </div>
-              <span className="text-xs text-theme-secondary opacity-70 tabular shrink-0">{filteredFixtures.length} fixtures</span>
+              <div className="flex items-center gap-2 shrink-0">
+                <span className="text-xs text-theme-secondary opacity-70 tabular">{filteredFixtures.length} fixtures</span>
+                {!normalizedQuery && (
+                  <button
+                    type="button"
+                    onClick={() => setShowAllFixtures((v) => !v)}
+                    className="px-2.5 py-1.5 text-[11px] font-semibold rounded-lg border border-theme bg-theme-secondary text-theme-secondary hover:text-theme-primary transition-colors whitespace-nowrap"
+                  >
+                    {showAllFixtures ? 'Next 4 days' : 'Show all'}
+                  </button>
+                )}
+              </div>
             </div>
 
             {loading ? (
