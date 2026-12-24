@@ -9,6 +9,7 @@ bug cannot come back.
 """
 
 from core_agent.config.model_config import ModelConfig
+from core_agent.core.modal_app import scan_regions_for_arg
 
 
 def _webhook_src() -> str:
@@ -63,3 +64,21 @@ def test_webhook_menu_uses_modelconfig():
     menu_src = _menu_src()
     assert ModelConfig.ORCHESTRATOR in menu_src  # menu offers the live orchestrator
     assert ModelConfig.GROQ_FAST in menu_src
+
+
+def test_scan_command_routes_regions_not_always_sa():
+    """`/scan USA` must spawn the USA wave, not fall through to SA."""
+    src = _webhook_src()
+    assert 'scan_regions_for_arg(" ".join(parts[1:]))' in src
+    assert "usa_scan.spawn()" in src
+    assert "europe_scan.spawn()" in src
+
+
+def test_scan_region_arg_matching():
+    assert scan_regions_for_arg("usa") == ("USA",)
+    assert scan_regions_for_arg("USA Gulfstream") == ("USA",)
+    assert scan_regions_for_arg("us") == ("USA",)
+    assert scan_regions_for_arg("europe") == ("UK", "IRE")
+    assert scan_regions_for_arg("UK/IRE") == ("UK", "IRE")
+    assert scan_regions_for_arg("") == ()
+    assert scan_regions_for_arg("australia") == ()  # not a substring "us" match

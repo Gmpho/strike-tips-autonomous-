@@ -21,6 +21,24 @@ configure_logging()
 
 logger = logging.getLogger("modal-app")
 
+
+def scan_regions_for_arg(argtext: str) -> tuple[str, ...]:
+    """Resolve the `/scan <arg>` suffix to region codes.
+
+    Empty means the default SA daily scan. Token-based matching keeps
+    `/scan usa` and `/scan europe` distinct (and avoids substring
+    surprises like "australia" containing "us").
+    """
+    import re
+
+    tokens = set(re.findall(r"[a-z]+", (argtext or "").lower()))
+    if tokens & {"usa", "us", "america", "american"}:
+        return ("USA",)
+    if tokens & {"europe", "european", "uk", "ire", "ireland", "eu"}:
+        return ("UK", "IRE")
+    return ()
+
+
 image = modal.Image.from_dockerfile("Dockerfile").env({
     # The ATR browser tier keeps its profile off the data volume so a browser
     # run can never block that volume's reload.
@@ -296,8 +314,9 @@ def serve_api():
                     help_text = (
                         "🧠 *Available Commands*\n\n"
                         "/auth <PIN> - Unlock bot access\n"
-                        "/scan - Start today's full racing scan\n"
+                        "/scan - Start today's full SA racing scan\n"
                         "/scan europe - Scan the Europe wave (UK/IRE)\n"
+                        "/scan usa - Scan the USA wave (Gulfstream/US cards)\n"
                         "/status - Get current bankroll & ROI stats\n"
                         "/chart - Show 15-day performance chart\n"
                         "/clear - Reset conversation history\n\n"
@@ -346,13 +365,16 @@ def serve_api():
                     if not brain.strike:
                         await bot.send_message(chat_id=chat_id, text="❌ System not initialized")
                         return {"ok": True}
-                    # `/scan europe` runs the Europe wave; plain `/scan`
-                    # runs the SA daily scan (Oct-2026: europe arg was
-                    # silently ignored and always scanned SA).
-                    _argtext = " ".join(parts[1:]).lower() if len(parts) > 1 else ""
-                    if _argtext and any(
-                        w in _argtext for w in ("europe", "europe", "uk", "ire", "eu")
-                    ):
+                    # `/scan europe` runs the Europe wave, `/scan usa` the USA
+                    # wave, and plain `/scan` the SA daily scan (Oct-2026:
+                    # unrecognised args were silently ignored and always
+                    # scanned SA).
+                    _scan_regions = scan_regions_for_arg(" ".join(parts[1:]))
+                    if _scan_regions == ("USA",):
+                        await bot.send_message(chat_id=chat_id, text="🔄 *Starting USA Scan on Modal...*\n_You will receive the digest when it completes._", parse_mode="Markdown")
+                        usa_scan.spawn()
+                        return {"ok": True}
+                    if _scan_regions == ("UK", "IRE"):
                         await bot.send_message(chat_id=chat_id, text="🔄 *Starting Europe (UK/IRE) Scan on Modal...*\n_You will receive the digest when it completes._", parse_mode="Markdown")
                         # Spawn on a dedicated Modal container (survives webhook return)
                         europe_scan.spawn()
