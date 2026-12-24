@@ -1,6 +1,6 @@
-// v2.22.0 — Fresh football assets + badge/logo cache bust after logo fixes.
+// v2.22.1 — Fix SW badge cache handling (preserve image cache, defensive match/fetch).
 // (keeps offline football API cache + badge cache from v2.20.0).
-const CACHE_VERSION = 'v2.22.0';
+const CACHE_VERSION = 'v2.22.1';
 const STATIC_CACHE = `strike-static-${CACHE_VERSION}`;
 const DYNAMIC_CACHE = `strike-dynamic-${CACHE_VERSION}`;
 const IMAGE_CACHE = `strike-images-${CACHE_VERSION}`;
@@ -108,7 +108,12 @@ async function precacheBadgeImages() {
     const cache = await caches.open(IMAGE_CACHE);
     await Promise.allSettled(LEAGUE_BADGE_URLS.map(async (url) => {
       const req = new Request(url, { mode: 'no-cors' });
-      if (await cache.match(req, { ignoreVary: true })) return;
+      try {
+        const existing = await cache.match(req);
+        if (existing) return;
+      } catch {
+        // ignore match errors
+      }
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 8000);
       try {
@@ -116,6 +121,8 @@ async function precacheBadgeImages() {
         if (response && (response.ok || response.type === 'opaque')) {
           await cache.put(req, response);
         }
+      } catch {
+        // ignore individual badge fetch failures
       } finally {
         clearTimeout(timer);
       }
@@ -179,7 +186,13 @@ self.addEventListener('activate', (event) => {
     caches.keys().then((cacheNames) => {
       return Promise.all(
         cacheNames
-          .filter((name) => name.startsWith('strike-') && name !== STATIC_CACHE && name !== DYNAMIC_CACHE)
+          .filter(
+            (name) =>
+              name.startsWith('strike-') &&
+              name !== STATIC_CACHE &&
+              name !== DYNAMIC_CACHE &&
+              name !== IMAGE_CACHE
+          )
           .map((name) => {
             console.log('[SW] Deleting deprecated cache:', name);
             return caches.delete(name);
@@ -294,22 +307,34 @@ async function cacheFirst(request) {
 
 // Strategy: Cache First for remote badge/crest images. Opaque no-cors image
 // responses have status 0, so accept them alongside normal 2xx responses.
+// Defensive: never reject (a rejected respondWith makes the <img> fail with
+// net::ERR_FAILED). Brave/strict browsers can throw from cache.match() for
+// cross-origin no-cors requests, so always fall back to a plain network fetch.
 async function badgeImageFirst(request) {
-  const cache = await caches.open(IMAGE_CACHE);
-  const cached = await cache.match(request, { ignoreVary: true });
-  if (cached) return cached;
   try {
+    const cache = await caches.open(IMAGE_CACHE);
+    try {
+      const cached = await cache.match(request);
+      if (cached) return cached;
+    } catch {
+      // ignore cache.match errors (Brave/privacy modes can throw here)
+    }
     const response = await fetch(request);
     if (response && (response.ok || response.type === 'opaque')) {
       try {
         await cache.put(request, response.clone());
-      } catch (err) {
+      } catch {
         // Cache quota / opaque-response edge case — still return the image.
       }
     }
     return response;
-  } catch (err) {
-    return new Response('', { status: 504, statusText: 'Badge unavailable offline' });
+  } catch {
+    // Final fallback: try network without cache interception semantics.
+    try {
+      return await fetch(request);
+    } catch {
+      return new Response('', { status: 504, statusText: 'Badge unavailable offline' });
+    }
   }
 }
 
