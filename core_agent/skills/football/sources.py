@@ -4074,6 +4074,7 @@ async def fetch_event_full_markets(
             except Exception as exc:
                 logger.warning("ZA full markets failed for %s: %r", fixture_id, exc)
 
-    _cache_set(cache_key, empty_resp)
+    # Do not cache empty/unavailable responses: Betway can transiently fail or
+    # rate-limit, and caching "no markets" would hide real markets for the TTL.
     return empty_resp
 
