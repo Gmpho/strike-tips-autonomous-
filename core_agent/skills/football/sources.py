@@ -815,21 +815,44 @@ async def _get_json(client: httpx.AsyncClient, url: str, *, params: Any = None) 
     if is_betway_feed:
         req = httpx.Request("GET", url, params=params)
         proxy_url = f"{CF_PROXY_BASE}/api/fetch-football-feed"
-        try:
-            pr = await client.get(
-                proxy_url,
-                params={"u": _encode_feed_proxy_url(str(req.url))},
-                # Cloudflare's edge WAF returns error 1010 (browser-integrity
-                # block) for Python's default httpx UA on the Worker host,
-                # which then looked like a Betway 403 after the direct
-                # fallback. Always present as a browser to the Worker.
-                headers=UA,
-            )
-            pr.raise_for_status()
-            return pr.json()
-        except Exception:
-            # Fall back to direct (works from local/non-blocked egress).
-            pass
+        proxy_error: Exception | None = None
+        for attempt in range(2):
+            try:
+                pr = await client.get(
+                    proxy_url,
+                    params={"u": _encode_feed_proxy_url(str(req.url))},
+                    # Cloudflare's edge WAF returns error 1010 (browser-integrity
+                    # block) for Python's default httpx UA on the Worker host,
+                    # which then looked like a Betway 403 after the direct
+                    # fallback. Always present as a browser to the Worker.
+                    headers=UA,
+                )
+                pr.raise_for_status()
+                return pr.json()
+            except Exception as exc:
+                proxy_error = exc
+                if isinstance(exc, httpx.HTTPStatusError):
+                    resp = exc.response
+                    logger.warning(
+                        "CF feed proxy attempt %d failed for %s: status=%s "
+                        "x-cache=%s body=%r",
+                        attempt + 1,
+                        req.url,
+                        resp.status_code,
+                        resp.headers.get("x-cache"),
+                        resp.text[:180],
+                    )
+                else:
+                    logger.warning(
+                        "CF feed proxy attempt %d failed for %s: %r",
+                        attempt + 1,
+                        req.url,
+                        exc,
+                    )
+                if attempt == 0:
+                    await asyncio.sleep(0.2)
+        _ = proxy_error
+        # Fall through to direct (works from local/non-blocked egress).
     r = await client.get(url, params=params, headers=UA)
     r.raise_for_status()
     return r.json()
