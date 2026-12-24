@@ -2952,9 +2952,12 @@ class AdaptiveOddsMonitor:
             try:
                 from core_agent.core.snapshot_writer import (
                     _merge_previous_live_events, merge_registry_events,
-                    carry_forward_prices,
+                    carry_forward_fields, carry_forward_prices,
                 )
                 state = _merge_previous_live_events(state)
+                # Restore a known field before the registry refresh: GetDaily
+                # can re-add a skipped far-off US race with racers: [].
+                state = carry_forward_fields(state)
                 state = merge_registry_events(state)
                 # A blocked GetEvent leaves every runner at SP; restore the
                 # last real price/field detail for the same race (26 Nov 2026).
@@ -3142,9 +3145,12 @@ class AdaptiveOddsMonitor:
                 try:
                     from core_agent.core.snapshot_writer import (
                         _merge_previous_live_events, merge_registry_events,
-                        carry_forward_prices,
+                        carry_forward_fields, carry_forward_prices,
                     )
                     state = _merge_previous_live_events(state)
+                    # Restore a known field before the registry refresh: GetDaily
+                    # can re-add a skipped far-off US race with racers: [].
+                    state = carry_forward_fields(state)
                     state = merge_registry_events(state)
                     # A blocked GetEvent leaves every runner at SP; restore the
                     # last real price/field detail for the same race (26 Nov 2026).

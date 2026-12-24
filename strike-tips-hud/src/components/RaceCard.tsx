@@ -294,7 +294,9 @@ export const RaceCard: React.FC<RaceCardProps> = React.memo(({
                 </div>
               </>
             ) : (
-              <div className="text-theme-secondary text-xs sm:text-sm font-bold uppercase tracking-widest w-full text-center py-2">No selection found</div>
+              <div className="text-theme-secondary text-xs sm:text-sm font-bold uppercase tracking-widest w-full text-center py-2">
+                {sortedRunners.length === 0 ? 'Awaiting runners' : 'No selection found'}
+              </div>
             )}
           </div>
         </div>

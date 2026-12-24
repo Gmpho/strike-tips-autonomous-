@@ -24,6 +24,7 @@ Every writer now funnels through :func:`write_market_snapshot`, which:
 All helpers are defensive — a snapshot write must never break a scan.
 """
 
+import copy
 import json
 import logging
 import os
@@ -88,6 +89,51 @@ def _is_blank(value: Any) -> bool:
 def _runner_key(runner: Dict[str, Any]) -> str:
     name = runner.get("name") or runner.get("outcomeName") or ""
     return "".join(ch for ch in str(name).lower() if ch.isalnum())
+
+
+def _priced_runner_count(event: Any) -> int:
+    if not isinstance(event, dict):
+        return 0
+    return sum(
+        1
+        for r in (event.get("runners") or [])
+        if isinstance(r, dict) and _is_priced(r.get("odds"))
+    )
+
+
+def _has_runners(event: Any) -> bool:
+    """True when ``event`` carries at least one runner dict (a real field)."""
+    if not isinstance(event, dict):
+        return False
+    return any(isinstance(r, dict) for r in (event.get("runners") or []))
+
+
+def _restore_event_runners(
+    event: Dict[str, Any], source: Any
+) -> bool:
+    """Restore a populated field onto a field-less skeleton of the same race.
+
+    US cards arrive from GetEvent with runners, then a later budgeted cycle can
+    skip the far-off GetEvent and let GetDaily re-add the same event id with
+    ``racers: []`` / ``field_pending: True``. That skeleton used to replace the
+    populated event on the card and in the registry, leaving the HUD at
+    "No selection found" for a race whose field was known minutes earlier.
+    Never replaces a current non-empty field; only heals an empty one.
+    """
+    if not _has_runners(source):
+        return False
+    incoming = [r for r in (event.get("runners") or []) if isinstance(r, dict)]
+    if incoming and not event.get("field_pending"):
+        return False
+    event["runners"] = copy.deepcopy(
+        [r for r in (source.get("runners") or []) if isinstance(r, dict)]
+    )
+    event["field_carried"] = True
+    event.pop("field_pending", None)
+    source_price = source.get("price_source")
+    if source_price and source_price != "daily":
+        event["price_source"] = source_price
+    return True
 
 
 def _prune_events(events: Dict[str, Any]) -> Dict[str, Any]:
@@ -386,13 +432,26 @@ def merge_registry_events(state: Dict[str, Any], path: Any = None) -> Dict[str, 
             restored += 1
 
     # 4. Refresh every currently-fetched race's last-good body.
+    #    A field-less GetDaily skeleton (0 runners / field_pending) must not
+    #    overwrite a populated body in the registry; otherwise every later
+    #    cycle carries the empty body forward and the race stays blank.
     for eid, ev in events.items():
-        if isinstance(ev, dict):
-            known[eid] = {
-                "event": ev,
-                "expires_at": ev.get("expires_at"),
-                "last_seen": now_dt.isoformat(),
-            }
+        if not isinstance(ev, dict):
+            continue
+        prev_entry = known.get(eid)
+        prev_body = (
+            prev_entry.get("event") if isinstance(prev_entry, dict) else None
+        )
+        prev_expires = (
+            prev_entry.get("expires_at") if isinstance(prev_entry, dict) else None
+        )
+        if not _has_runners(ev) and _has_runners(prev_body):
+            _restore_event_runners(ev, prev_body)
+        known[eid] = {
+            "event": ev,
+            "expires_at": ev.get("expires_at") or prev_expires,
+            "last_seen": now_dt.isoformat(),
+        }
 
     if restored:
         logger.info("Race registry restored %d still-live event(s)", restored)
@@ -446,6 +505,90 @@ def _merge_previous_live_events(clean: Dict[str, Any], path: Any = None) -> Dict
         logger.info(
             "Carried forward %d still-live event(s) missing from new snapshot",
             added,
+        )
+    return clean
+
+
+def carry_forward_fields(clean: Dict[str, Any], path: Any = None) -> Dict[str, Any]:
+    """Restore the last-known field for still-live races that arrive empty.
+
+    A budgeted refresh cycle may skip a far-off event's GetEvent (already
+    fetched recently) and then GetDaily supplies the same event id with
+    ``racers: []`` / ``field_pending: True``. That skeleton used to overwrite
+    the populated event from the previous snapshot *and* the registry, so the
+    race sat on the card with 0 runners ("No selection found") until a later
+    priced fetch. Restore the runner list from the previous snapshot or the
+    registry's last-good body, clear ``field_pending``, and tag
+    ``field_carried``. Only heals a race whose incoming field is empty/pending;
+    a real field from this cycle is never replaced, and expired/finished
+    sources are ignored so an old meeting cannot be resurrected.
+    """
+    path = path or MARKET_SNAPSHOT_PATH
+    events = clean.get("events")
+    if not isinstance(events, dict) or not events:
+        return clean
+
+    now = time.time()
+    sources: Dict[str, Dict[str, Any]] = {}
+
+    def _consider(eid: Any, event: Any) -> None:
+        if not _has_runners(event) or event.get("isFinished"):
+            return
+        try:
+            expires = float(event.get("expires_at") or 0.0)
+        except (TypeError, ValueError):
+            expires = 0.0
+        if expires and expires <= now:
+            return
+        key = str(eid)
+        existing = sources.get(key)
+        if existing is None or _priced_runner_count(event) > _priced_runner_count(
+            existing
+        ):
+            sources[key] = event
+
+    try:
+        with open(path) as f:
+            prev = json.load(f)
+    except Exception:
+        prev = {}
+    prev_events = prev.get("events") if isinstance(prev, dict) else None
+    if isinstance(prev_events, dict):
+        for eid, event in prev_events.items():
+            if isinstance(event, dict):
+                _consider(eid, event)
+
+    try:
+        registry = _load_race_registry()
+    except Exception:
+        registry = {}
+    registry_events = (
+        registry.get("events") if isinstance(registry, dict) else None
+    )
+    if isinstance(registry_events, dict):
+        for eid, entry in registry_events.items():
+            event = entry.get("event") if isinstance(entry, dict) else None
+            if isinstance(event, dict):
+                _consider(eid, event)
+
+    restored_races = 0
+    restored_runners = 0
+    for eid, event in events.items():
+        if not isinstance(event, dict):
+            continue
+        source = sources.get(str(eid))
+        if not source:
+            continue
+        if _restore_event_runners(event, source):
+            restored_races += 1
+            restored_runners += sum(
+                1 for r in (event.get("runners") or []) if isinstance(r, dict)
+            )
+    if restored_races:
+        logger.info(
+            "Field carry-forward: restored %d runner(s) across %d field-less race(s)",
+            restored_runners,
+            restored_races,
         )
     return clean
 
@@ -588,6 +731,13 @@ def write_market_snapshot(
     # from the previous snapshot that are missing from this (incomplete) fetch.
     try:
         clean = _merge_previous_live_events(clean, path)
+        # A GetDaily skeleton can overwrite a known field with racers: [].
+        # Restore the last-known runner list from the previous card/registry
+        # before refreshing the registry, so the empty body never wins.
+        try:
+            clean = carry_forward_fields(clean, path)
+        except Exception as exc:  # pragma: no cover - defensive
+            logger.debug("Field carry-forward failed: %s", exc)
         try:
             clean = merge_registry_events(clean, path)
         except Exception as exc:  # pragma: no cover - defensive

@@ -201,6 +201,34 @@ def _apply_price_cache(out: Dict[str, Any]) -> Dict[str, Any]:
             entry_age = float("inf")
         if entry_age >= BETWAY_PRICE_CACHE_TTL_SECS:
             continue
+        current_runners = [
+            r for r in (event.get("runners") or []) if isinstance(r, dict)
+        ]
+        if not current_runners:
+            # A late-field US race can arrive from GetDaily as racers: [].
+            # The cache still holds the field that GetEvent returned earlier,
+            # so restore the whole runner list instead of publishing a blank.
+            cached_runners = [
+                r for r in (entry.get("runners") or []) if isinstance(r, dict)
+            ]
+            if cached_runners:
+                restored_runners = []
+                for raw in cached_runners:
+                    runner = dict(raw)
+                    name = runner.get("name") or runner.get("outcomeName") or "Unknown"
+                    runner["name"] = name
+                    runner["outcomeName"] = runner.get("outcomeName") or name
+                    runner["price_cached"] = True
+                    restored_runners.append(runner)
+                event["runners"] = restored_runners
+                event.pop("field_pending", None)
+                event["field_carried"] = True
+                restored += sum(
+                    1 for r in restored_runners if _is_priced_odds(r.get("odds"))
+                )
+                filled += len(restored_runners)
+                touched += 1
+                continue
         prev_by_name = {
             _norm_runner_name(r.get("name") or r.get("outcomeName")): r
             for r in (entry.get("runners") or [])
