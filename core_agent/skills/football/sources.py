@@ -819,7 +819,11 @@ async def _get_json(client: httpx.AsyncClient, url: str, *, params: Any = None) 
             pr = await client.get(
                 proxy_url,
                 params={"u": _encode_feed_proxy_url(str(req.url))},
-                headers={"Accept": "application/json"},
+                # Cloudflare's edge WAF returns error 1010 (browser-integrity
+                # block) for Python's default httpx UA on the Worker host,
+                # which then looked like a Betway 403 after the direct
+                # fallback. Always present as a browser to the Worker.
+                headers=UA,
             )
             pr.raise_for_status()
             return pr.json()

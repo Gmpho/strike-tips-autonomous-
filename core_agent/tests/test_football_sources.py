@@ -385,12 +385,16 @@ class TestFootballSourceFallbacks(unittest.IsolatedAsyncioTestCase):
     async def test_cf_feed_proxy_sends_opaque_base64_u_not_raw_url(self) -> None:
         """Cloudflare WAF 403s raw URL query params; the Worker expects ``u``."""
         seen: list[dict[str, str]] = []
+        seen_headers: list[dict[str, str]] = []
 
         async def fake_get(url: str, *, params=None, headers=None):
             if url.endswith("/api/fetch-football-feed"):
                 self.assertIn("u", params or {})
                 self.assertNotIn("url", params or {})
                 seen.append(dict(params or {}))
+                seen_headers.append(dict(headers or {}))
+                # Cloudflare WAF 1010 blocks Python's default httpx UA.
+                self.assertIn("Mozilla/5.0", (headers or {}).get("User-Agent", ""))
                 decoded = _decode_proxy_u(params["u"])
                 self.assertIn("feeds-za2.betwayafrica.com", decoded)
                 self.assertIn("/br/_apis/sport/v1/FeedsEvent/Events", decoded)
