@@ -128,6 +128,8 @@ def market_probabilities(matrix: List[List[float]]) -> Dict[FootballMarket, floa
     btts_yes = 0.0
     home_cs = 0.0
     away_cs = 0.0
+    home_wtn = 0.0
+    away_wtn = 0.0
     home_btts_y = home_btts_n = 0.0
     draw_btts_y = draw_btts_n = 0.0
     away_btts_y = away_btts_n = 0.0
@@ -142,6 +144,8 @@ def market_probabilities(matrix: List[List[float]]) -> Dict[FootballMarket, floa
             is_o25 = total >= 3
             if h > a:
                 home_win += prob
+                if a == 0:
+                    home_wtn += prob
                 if btts:
                     home_btts_y += prob
                 else:
@@ -162,6 +166,8 @@ def market_probabilities(matrix: List[List[float]]) -> Dict[FootballMarket, floa
                     draw_u25 += prob
             else:
                 away_win += prob
+                if h == 0:
+                    away_wtn += prob
                 if btts:
                     away_btts_y += prob
                 else:
@@ -206,6 +212,8 @@ def market_probabilities(matrix: List[List[float]]) -> Dict[FootballMarket, floa
         FootballMarket.BTTS_NO: max(0.0, 1.0 - btts_yes),
         FootballMarket.HOME_CS: home_cs,
         FootballMarket.AWAY_CS: away_cs,
+        FootballMarket.HOME_WTN: home_wtn,
+        FootballMarket.AWAY_WTN: away_wtn,
         FootballMarket.HOME_BTTS_Y: home_btts_y,
         FootballMarket.HOME_BTTS_N: home_btts_n,
         FootballMarket.DRAW_BTTS_Y: draw_btts_y,

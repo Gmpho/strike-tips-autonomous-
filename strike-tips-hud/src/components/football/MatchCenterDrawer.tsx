@@ -24,6 +24,7 @@ import {
 import { loadCachedEntry, saveCachedEntry } from '../../lib/local-prefs';
 import {
   LEAGUES,
+  formatEventMarketTitle,
   getGoalTypeLabel,
   getGoalTypeShort,
   getPeriodGoals,
@@ -882,7 +883,7 @@ export const MatchCenterDrawer: React.FC<MatchCenterDrawerProps> = ({
                             onToggleSelection(
                               fixture,
                               `ext:${market.id}:${outcome.label}`,
-                              `${market.title} · ${outcome.label}`,
+                              `${formatEventMarketTitle(market)} · ${outcome.label}`,
                               outcome.odds,
                             );
                           }

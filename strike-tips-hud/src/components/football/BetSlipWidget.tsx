@@ -259,7 +259,7 @@ export const BetSlipWidget: React.FC<BetSlipWidgetProps> = ({
                       Your accumulator slip is empty.
                     </p>
                     <p className="text-[11px] text-theme-secondary opacity-60 max-w-[250px]">
-                      Tap any odds price across 1X2, Goals, Double Chance, Bookings, Corners, or Combos to build live combined odds. Selections stay saved in your browser.
+                      Tap any odds price across 1X2, Goals, Double Chance, Bookings, Corners, Combos, or Player Specials to build live combined odds. Selections stay saved in your browser.
                     </p>
                   </div>
                 ) : (

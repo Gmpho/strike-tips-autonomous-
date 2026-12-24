@@ -14,6 +14,7 @@ export interface ValueEdgeEntry {
   marketKey: string;
   category: ValueEdgeCategory;
   bookOdds: number;
+  bookMarginPct?: number | null;
   fairOdds: number;
   fairProb: number;
   edgePct: number;
@@ -146,6 +147,9 @@ export interface H2HRecord {
 export interface ModelFairQuote {
   prob: number;
   fairOdds: number | null;
+  bookOdds?: number | null;
+  bookMarginPct?: number | null;
+  edgePct?: number | null;
 }
 
 export interface ModelMeta {
@@ -189,15 +193,36 @@ export interface EventMarketOutcome {
   label: string;
   odds: number;
   impliedProb: number;
+  canonicalKey?: string | null;
+}
+
+/**
+ * Display title for a live event market, avoiding duplicated line text when
+ * the feed's displayName already includes the line (e.g. "Total Bookings (2.5)").
+ */
+export function formatEventMarketTitle(
+  market: Pick<EventMarketItem, 'title' | 'lineLabel'>,
+): string {
+  const title = market.title.trim();
+  const lineLabel = (market.lineLabel ?? '').trim();
+  if (!lineLabel) return title;
+  const numbers = lineLabel.match(/-?\d+(?:\.\d+)?/g) ?? [];
+  if (numbers.length > 0 && numbers.every((n) => title.includes(n.replace(/^-/, '')))) {
+    return title;
+  }
+  return `${title} · ${lineLabel}`;
 }
 
 export interface EventMarketItem {
   id: string;
+  marketId?: string;
   title: string;
+  lineLabel?: string | null;
   category: MarketCategoryId;
   tags: MarketCategoryId[];
   handicap: number | null;
   modelSupport: 'dixon_coles' | 'market_only';
+  marginPct?: number | null;
   outcomes: EventMarketOutcome[];
 }
 
@@ -276,7 +301,14 @@ export interface ModelMarkets {
     awayOver: ModelFairQuote;
     awayUnder: ModelFairQuote;
   };
-  correctScores: Array<{ score: string; prob: number; fairOdds: number | null }>;
+  correctScores: Array<{
+    score: string;
+    prob: number;
+    fairOdds: number | null;
+    bookOdds?: number | null;
+    bookMarginPct?: number | null;
+    edgePct?: number | null;
+  }>;
 }
 
 export interface SampleFixture {

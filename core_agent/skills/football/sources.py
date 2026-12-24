@@ -134,11 +134,22 @@ DEFAULT_LEAGUES: List[FootballLeague] = [
 ]
 
 # Betway market names for EMOP (verified).
+# Exact bracketed names are required for some feeds, while combo/total names
+# are accepted unbracketed. Dynamic team markets use [Home Team]/[Away Team].
 EMOP_MARKET_NAMES = [
     "[Win/Draw/Win]",
     "[Both Teams To Score]",
     "[Double Chance]",
-    "Total Goals",  # returns Over/Under lines including 2.5
+    "[Draw No Bet]",
+    "Total Goals",
+    "[Home Team] [To Keep A Clean Sheet]",
+    "[Away Team] [To Keep A Clean Sheet]",
+    "[Home Team] [Win To Nil]",
+    "[Away Team] [Win To Nil]",
+    "1X2 & Both Teams To Score",
+    "1X2 & Total",
+    "Correct Score",
+    "Exact Goals",
 ]
 
 _CACHE: Dict[str, Tuple[float, Any]] = {}
@@ -873,15 +884,639 @@ def _decimal_price(price: Dict[str, Any]) -> Optional[float]:
     return val if val > 1.01 else None
 
 
+# ---------------------------------------------------------------------------
+# Canonical market keys + bookmaker margin (shared by fixture snapshot/catalog)
+# ---------------------------------------------------------------------------
+
+_MODEL_QUOTE_KEY_MAP: List[Tuple[Tuple[str, ...], str]] = [
+    (("doubleChance", "1X"), "dc:1x"),
+    (("doubleChance", "12"), "dc:12"),
+    (("doubleChance", "X2"), "dc:x2"),
+    (("drawNoBet", "home"), "dnb:home"),
+    (("drawNoBet", "away"), "dnb:away"),
+    (("goalLines", "over15"), "ou:1.5:over"),
+    (("goalLines", "under15"), "ou:1.5:under"),
+    (("goalLines", "over35"), "ou:3.5:over"),
+    (("goalLines", "under35"), "ou:3.5:under"),
+    (("goalRanges", "0-1"), "range:0-1"),
+    (("goalRanges", "2-3"), "range:2-3"),
+    (("goalRanges", "4-5"), "range:4-5"),
+    (("goalRanges", "6+"), "range:6+"),
+    (("exactGoals", "0"), "exact:0"),
+    (("exactGoals", "1"), "exact:1"),
+    (("exactGoals", "2"), "exact:2"),
+    (("exactGoals", "3"), "exact:3"),
+    (("exactGoals", "4"), "exact:4"),
+    (("exactGoals", "5"), "exact:5"),
+    (("exactGoals", "6+"), "exact:6+"),
+    (("whichTeamToScore", "none"), "wts:none"),
+    (("whichTeamToScore", "homeOnly"), "wts:home"),
+    (("whichTeamToScore", "awayOnly"), "wts:away"),
+    (("whichTeamToScore", "both"), "wts:both"),
+    (("euroHandicaps", "home0_1", "home"), "eh:home0_1:home"),
+    (("euroHandicaps", "home0_1", "draw"), "eh:home0_1:draw"),
+    (("euroHandicaps", "home0_1", "away"), "eh:home0_1:away"),
+    (("euroHandicaps", "home1_0", "home"), "eh:home1_0:home"),
+    (("euroHandicaps", "home1_0", "draw"), "eh:home1_0:draw"),
+    (("euroHandicaps", "home1_0", "away"), "eh:home1_0:away"),
+    (("firstGoal", "home"), "fg:home"),
+    (("firstGoal", "away"), "fg:away"),
+    (("firstGoal", "noGoal"), "fg:none"),
+    (("lastGoal", "home"), "lg:home"),
+    (("lastGoal", "away"), "lg:away"),
+    (("lastGoal", "noGoal"), "lg:none"),
+    (("cleanSheet", "home"), "cs:home:yes"),
+    (("cleanSheet", "away"), "cs:away:yes"),
+    (("cleanSheet", "homeWinToNil"), "wtn:home:yes"),
+    (("cleanSheet", "awayWinToNil"), "wtn:away:yes"),
+    (("bttsAndResult", "homeYes"), "combo_btts:home:yes"),
+    (("bttsAndResult", "homeNo"), "combo_btts:home:no"),
+    (("bttsAndResult", "drawYes"), "combo_btts:draw:yes"),
+    (("bttsAndResult", "drawNo"), "combo_btts:draw:no"),
+    (("bttsAndResult", "awayYes"), "combo_btts:away:yes"),
+    (("bttsAndResult", "awayNo"), "combo_btts:away:no"),
+    (("resultAndTotal25", "homeOver"), "combo_ou:2.5:home:over"),
+    (("resultAndTotal25", "homeUnder"), "combo_ou:2.5:home:under"),
+    (("resultAndTotal25", "drawOver"), "combo_ou:2.5:draw:over"),
+    (("resultAndTotal25", "drawUnder"), "combo_ou:2.5:draw:under"),
+    (("resultAndTotal25", "awayOver"), "combo_ou:2.5:away:over"),
+    (("resultAndTotal25", "awayUnder"), "combo_ou:2.5:away:under"),
+]
+
+_EDGE_MARGIN_GROUP: Dict[str, str] = {
+    "HOME_WIN": "1x2",
+    "DRAW": "1x2",
+    "AWAY_WIN": "1x2",
+    "DC_1X": "dc",
+    "DC_12": "dc",
+    "DC_X2": "dc",
+    "DNB_HOME": "dnb",
+    "DNB_AWAY": "dnb",
+    "OVER_15": "ou:1.5",
+    "UNDER_15": "ou:1.5",
+    "OVER_25": "ou:2.5",
+    "UNDER_25": "ou:2.5",
+    "OVER_35": "ou:3.5",
+    "UNDER_35": "ou:3.5",
+    "BTTS_YES": "btts",
+    "BTTS_NO": "btts",
+    "HOME_CS": "cs:home",
+    "AWAY_CS": "cs:away",
+    "HOME_WTN": "wtn:home",
+    "AWAY_WTN": "wtn:away",
+    "HOME_BTTS_Y": "combo_btts",
+    "HOME_BTTS_N": "combo_btts",
+    "DRAW_BTTS_Y": "combo_btts",
+    "DRAW_BTTS_N": "combo_btts",
+    "AWAY_BTTS_Y": "combo_btts",
+    "AWAY_BTTS_N": "combo_btts",
+    "HOME_O25": "combo_ou:2.5",
+    "HOME_U25": "combo_ou:2.5",
+    "DRAW_O25": "combo_ou:2.5",
+    "DRAW_U25": "combo_ou:2.5",
+    "AWAY_O25": "combo_ou:2.5",
+    "AWAY_U25": "combo_ou:2.5",
+}
+
+
+def _norm_market_token(value: Any) -> str:
+    s = str(value or "").strip().lower()
+    s = s.replace("_", " ").replace("-", " ")
+    s = s.replace("&", " and ")
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def _line_str(value: Any) -> Optional[str]:
+    try:
+        f = float(value)
+    except Exception:
+        return None
+    if not math.isfinite(f):
+        return None
+    return f"{round(f, 2):g}"
+
+
+def _side_from_label(label: str, home_n: str, away_n: str) -> Optional[str]:
+    t = _norm_name(str(label or ""))
+    if not t:
+        return None
+    cleaned = re.sub(r"^(only|both)\s+", "", t)
+
+    def _matches(team_n: str) -> bool:
+        if not team_n:
+            return False
+        if cleaned == team_n or cleaned in team_n or team_n in cleaned:
+            return True
+        try:
+            return _team_match_norm(cleaned) == _team_match_norm(team_n)
+        except Exception:
+            return False
+
+    if cleaned in {"1", "home"} or t in {"1", "home"}:
+        return "home"
+    if cleaned in {"x", "draw"} or t in {"x", "draw"}:
+        return "draw"
+    if cleaned in {"2", "away"} or t in {"2", "away"}:
+        return "away"
+    if _matches(home_n):
+        return "home"
+    if _matches(away_n):
+        return "away"
+    if cleaned.startswith("home"):
+        return "home"
+    if cleaned.startswith("draw"):
+        return "draw"
+    if cleaned.startswith("away"):
+        return "away"
+    if cleaned.startswith("1"):
+        return "home"
+    if cleaned.startswith("2"):
+        return "away"
+    return None
+
+
+def _market_descriptor(m: Dict[str, Any], home_n: str = "", away_n: str = "") -> Tuple[str, Optional[str]]:
+    """Classify a market dict into a canonical full-time family + line token."""
+    title = _norm_market_token(
+        m.get("displayName") or m.get("Title") or m.get("MarketName") or m.get("name") or ""
+    )
+    name = _norm_market_token(m.get("name") or "",)
+    cname = _norm_market_token(m.get("marketTypeCName") or m.get("MarketCName") or "")
+    text = f"{title} {name} {cname}".strip()
+    if not text:
+        return ("", None)
+
+    if any(
+        k in text
+        for k in (
+            "1st half",
+            "2nd half",
+            "first half",
+            "second half",
+            "halftime",
+            "half time",
+            "both halves",
+            "1st/2nd half",
+            "10 minutes",
+            "minutes 1x2",
+            "player ",
+            "goalscorer",
+        )
+    ):
+        return ("", None)
+
+    hcp_val: Optional[float]
+    try:
+        hcp_raw = m.get("handicap")
+        hcp_val = float(hcp_raw) if hcp_raw is not None else None
+    except Exception:
+        hcp_val = None
+
+    has_result = any(k in text for k in ("win draw win", "win/draw/win", "1x2", "match result"))
+    has_btts = ("both teams to score" in text) or ("btts" in text)
+    has_total = any(k in text for k in ("total", "over/under", "goals over"))
+    has_dc = "double chance" in text
+
+    if has_result and has_btts and not has_dc:
+        line = _line_str(hcp_val) if hcp_val and hcp_val > 0 else None
+        if line is None:
+            m_title = re.search(r"\((\d+(?:\.\d+)?)\)", title)
+            line = _line_str(m_title.group(1)) if m_title else None
+        return ("combo_btts", line)
+    if has_result and has_total and not has_btts and not has_dc:
+        line = _line_str(hcp_val) if hcp_val and hcp_val > 0 else None
+        if line is None:
+            m_title = re.search(r"\((\d+(?:\.\d+)?)\)", title)
+            line = _line_str(m_title.group(1)) if m_title else None
+        return ("combo_ou", line)
+
+    if "clean sheet" in text and "both teams" not in text:
+        if "[home team]" in text:
+            side = "home"
+        elif "[away team]" in text:
+            side = "away"
+        else:
+            side = _side_from_label(text, home_n, away_n)
+        if side in {"home", "away"}:
+            return (f"cs_{side}", None)
+        return ("", None)
+    if "win to nil" in text:
+        if "[home team]" in text:
+            side = "home"
+        elif "[away team]" in text:
+            side = "away"
+        else:
+            side = _side_from_label(text, home_n, away_n)
+        if side in {"home", "away"}:
+            return (f"wtn_{side}", None)
+        return ("", None)
+
+    is_plain_total = (
+        cname == "total"
+        or title == "total goals"
+        or title.startswith("total (")
+        or title.startswith("over/under")
+    ) and "team" not in text and "booking" not in text and "corner" not in text
+    if is_plain_total and not (home_n and home_n in text) and not (away_n and away_n in text):
+        line = _line_str(hcp_val) if hcp_val and hcp_val > 0 else None
+        if line is None:
+            m_title = re.search(r"(\d+(?:\.\d+)?)", title)
+            line = _line_str(m_title.group(1)) if m_title else None
+        return ("total", line)
+
+    if (
+        cname in {"win draw win", "1x2", "match result"}
+        or title in {"win/draw/win", "1x2", "match result"}
+        or title.startswith("win/draw/win ")
+    ):
+        return ("wdw", None)
+    if (cname == "double chance" or title == "double chance") and not has_total and not has_btts:
+        return ("dc", None)
+    if cname == "draw no bet" or title == "draw no bet":
+        return ("dnb", None)
+    if (
+        (cname == "both teams to score" or title == "both teams to score" or title.startswith("both teams to score ("))
+        and not has_result
+    ):
+        return ("btts", None)
+    if title in {"1st goal", "first goal"} or cname in {"1st goal", "first goal"}:
+        return ("fg", None)
+    if title == "last goal" or cname == "last goal":
+        return ("lg", None)
+    if "which team to score" in text:
+        return ("wts", None)
+    if title == "exact goals" or cname == "exact goals":
+        return ("exact", None)
+    if title == "correct score" or cname == "correct score":
+        return ("score", None)
+    if title == "goal range" or cname == "goal range":
+        return ("range", None)
+    if cname == "handicap wdw" or "handicap 3 way" in text:
+        eh_line: Optional[str] = None
+        if hcp_val is not None and abs(hcp_val + 1.0) < 0.01:
+            eh_line = "home0_1"
+        elif hcp_val is not None and abs(hcp_val - 1.0) < 0.01:
+            eh_line = "home1_0"
+        elif hcp_val is not None:
+            eh_line = f"h{_line_str(hcp_val)}".replace(".", "_").replace("-", "m")
+        return ("eh", eh_line)
+    return ("", None)
+
+
+def _canonical_outcome_key(
+    kind: str,
+    line: Optional[str],
+    label: str,
+    outcome_handicap: Any = None,
+    home_n: str = "",
+    away_n: str = "",
+) -> Optional[str]:
+    if not kind:
+        return None
+    lab = str(label or "").strip()
+    low = re.sub(r"\s+", " ", lab.lower()).strip()
+    norm = _norm_name(lab)
+
+    if kind == "wdw":
+        side = _side_from_label(lab, home_n, away_n)
+        return f"1x2:{side}" if side in {"home", "draw", "away"} else None
+    if kind == "dc":
+        compact = norm.replace(" ", "")
+        if compact in {"1x", "home/draw", "1/x", "1orx", "homeordraw"} or (
+            "draw" in norm
+            and (("home" in norm) or (home_n and home_n in norm) or norm.startswith("1"))
+        ):
+            return "dc:1x"
+        if compact in {"x2", "draw/away", "x/2", "xor2", "draworaway"} or (
+            "draw" in norm
+            and (("away" in norm) or (away_n and away_n in norm) or norm.startswith("2"))
+        ):
+            return "dc:x2"
+        if compact in {"12", "home/away", "1/2", "1or2", "homeoraway"} or (
+            (("home" in norm) or (home_n and home_n in norm) or norm.startswith("1"))
+            and (("away" in norm) or (away_n and away_n in norm) or norm.startswith("2"))
+        ):
+            return "dc:12"
+        return None
+    if kind == "dnb":
+        side = _side_from_label(lab, home_n, away_n)
+        return f"dnb:{side}" if side in {"home", "away"} else None
+    if kind == "btts":
+        if "yes" in norm:
+            return "btts:yes"
+        if "no" in norm:
+            return "btts:no"
+        return None
+    if kind == "total":
+        line_s = line or _line_str(outcome_handicap)
+        if not line_s:
+            return None
+        if "over" in norm:
+            return f"ou:{line_s}:over"
+        if "under" in norm:
+            return f"ou:{line_s}:under"
+        return None
+    if kind in {"cs_home", "cs_away", "wtn_home", "wtn_away"}:
+        prefix = "cs" if kind.startswith("cs") else "wtn"
+        side = "home" if kind.endswith("home") else "away"
+        yn = "yes" if "yes" in norm else ("no" if "no" in norm else None)
+        if not yn:
+            return None
+        return f"{prefix}:{side}:{yn}"
+    if kind == "combo_btts":
+        parts = re.split(r"\s*(?:&|\band\b)\s*", lab, maxsplit=1, flags=re.I)
+        if len(parts) != 2:
+            return None
+        side = _side_from_label(parts[0], home_n, away_n)
+        rhs = _norm_name(parts[1])
+        yn = "yes" if "yes" in rhs else ("no" if "no" in rhs else None)
+        if side in {"home", "draw", "away"} and yn:
+            return f"combo_btts:{side}:{yn}"
+        return None
+    if kind == "combo_ou":
+        parts = re.split(r"\s*(?:&|\band\b)\s*", lab, maxsplit=1, flags=re.I)
+        if len(parts) != 2:
+            return None
+        line_s = line or _line_str(outcome_handicap)
+        if not line_s:
+            return None
+        side = _side_from_label(parts[0], home_n, away_n)
+        rhs = _norm_name(parts[1])
+        ou = "over" if "over" in rhs else ("under" if "under" in rhs else None)
+        if side in {"home", "draw", "away"} and ou:
+            return f"combo_ou:{line_s}:{side}:{ou}"
+        return None
+    if kind in {"fg", "lg"}:
+        if norm in {"none", "no goal", "no goals"}:
+            return f"{kind}:none"
+        side = _side_from_label(lab, home_n, away_n)
+        return f"{kind}:{side}" if side in {"home", "away"} else None
+    if kind == "wts":
+        if "both" in norm:
+            return "wts:both"
+        if norm in {"none", "no goal", "no goals"}:
+            return "wts:none"
+        side = _side_from_label(re.sub(r"^only\s+", "", low), home_n, away_n)
+        return f"wts:{side}" if side in {"home", "away"} else None
+    if kind == "exact":
+        if low in {"6+", "6 +", "7+"}:
+            return "exact:6+"
+        m_goal = re.search(r"(\d+)", low)
+        if not m_goal:
+            return None
+        n = int(m_goal.group(1))
+        return "exact:6+" if n >= 6 else f"exact:{n}"
+    if kind == "score":
+        m_score = re.search(r"(\d+)\s*[:\-]\s*(\d+)", low)
+        if not m_score:
+            return None
+        return f"score:{int(m_score.group(1))}-{int(m_score.group(2))}"
+    if kind == "range":
+        m_range = re.search(r"(\d+)\s*-\s*(\d+)", low)
+        if m_range:
+            return f"range:{int(m_range.group(1))}-{int(m_range.group(2))}"
+        if low.startswith("6"):
+            return "range:6+"
+        return None
+    if kind == "eh":
+        side = _side_from_label(lab, home_n, away_n)
+        if side not in {"home", "draw", "away"} or not line:
+            return None
+        return f"eh:{line}:{side}"
+    return None
+
+
+def _canonical_to_legacy_keys(key: str) -> List[str]:
+    parts = key.split(":")
+    head = parts[0]
+    if head == "1x2" and len(parts) == 2:
+        return [parts[1]] if parts[1] in {"home", "draw", "away"} else []
+    if head == "dc" and len(parts) == 2:
+        val = {"1x": "dc_1x", "12": "dc_12", "x2": "dc_x2"}.get(parts[1])
+        return [val] if val else []
+    if head == "dnb" and len(parts) == 2:
+        return [f"dnb_{parts[1]}"] if parts[1] in {"home", "away"} else []
+    if head == "ou" and len(parts) == 3:
+        line = parts[1].replace(".", "")
+        if parts[2] in {"over", "under"}:
+            return [f"{parts[2]}{line}"]
+        return []
+    if head == "btts" and len(parts) == 2:
+        return [f"btts_{parts[1]}"] if parts[1] in {"yes", "no"} else []
+    if head in {"cs", "wtn"} and len(parts) == 3:
+        side, yn = parts[1], parts[2]
+        if yn == "yes":
+            return [f"{head}_{side}"]
+        if yn == "no":
+            return [f"{head}_{side}_no"]
+        return []
+    if head == "combo_btts" and len(parts) == 3:
+        side_code = {"home": "1", "draw": "x", "away": "2"}.get(parts[1])
+        yn_code = {"yes": "y", "no": "n"}.get(parts[2])
+        return [f"btts_{side_code}_{yn_code}"] if side_code and yn_code else []
+    if head == "combo_ou" and len(parts) == 4:
+        if parts[1] != "2.5":
+            return []
+        side_code = {"home": "1", "draw": "x", "away": "2"}.get(parts[2])
+        ou_code = {"over": "o", "under": "u"}.get(parts[3])
+        return [f"ou25_{side_code}_{ou_code}"] if side_code and ou_code else []
+    if head in {"fg", "lg", "wts"} and len(parts) == 2:
+        return [f"{head}_{parts[1]}"]
+    if head == "exact" and len(parts) == 2:
+        return [f"exact_{parts[1].replace('+', 'p')}"]
+    if head == "score" and len(parts) == 2:
+        return [f"score_{parts[1].replace('-', '_')}"]
+    if head == "range" and len(parts) == 2:
+        return [f"range_{parts[1].replace('-', '_').replace('+', 'p')}"]
+    if head == "eh" and len(parts) == 3:
+        return [f"eh_{parts[1]}_{parts[2]}"]
+    return []
+
+
+def _canonical_group(key: str) -> str:
+    parts = key.split(":")
+    head = parts[0]
+    if head in {"score", "exact", "range", "dc", "dnb", "btts", "combo_btts", "fg", "lg", "wts", "1x2"}:
+        return head
+    if head in {"ou", "combo_ou", "cs", "wtn", "eh", "ah"} and len(parts) >= 2:
+        return f"{head}:{parts[1]}"
+    return head
+
+
+def _canonical_price_map(prices: Dict[str, Any]) -> Dict[str, float]:
+    canonical: Dict[str, float] = {}
+    for k, v in (prices or {}).items():
+        if not isinstance(k, str):
+            continue
+        try:
+            f = float(v)
+        except Exception:
+            continue
+        if math.isfinite(f) and f > 1.01 and ":" in k:
+            canonical[k] = f
+
+    legacy_map = {
+        "home": "1x2:home",
+        "draw": "1x2:draw",
+        "away": "1x2:away",
+        "dc_1x": "dc:1x",
+        "dc_12": "dc:12",
+        "dc_x2": "dc:x2",
+        "dnb_home": "dnb:home",
+        "dnb_away": "dnb:away",
+        "over15": "ou:1.5:over",
+        "under15": "ou:1.5:under",
+        "over25": "ou:2.5:over",
+        "under25": "ou:2.5:under",
+        "over35": "ou:3.5:over",
+        "under35": "ou:3.5:under",
+        "btts_yes": "btts:yes",
+        "btts_no": "btts:no",
+        "cs_home": "cs:home:yes",
+        "cs_home_no": "cs:home:no",
+        "cs_away": "cs:away:yes",
+        "cs_away_no": "cs:away:no",
+        "wtn_home": "wtn:home:yes",
+        "wtn_home_no": "wtn:home:no",
+        "wtn_away": "wtn:away:yes",
+        "wtn_away_no": "wtn:away:no",
+        "btts_1_y": "combo_btts:home:yes",
+        "btts_1_n": "combo_btts:home:no",
+        "btts_x_y": "combo_btts:draw:yes",
+        "btts_x_n": "combo_btts:draw:no",
+        "btts_2_y": "combo_btts:away:yes",
+        "btts_2_n": "combo_btts:away:no",
+        "ou25_1_o": "combo_ou:2.5:home:over",
+        "ou25_1_u": "combo_ou:2.5:home:under",
+        "ou25_x_o": "combo_ou:2.5:draw:over",
+        "ou25_x_u": "combo_ou:2.5:draw:under",
+        "ou25_2_o": "combo_ou:2.5:away:over",
+        "ou25_2_u": "combo_ou:2.5:away:under",
+        "fg_home": "fg:home",
+        "fg_away": "fg:away",
+        "fg_none": "fg:none",
+        "lg_home": "lg:home",
+        "lg_away": "lg:away",
+        "lg_none": "lg:none",
+        "wts_none": "wts:none",
+        "wts_home": "wts:home",
+        "wts_away": "wts:away",
+        "wts_both": "wts:both",
+        "range_6p": "range:6+",
+        "exact_6p": "exact:6+",
+    }
+    for legacy, canon in legacy_map.items():
+        if canon in canonical or legacy not in prices:
+            continue
+        try:
+            f = float(prices.get(legacy))
+        except Exception:
+            continue
+        if math.isfinite(f) and f > 1.01:
+            canonical[canon] = f
+    for i in range(6):
+        legacy = f"exact_{i}"
+        if legacy in prices and f"exact:{i}" not in canonical:
+            try:
+                f = float(prices.get(legacy))
+            except Exception:
+                continue
+            if math.isfinite(f) and f > 1.01:
+                canonical[f"exact:{i}"] = f
+        legacy_r = f"range_{i}_{i + 1}"
+        if legacy_r in prices and f"range:{i}-{i + 1}" not in canonical:
+            try:
+                f = float(prices.get(legacy_r))
+            except Exception:
+                continue
+            if math.isfinite(f) and f > 1.01:
+                canonical[f"range:{i}-{i + 1}"] = f
+    return canonical
+
+
+def _compute_book_margins(canonical: Dict[str, float]) -> Dict[str, Optional[float]]:
+    groups: Dict[str, List[float]] = {}
+    for key, odds in canonical.items():
+        if not isinstance(odds, (int, float)) or odds <= 1.01:
+            continue
+        groups.setdefault(_canonical_group(key), []).append(float(odds))
+    margins: Dict[str, Optional[float]] = {}
+    for group, odds_list in groups.items():
+        if len(odds_list) >= 2:
+            implied = sum(1.0 / o for o in odds_list)
+            # Double Chance outcomes overlap (each base result appears in two
+            # of the three pairs), so the book sum is ~2x; normalise the margin.
+            if group == "dc":
+                implied /= 2.0
+            margin = round((implied - 1.0) * 100.0, 2)
+            # A negative overround means an outcome is missing/suspended, not
+            # a real bookmaker margin.
+            margins[group] = margin if margin >= 0 else None
+        else:
+            margins[group] = None
+    return margins
+
+
+def _attach_book_quotes_to_model_markets(
+    model_markets: Dict[str, Any],
+    prices: Dict[str, Any],
+) -> Dict[str, Any]:
+    canonical = _canonical_price_map(prices)
+    margins = _compute_book_margins(canonical)
+    if not canonical:
+        return model_markets
+
+    def _attach(quote: Any, key: str) -> None:
+        if not isinstance(quote, dict):
+            return
+        odds = canonical.get(key)
+        if not odds or odds <= 1.01:
+            return
+        quote["bookOdds"] = round(float(odds), 2)
+        quote["bookMarginPct"] = margins.get(_canonical_group(key))
+        prob = quote.get("prob")
+        try:
+            prob_f = float(prob)
+        except Exception:
+            return
+        quote["edgePct"] = round((prob_f - (1.0 / float(odds))) * 100.0, 2)
+
+    for path, key in _MODEL_QUOTE_KEY_MAP:
+        node: Any = model_markets
+        for part in path[:-1]:
+            if not isinstance(node, dict):
+                node = None
+                break
+            node = node.get(part)
+        if isinstance(node, dict):
+            _attach(node.get(path[-1]), key)
+
+    scores = model_markets.get("correctScores")
+    if isinstance(scores, list):
+        for item in scores:
+            if not isinstance(item, dict):
+                continue
+            score = str(item.get("score") or "").strip()
+            if score:
+                _attach(item, f"score:{score}")
+    return model_markets
+
+
 def _extract_market_prices(emop_item: Dict[str, Any], home_name: str = "", away_name: str = "") -> Dict[str, float]:
-    """Extract 1X2 / Double Chance / DNB / BTTS / O/U 1.5-3.5 prices from one EMOP item."""
+    """Extract full-time EMOP prices into legacy + canonical market keys."""
     markets = emop_item.get("markets") or []
     outcomes = emop_item.get("outcomes") or []
     prices = emop_item.get("prices") or []
     home_n = _norm_name(home_name)
     away_n = _norm_name(away_name)
 
-    market_by_id = {str(m.get("marketId")): m for m in markets if isinstance(m, dict)}
+    market_by_id: Dict[str, Dict[str, Any]] = {}
+    for m in markets:
+        if not isinstance(m, dict):
+            continue
+        mid = str(m.get("marketId") or m.get("Id") or "")
+        if mid:
+            market_by_id[mid] = m
     price_by_outcome = {
         str(p.get("outcomeId")): _decimal_price(p)
         for p in prices
@@ -892,64 +1527,31 @@ def _extract_market_prices(emop_item: Dict[str, Any], home_name: str = "", away_
     for o in outcomes:
         if not isinstance(o, dict):
             continue
-        mid = str(o.get("marketId") or "")
-        m = market_by_id.get(mid, {})
-        mtype = str(m.get("marketTypeCName") or m.get("name") or "")
-        mtype_l = mtype.lower()
-        name = str(o.get("name") or o.get("displayName") or "").strip().lower()
-        hcp = o.get("handicap", m.get("handicap"))
-        try:
-            hcp_f = float(hcp) if hcp is not None else None
-        except Exception:
-            hcp_f = None
+        omid = str(o.get("originalMarketId") or o.get("marketId") or "")
+        m = market_by_id.get(omid) or market_by_id.get(str(o.get("marketId") or ""), {})
+        if not m:
+            continue
+        kind, line = _market_descriptor(m, home_n, away_n)
+        if not kind:
+            continue
+        label = str(o.get("displayName") or o.get("name") or "").strip()
         price = price_by_outcome.get(str(o.get("outcomeId")))
         if price is None:
             continue
-
-        if mtype == "win-draw-win":
-            if name in {"home", "1"}:
-                result["home"] = price
-            elif name in {"draw", "x"}:
-                result["draw"] = price
-            elif name in {"away", "2"}:
-                result["away"] = price
-            else:
-                if home_n and (name == home_n or name in home_n or home_n in name):
-                    result["home"] = price
-                elif away_n and (name == away_n or name in away_n or away_n in name):
-                    result["away"] = price
-                else:
-                    result.setdefault(f"wdw::{name}", price)
-        elif mtype == "double-chance" or "double chance" in mtype_l:
-            norm_o = _norm_name(name)
-            compact = norm_o.replace(" ", "")
-            if compact in {"1x", "home/draw", "1/x"} or (("draw" in norm_o) and (("home" in norm_o) or (home_n and home_n in norm_o))):
-                result["dc_1x"] = price
-            elif compact in {"x2", "draw/away", "x/2"} or (("draw" in norm_o) and (("away" in norm_o) or (away_n and away_n in norm_o))):
-                result["dc_x2"] = price
-            elif compact in {"12", "home/away", "1/2"} or (
-                (("home" in norm_o) or (home_n and home_n in norm_o))
-                and (("away" in norm_o) or (away_n and away_n in norm_o))
-            ):
-                result["dc_12"] = price
-        elif mtype == "draw-no-bet" or "draw no bet" in mtype_l:
-            side = _match_side_token(name, home_n, away_n)
-            if side == "home":
-                result["dnb_home"] = price
-            elif side == "away":
-                result["dnb_away"] = price
-        elif mtype == "both-teams-to-score":
-            if name == "yes":
-                result["btts_yes"] = price
-            elif name == "no":
-                result["btts_no"] = price
-        elif mtype == "Total" and hcp_f is not None:
-            for target, suffix in ((1.5, "15"), (2.5, "25"), (3.5, "35")):
-                if abs(hcp_f - target) < 0.01:
-                    if name == "over":
-                        result[f"over{suffix}"] = price
-                    elif name == "under":
-                        result[f"under{suffix}"] = price
+        key = _canonical_outcome_key(
+            kind,
+            line,
+            label,
+            o.get("handicap", m.get("handicap")),
+            home_n,
+            away_n,
+        )
+        if not key:
+            continue
+        result[key] = price
+        for legacy_key in _canonical_to_legacy_keys(key):
+            if legacy_key:
+                result[legacy_key] = price
     return result
 
 
@@ -1031,6 +1633,8 @@ def _market_prices_to_odds(prices: Dict[str, float]) -> Dict[FootballMarket, flo
         "btts_no": FootballMarket.BTTS_NO,
         "cs_home": FootballMarket.HOME_CS,
         "cs_away": FootballMarket.AWAY_CS,
+        "wtn_home": FootballMarket.HOME_WTN,
+        "wtn_away": FootballMarket.AWAY_WTN,
         "btts_1_y": FootballMarket.HOME_BTTS_Y,
         "btts_1_n": FootballMarket.HOME_BTTS_N,
         "btts_x_y": FootballMarket.DRAW_BTTS_Y,
@@ -1604,8 +2208,11 @@ def _event_to_fixture_payload(
         home_advantage=fixture_model.home_advantage,
     )
     grid = score_matrix(lam_h, lam_a, rho=fixture_model.dixon_coles_rho)
-    model_markets = derived_markets(grid, lam_h, lam_a)
+    model_markets = _attach_book_quotes_to_model_markets(
+        derived_markets(grid, lam_h, lam_a), prices
+    )
 
+    book_margins = _compute_book_margins(_canonical_price_map(prices))
     market_odds = MarketOdds(prices=_market_prices_to_odds(prices), bookmaker=bookmaker)
     evaluations = evaluate_fixture(fixture_model, market_odds) if market_odds.prices else []
     edges: List[Dict[str, Any]] = []
@@ -1617,6 +2224,7 @@ def _event_to_fixture_payload(
         # Zero Kelly on unmatched/partial clubs or extreme >=18% outliers so
         # noisy estimates never recommend max-stake positions.
         safe_kelly = 0.0 if (is_unmatched or is_extreme) else ev.kelly_fraction
+        margin_group = _EDGE_MARGIN_GROUP.get(ev.market.value)
         edges.append(
             {
                 "market": ev.market.value,
@@ -1624,6 +2232,7 @@ def _event_to_fixture_payload(
                 "category": _market_category(ev.market.value),
                 "bookmaker": ev.bookmaker,
                 "book_odds": ev.book_odds,
+                "book_margin_pct": book_margins.get(margin_group) if margin_group else None,
                 "fair_odds": ev.fair_odds,
                 "fair_prob": ev.fair_prob,
                 "implied_prob": ev.implied_prob,
@@ -2947,8 +3556,72 @@ def _classify_market_category(title: str, cname: str = "") -> Tuple[str, List[st
     return primary, tags, support
 
 
-def _normalize_global_market_catalog(raw_markets: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+def _title_line(title: str) -> Optional[str]:
+    m = re.search(r"\((-?\d+(?:\.\d+)?)\)", str(title or ""))
+    return _line_str(m.group(1)) if m else None
+
+
+def _market_line_label(kind: str, line: Optional[str], title: str = "") -> Optional[str]:
+    if not line:
+        return None
+    if line == "home0_1":
+        return "Handicap 0:1"
+    if line == "home1_0":
+        return "Handicap 1:0"
+    if kind in {"total", "combo_ou"}:
+        return f"Total {line}"
+    if kind == "eh":
+        if line.startswith("h"):
+            raw = line[1:].replace("m", "-").replace("_", ".")
+            return f"Handicap {raw}"
+        return f"Handicap {line}"
+    low_title = str(title or "").lower()
+    if "handicap" in low_title:
+        return f"Handicap {line}"
+    if "total" in low_title:
+        return f"Total {line}"
+    return f"Line {line}"
+
+
+def _group_market_margin(
+    outcomes: List[Dict[str, Any]],
+    kind: str = "",
+    category: str = "",
+    title: str = "",
+) -> Optional[float]:
+    # Player props quote each runner without the complementary "No" side, so
+    # summing implied probabilities is not a bookmaker overround.
+    if category == "player_specials":
+        return None
+    odds = [float(o["odds"]) for o in outcomes if isinstance(o.get("odds"), (int, float)) and o["odds"] > 1.01]
+    if len(odds) < 2:
+        return None
+    implied = sum(1.0 / o for o in odds)
+    low_title = str(title or "").lower()
+    if "multigoal" in low_title:
+        # Multigoal intervals overlap (e.g. 1-3 and 2-3), so their implied
+        # probabilities do not form a single overround book.
+        return None
+    if kind == "dc" or "double chance" in low_title:
+        # Double Chance outcomes overlap: each base result appears twice in
+        # the quoted pairs, including when paired with another market.
+        implied /= 2.0
+    margin = round((implied - 1.0) * 100.0, 2)
+    # Missing/suspended side leaves an incomplete book; negative overround is
+    # not a real bookmaker margin.
+    if margin < 0:
+        return None
+    return margin
+
+
+def _normalize_global_market_catalog(
+    raw_markets: List[Dict[str, Any]],
+    home_name: str = "",
+    away_name: str = "",
+) -> List[Dict[str, Any]]:
     """Convert raw Global API markets into the 10-category HUD catalog."""
+    home_n = _norm_name(home_name)
+    away_n = _norm_name(away_name)
     catalog: List[Dict[str, Any]] = []
     for m in raw_markets:
         if not isinstance(m, dict):
@@ -2957,6 +3630,7 @@ def _normalize_global_market_catalog(raw_markets: List[Dict[str, Any]]) -> List[
         cname = str(m.get("MarketCName") or "").strip()
         if not title:
             continue
+        kind, desc_line = _market_descriptor(m, home_n, away_n)
         raw_outcomes = m.get("Outcomes") or []
         flat: List[Dict[str, Any]] = []
         for o in raw_outcomes:
@@ -2965,6 +3639,7 @@ def _normalize_global_market_catalog(raw_markets: List[Dict[str, Any]]) -> List[
             elif isinstance(o, dict):
                 flat.append(o)
         outcomes: List[Dict[str, Any]] = []
+        seen_canonical: set[str] = set()
         for o in flat:
             if not o.get("IsActive", True) or not o.get("IsDisplay", True):
                 continue
@@ -2974,10 +3649,27 @@ def _normalize_global_market_catalog(raw_markets: List[Dict[str, Any]]) -> List[
             label = str(o.get("BetName") or o.get("OutcomeName") or o.get("Title") or "").strip()
             if not label:
                 continue
+            canonical = (
+                _canonical_outcome_key(
+                    kind,
+                    desc_line,
+                    label,
+                    o.get("Handicap", m.get("Handicap")),
+                    home_n,
+                    away_n,
+                )
+                if kind
+                else None
+            )
+            if canonical:
+                if canonical in seen_canonical:
+                    continue
+                seen_canonical.add(canonical)
             outcomes.append({
                 "label": label,
                 "odds": round(dec, 2),
                 "impliedProb": round(1.0 / dec, 4),
+                "canonicalKey": canonical,
             })
         if not outcomes:
             continue
@@ -2990,68 +3682,193 @@ def _normalize_global_market_catalog(raw_markets: List[Dict[str, Any]]) -> List[
         catalog.append({
             "id": str(m.get("Id") or m.get("MarketId") or f"{cname}:{title}:{hcp_val}"),
             "title": title,
+            "lineLabel": _market_line_label(kind, desc_line, title) if kind else None,
             "category": primary,
             "tags": tags,
             "handicap": hcp_val,
             "modelSupport": support,
+            "marginPct": _group_market_margin(outcomes, kind, primary, title),
             "outcomes": outcomes,
         })
     return catalog
 
 
-def _normalize_emop_market_catalog(emop_item: Dict[str, Any]) -> List[Dict[str, Any]]:
-    """Convert one ZA EMOP event item into the 10-category HUD catalog."""
+def _normalize_emop_market_catalog(
+    emop_item: Dict[str, Any],
+    home_name: str = "",
+    away_name: str = "",
+) -> List[Dict[str, Any]]:
+    """Convert one ZA EMOP event item into the 10-category HUD catalog.
+
+    Includes every priced live market on the fixture: full-time model families
+    plus market-only tabs (Bookings/cards, Corners, Halves, Player Specials).
+    Markets that carry several handicap lines under one marketId (or via
+    line-specific ``originalMarketId`` records) become one entry per line,
+    canonical outcome keys are attached for exact Model Fair matching, and a
+    per-line bookmaker margin is computed whenever the quoted outcomes form a
+    complete, mutually exclusive market.
+    """
     markets = emop_item.get("markets") or []
     outcomes = emop_item.get("outcomes") or []
     prices = emop_item.get("prices") or []
+    ev = emop_item.get("event") or {}
+    if not home_name:
+        home_name = str(ev.get("homeTeam") or ev.get("homeTeamName") or "")
+    if not away_name:
+        away_name = str(ev.get("awayTeam") or ev.get("awayTeamName") or "")
+    if (not home_name or not away_name) and ev.get("name"):
+        ev_name = str(ev.get("name") or "")
+        if " vs. " in ev_name:
+            parts = [p.strip() for p in ev_name.split(" vs. ", 1)]
+            home_name = home_name or parts[0]
+            away_name = away_name or parts[1]
+        elif " vs " in ev_name:
+            parts = [p.strip() for p in ev_name.split(" vs ", 1)]
+            home_name = home_name or parts[0]
+            away_name = away_name or parts[1]
+    home_n = _norm_name(home_name)
+    away_n = _norm_name(away_name)
     price_by_outcome = {
         str(p.get("outcomeId")): _decimal_price(p)
         for p in prices
         if isinstance(p, dict) and p.get("outcomeId") is not None
     }
-    by_market: Dict[str, List[Dict[str, Any]]] = {}
-    for o in outcomes:
-        if not isinstance(o, dict):
-            continue
-        dec = price_by_outcome.get(str(o.get("outcomeId")))
-        if dec is None:
-            continue
-        mid = str(o.get("marketId") or "")
-        label = str(o.get("displayName") or o.get("name") or "").strip()
-        if not label:
-            continue
-        by_market.setdefault(mid, []).append({
-            "label": label,
-            "odds": round(dec, 2),
-            "impliedProb": round(1.0 / dec, 4),
-        })
-
-    catalog: List[Dict[str, Any]] = []
+    market_by_id: Dict[str, Dict[str, Any]] = {}
     for m in markets:
         if not isinstance(m, dict):
             continue
-        mid = str(m.get("marketId") or "")
-        m_outcomes = by_market.get(mid)
-        if not m_outcomes:
+        mid = str(m.get("marketId") or m.get("Id") or "")
+        if mid:
+            market_by_id[mid] = m
+
+    model_kinds = {
+        "wdw",
+        "dc",
+        "dnb",
+        "btts",
+        "total",
+        "fg",
+        "lg",
+        "wts",
+        "exact",
+        "score",
+        "range",
+        "eh",
+        "cs_home",
+        "cs_away",
+        "wtn_home",
+        "wtn_away",
+        "combo_btts",
+        "combo_ou",
+    }
+    groups: Dict[Tuple[str, Optional[str]], List[Dict[str, Any]]] = {}
+    kinds: Dict[Tuple[str, Optional[str]], str] = {}
+    expected_keys: Dict[Tuple[str, Optional[str]], set] = {}
+    lines_by_market: Dict[str, set] = {}
+    so_far: Dict[Tuple[str, Optional[str]], set] = {}
+
+    for o in outcomes:
+        if not isinstance(o, dict):
+            continue
+        # Line-specific records are referenced through originalMarketId on the
+        # outcome while marketId points at the squashed parent market.
+        raw_mid = str(o.get("originalMarketId") or o.get("marketId") or "")
+        mid = raw_mid if raw_mid in market_by_id else str(o.get("marketId") or "")
+        m = market_by_id.get(mid)
+        if not m:
             continue
         title = str(m.get("displayName") or m.get("name") or "").strip()
-        cname = str(m.get("marketTypeCName") or "").strip()
         if not title:
             continue
+        kind, desc_line = _market_descriptor(m, home_n, away_n)
+        o_hcp = o.get("handicap", m.get("handicap"))
+        o_line = _line_str(o_hcp)
+        m_line = _line_str(m.get("handicap"))
+        if kind in {"total", "combo_ou"}:
+            line = o_line or desc_line or (m_line if m_line not in {None, "0"} else None) or _title_line(title)
+        elif kind == "eh":
+            line = desc_line
+            if line is None and o_line not in {None, "0"}:
+                line = o_line
+        elif kind:
+            line = desc_line
+        else:
+            # Market-only families (bookings, corners, halves, player props).
+            line = _title_line(title)
+            if line is None and m_line not in {None, "0"}:
+                line = m_line
+            if line is None and o_line not in {None, "0"}:
+                line = o_line
+        label = str(o.get("displayName") or o.get("name") or "").strip()
+        if not label:
+            continue
+        canonical = (
+            _canonical_outcome_key(kind, line, label, o_hcp, home_n, away_n)
+            if kind
+            else None
+        )
+        gkey = (mid, line)
+        dedupe_key = canonical or label
+        expected_keys.setdefault(gkey, set()).add(dedupe_key)
+        dec = price_by_outcome.get(str(o.get("outcomeId")))
+        if dec is None:
+            continue
+        seen = so_far.setdefault(gkey, set())
+        if dedupe_key in seen:
+            continue
+        seen.add(dedupe_key)
+        groups.setdefault(gkey, []).append({
+            "label": label,
+            "odds": round(dec, 2),
+            "impliedProb": round(1.0 / dec, 4),
+            "canonicalKey": canonical,
+        })
+        kinds[gkey] = kind
+        lines_by_market.setdefault(mid, set()).add(line)
+
+    catalog: List[Dict[str, Any]] = []
+    for (mid, line), group_outcomes in groups.items():
+        m = market_by_id.get(mid)
+        if not m or not group_outcomes:
+            continue
+        title = str(m.get("displayName") or m.get("name") or "").strip()
+        if not title:
+            continue
+        kind = kinds.get((mid, line), "")
+        cname = str(m.get("marketTypeCName") or "").strip()
         primary, tags, support = _classify_market_category(title, cname)
-        hcp = m.get("handicap")
-        try:
-            hcp_val: Optional[float] = float(hcp) if hcp is not None else None
-        except Exception:
-            hcp_val = None
+        if kind in model_kinds:
+            support = "dixon_coles"
+        multi_line = len(lines_by_market.get(mid, set())) > 1
+        entry_id = f"{mid}:{line}" if (multi_line and line) else (mid or f"{cname}:{title}:{line}")
+        hcp_val: Optional[float] = None
+        if line is not None:
+            try:
+                hcp_val = float(line)
+            except Exception:
+                hcp_val = None
+        if hcp_val is None:
+            try:
+                raw_hcp = m.get("handicap")
+                hcp_val = float(raw_hcp) if raw_hcp is not None else None
+            except Exception:
+                hcp_val = None
+        complete_book = len(group_outcomes) >= len(expected_keys.get((mid, line), set()))
         catalog.append({
-            "id": mid or f"{cname}:{title}:{hcp_val}",
+            "id": entry_id,
+            "marketId": mid,
             "title": title,
+            "lineLabel": _market_line_label(kind, line, title),
             "category": primary,
             "tags": tags,
             "handicap": hcp_val,
             "modelSupport": support,
-            "outcomes": m_outcomes,
+            "marginPct": (
+                _group_market_margin(group_outcomes, kind, primary, title)
+                if complete_book
+                else None
+            ),
+            "outcomes": group_outcomes,
         })
     return catalog
 
@@ -3133,7 +3950,7 @@ async def fetch_event_full_markets(
                         continue
                     mid = int(m.get("Id") or m.get("MarketId") or 0)
                     hydrated.append({**m, "Outcomes": outcomes_by_market.get(mid, [])})
-                catalog = _normalize_global_market_catalog(hydrated)
+                catalog = _normalize_global_market_catalog(hydrated, home_name=home, away_name=away)
                 if catalog:
                     resp = {
                         "ok": True,
@@ -3170,7 +3987,7 @@ async def fetch_event_full_markets(
                 for item in items:
                     if not isinstance(item, dict):
                         continue
-                    catalog = _normalize_emop_market_catalog(item)
+                    catalog = _normalize_emop_market_catalog(item, home_name=home, away_name=away)
                     if catalog:
                         resp = {
                             "ok": True,

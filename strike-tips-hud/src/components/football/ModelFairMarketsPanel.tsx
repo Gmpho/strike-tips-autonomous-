@@ -27,31 +27,87 @@ function fmtFair(quote: ModelFairQuote | undefined, format: OddsFormat): string 
   return formatOdds(quote.fairOdds, format);
 }
 
+type QuoteBookFields = {
+  bookOdds?: number | null;
+  bookMarginPct?: number | null;
+  edgePct?: number | null;
+};
+
+function fmtBook(quote: QuoteBookFields | undefined, format: OddsFormat): string | null {
+  if (!quote || typeof quote.bookOdds !== 'number' || !Number.isFinite(quote.bookOdds) || quote.bookOdds <= 1) {
+    return null;
+  }
+  return formatOdds(quote.bookOdds, format);
+}
+
+function fmtMargin(quote: QuoteBookFields | undefined): string | null {
+  if (!quote || typeof quote.bookMarginPct !== 'number' || !Number.isFinite(quote.bookMarginPct)) {
+    return null;
+  }
+  return `${quote.bookMarginPct.toFixed(1)}%`;
+}
+
 const FairRow: React.FC<{
   label: string;
   quote?: ModelFairQuote;
   format: OddsFormat;
-}> = ({ label, quote, format }) => (
-  <div className="flex items-center justify-between gap-2 py-1.5 border-b border-theme/60 last:border-b-0 text-xs">
-    <span className="text-theme-secondary truncate">{label}</span>
-    <span className="tabular whitespace-nowrap shrink-0 flex items-center gap-2">
-      <span className="text-[11px] text-theme-secondary opacity-70">
-        {quote ? fmtPct(quote.prob) : '—'}
+}> = ({ label, quote, format }) => {
+  const book = fmtBook(quote, format);
+  const margin = fmtMargin(quote);
+  return (
+    <div className="flex items-center justify-between gap-2 py-1.5 border-b border-theme/60 last:border-b-0 text-xs">
+      <span className="text-theme-secondary truncate" title={label}>{label}</span>
+      <span className="tabular whitespace-nowrap shrink-0 flex items-center justify-end gap-2">
+        <span className="text-[11px] text-theme-secondary opacity-70 w-8 text-right">
+          {quote ? fmtPct(quote.prob) : '—'}
+        </span>
+        <strong className="text-theme-primary w-11 text-right">
+          {fmtFair(quote, format)}
+        </strong>
+        {book ? (
+          <span className="flex items-center justify-end gap-1 w-[98px] text-right">
+            <strong className="text-amber-300">{book}</strong>
+            {margin ? (
+              <span className="text-[10px] text-theme-secondary opacity-70">m {margin}</span>
+            ) : null}
+          </span>
+        ) : (
+          <span className="w-[98px] text-right text-[10px] text-theme-secondary opacity-55">
+            No Betway price
+          </span>
+        )}
       </span>
-      <strong className="text-theme-primary w-12 text-right">
-        {fmtFair(quote, format)}
-      </strong>
-    </span>
-  </div>
-);
+    </div>
+  );
+};
+
+const MiniBook: React.FC<{ quote?: QuoteBookFields; format: OddsFormat }> = ({
+  quote,
+  format,
+}) => {
+  const book = fmtBook(quote, format);
+  const margin = fmtMargin(quote);
+  if (!book) {
+    return (
+      <p className="text-[9px] text-theme-secondary opacity-50 whitespace-nowrap">
+        No Betway price
+      </p>
+    );
+  }
+  return (
+    <p className="text-[9px] text-amber-300/90 tabular whitespace-nowrap">
+      Book {book}{margin ? ` · ${margin}` : ''}
+    </p>
+  );
+};
 
 export const UnavailablePropsNote: React.FC<{ compact?: boolean }> = ({ compact = false }) => (
   <div className={`rounded-xl border border-theme bg-theme-secondary/60 ${compact ? 'px-3 py-2.5' : 'px-4 py-3'} text-xs text-theme-secondary leading-relaxed`}>
     <span className="font-semibold text-theme-primary">Model vs market scope:</span>{' '}
-    Live bookmaker prices for <span className="text-theme-primary">Bookings</span> (cards),{' '}
+    Live Betway prices for <span className="text-theme-primary">Bookings</span> (cards),{' '}
     <span className="text-theme-primary">Corners</span>, <span className="text-theme-primary">Halves</span>,{' '}
     <span className="text-theme-primary">Handicaps</span>, <span className="text-theme-primary">Scores</span>,{' '}
-    <span className="text-theme-primary">Combos</span>, and <span className="text-theme-primary">Player Specials</span> load on demand in <span className="text-theme-primary">Live Market Categories</span> and can be added to your Slip. Calculated Dixon-Coles fair odds evaluate full-time goals/result markets from league standings; independent model edge % is not fabricated for cards, corners, or player props without referee/corner/player-xG feeds.
+    <span className="text-theme-primary">Combos</span>, and <span className="text-theme-primary">Player Specials</span> load on demand in <span className="text-theme-primary">Live Market Categories</span>, show per-market bookmaker margin where the quoted book is complete, and can be added to your Slip. Calculated Dixon-Coles fair odds evaluate full-time goals/result markets from league standings; independent model edge % is not fabricated for cards, corners, or player props without referee/corner/player-xG feeds.
   </div>
 );
 
@@ -127,7 +183,7 @@ export const ModelFairMarketsPanel: React.FC<ModelFairMarketsPanelProps> = ({
       )}
 
       <p className="text-[11px] text-theme-secondary opacity-75">
-        Statistical fair odds derived from the Dixon-Coles score grid and league standings (not bookmaker quotes). Open Live Market Categories below for real Betway odds clickable into Slip &amp; Calc.
+        Statistical fair odds derived from the Dixon-Coles score grid and league standings (not bookmaker quotes). Each market shows the matched live Betway price and book margin beside Model Fair; unmatched markets read “No Betway price” and carry no edge. Open Live Market Categories below for full prices clickable into Slip &amp; Calc.
       </p>
 
       {/* Market Groups */}
@@ -164,6 +220,7 @@ export const ModelFairMarketsPanel: React.FC<ModelFairMarketsPanelProps> = ({
                   <p className="text-[10px] text-theme-secondary opacity-70">{band}</p>
                   <p className="text-xs font-bold text-theme-primary">{fmtFair(q, oddsFormat)}</p>
                   <p className="text-[10px] text-theme-secondary opacity-70">{fmtPct(q.prob)}</p>
+                  <MiniBook quote={q} format={oddsFormat} />
                 </div>
               );
             })}
@@ -214,6 +271,7 @@ export const ModelFairMarketsPanel: React.FC<ModelFairMarketsPanelProps> = ({
                         <p className="text-[10px] text-theme-secondary opacity-70">{g}</p>
                         <p className="text-xs font-bold text-theme-primary">{fmtFair(q, oddsFormat)}</p>
                         <p className="text-[10px] text-theme-secondary opacity-70">{q ? fmtPct(q.prob) : '—'}</p>
+                        <MiniBook quote={q} format={oddsFormat} />
                       </div>
                     );
                   })}
@@ -306,6 +364,7 @@ export const ModelFairMarketsPanel: React.FC<ModelFairMarketsPanelProps> = ({
                   {cs.fairOdds ? formatOdds(cs.fairOdds, oddsFormat) : '—'}
                 </p>
                 <p className="text-[10px] text-theme-secondary opacity-70">{fmtPct(cs.prob)}</p>
+                <MiniBook quote={cs} format={oddsFormat} />
               </div>
             ))}
           </div>

@@ -5,6 +5,7 @@ import { EventMarketsBoard } from './EventMarketsBoard';
 import { ModelFairMarketsPanel, UnavailablePropsNote } from './ModelFairMarketsPanel';
 import {
   LEAGUES,
+  formatEventMarketTitle,
   formatOdds,
   type OddsFormat,
   type SampleFixture,
@@ -44,12 +45,15 @@ function resolveFixturePick(
   marketFilter: MarketGroupFilter,
 ): ValueEdgeEntry | null {
   const edges = fixture.edges ?? [];
+  const bestMargin =
+    edges.find((e) => e.marketKey === fixture.bestMarket)?.bookMarginPct ?? null;
   if (marketFilter === 'all') {
     if (fixture.bestEdgePct > 0 && fixture.bestBookOdds > 1) {
       return {
         marketKey: fixture.bestMarket,
         category: marketGroup(fixture.bestMarket),
         bookOdds: fixture.bestBookOdds,
+        bookMarginPct: bestMargin,
         fairOdds: fixture.bestFairOdds,
         fairProb: fixture.bestFairProb,
         edgePct: fixture.bestEdgePct,
@@ -75,6 +79,7 @@ function resolveFixturePick(
       marketKey: fixture.bestMarket,
       category: marketFilter,
       bookOdds: fixture.bestBookOdds,
+      bookMarginPct: bestMargin,
       fairOdds: fixture.bestFairOdds,
       fairProb: fixture.bestFairProb,
       edgePct: fixture.bestEdgePct,
@@ -83,6 +88,10 @@ function resolveFixturePick(
     };
   }
   return null;
+}
+
+function hasBookPrice(pick: ValueEdgeEntry): boolean {
+  return Number.isFinite(pick.bookOdds) && pick.bookOdds > 1;
 }
 
 function isFlaggedPick(fixture: SampleFixture, pick: ValueEdgeEntry): boolean {
@@ -117,7 +126,7 @@ function formatShareSummary(
   const lines: string[] = [
     `${league} | ${fixture.home.name} vs ${fixture.away.name}`,
     fixture.kickoff ? `Kickoff: ${fixture.kickoff}` : '',
-    `Pick: ${pick.marketKey} | Book ${formatOdds(pick.bookOdds, oddsFormat)} vs Fair ${formatOdds(pick.fairOdds, oddsFormat)} (${Math.round(pick.fairProb * 100)}%)`,
+    `Pick: ${pick.marketKey} | Book ${formatOdds(pick.bookOdds, oddsFormat)}${typeof pick.bookMarginPct === 'number' ? ` (Mkt margin ${pick.bookMarginPct.toFixed(1)}%)` : ''} vs Fair ${formatOdds(pick.fairOdds, oddsFormat)} (${Math.round(pick.fairProb * 100)}%)`,
     `Edge: +${pick.edgePct.toFixed(1)}% | Kelly: ${pick.kellyPct.toFixed(1)}% | ${flagged ? `Status: ${flagged}` : 'Calibrated'}`,
   ];
   if (fixture.modelMeta) {
@@ -321,7 +330,7 @@ export const ValueBoardSection: React.FC<ValueBoardSectionProps> = ({
           </div>
 
           <p className="text-[11px] text-theme-secondary opacity-75">
-            Bookings (cards), Corners, and Player Specials are live Betway prices inside <span className="font-semibold text-theme-primary">Fair &amp; Markets</span> (clickable to Slip) without fake Fair odds.
+            Bookings (cards), Corners, and Player Specials are live Betway prices inside <span className="font-semibold text-theme-primary">Fair &amp; Markets</span> with per-market margins where the quoted book is complete (clickable to Slip) without fake Fair odds.
           </p>
 
           {flaggedCount > 0 && qualityFilter === 'calibrated' && (
@@ -422,7 +431,11 @@ export const ValueBoardSection: React.FC<ValueBoardSectionProps> = ({
                     <div className="grid grid-cols-4 gap-2 pt-2 border-t border-theme/70 tabular text-center items-center">
                       <div>
                         <p className="text-[10px] text-theme-secondary opacity-65">Book</p>
-                        {!locked && onToggleSelection ? (
+                        {!hasBookPrice(pick) ? (
+                          <p className="text-[10px] font-semibold text-theme-secondary opacity-70 mt-0.5">
+                            No Betway price
+                          </p>
+                        ) : !locked && onToggleSelection ? (
                           <button
                             type="button"
                             onClick={() => onToggleSelection(fixture, pick.marketKey, pick.marketKey, pick.bookOdds)}
@@ -441,6 +454,11 @@ export const ValueBoardSection: React.FC<ValueBoardSectionProps> = ({
                             {locked ? '—' : formatOdds(pick.bookOdds, oddsFormat)}
                           </p>
                         )}
+                        {hasBookPrice(pick) && typeof pick.bookMarginPct === 'number' && (
+                          <p className="text-[9px] text-theme-secondary opacity-65 mt-0.5 whitespace-nowrap">
+                            Mkt {pick.bookMarginPct.toFixed(1)}%
+                          </p>
+                        )}
                       </div>
                       <div>
                         <p className="text-[10px] text-theme-secondary opacity-65">Fair</p>
@@ -451,12 +469,16 @@ export const ValueBoardSection: React.FC<ValueBoardSectionProps> = ({
                       <div>
                         <p className="text-[10px] text-theme-secondary opacity-65">Edge</p>
                         <div className="mt-0.5 flex justify-center">
-                          <EdgeValueBadge
-                            edgePct={pick.edgePct}
-                            locked={locked}
-                            flagged={flagged}
-                            highValue={isHighValueEdge(pick, locked, flagged)}
-                          />
+                          {hasBookPrice(pick) ? (
+                            <EdgeValueBadge
+                              edgePct={pick.edgePct}
+                              locked={locked}
+                              flagged={flagged}
+                              highValue={isHighValueEdge(pick, locked, flagged)}
+                            />
+                          ) : (
+                            <span className="text-[10px] text-theme-secondary opacity-70">No price</span>
+                          )}
                         </div>
                       </div>
                       <div>
@@ -537,7 +559,7 @@ export const ValueBoardSection: React.FC<ValueBoardSectionProps> = ({
                                 onToggleSelection(
                                   fixture,
                                   `ext:${market.id}:${outcome.label}`,
-                                  `${market.title} · ${outcome.label}`,
+                                  `${formatEventMarketTitle(market)} · ${outcome.label}`,
                                   outcome.odds,
                                 );
                               }
@@ -623,7 +645,11 @@ export const ValueBoardSection: React.FC<ValueBoardSectionProps> = ({
                             {pick.marketKey}
                           </td>
                           <td className="py-3.5 px-3 text-right tabular whitespace-nowrap">
-                            {locked ? (
+                            {!hasBookPrice(pick) ? (
+                              <span className="text-xs font-semibold text-theme-secondary opacity-70">
+                                No Betway price
+                              </span>
+                            ) : locked ? (
                               <span className="text-theme-secondary opacity-50">—</span>
                             ) : onToggleSelection ? (
                               <button
@@ -642,17 +668,26 @@ export const ValueBoardSection: React.FC<ValueBoardSectionProps> = ({
                             ) : (
                               formatOdds(pick.bookOdds, oddsFormat)
                             )}
+                            {hasBookPrice(pick) && typeof pick.bookMarginPct === 'number' && (
+                              <p className="text-[10px] text-theme-secondary opacity-65 mt-0.5">
+                                Mkt {pick.bookMarginPct.toFixed(1)}%
+                              </p>
+                            )}
                           </td>
                           <td className="py-3.5 px-3 text-right tabular whitespace-nowrap">
                             {locked ? <span className="text-theme-secondary opacity-50">—</span> : formatOdds(pick.fairOdds, oddsFormat)}
                           </td>
                           <td className="py-3.5 px-3 text-right whitespace-nowrap">
-                            <EdgeValueBadge
-                              edgePct={pick.edgePct}
-                              locked={locked}
-                              flagged={flagged}
-                              highValue={isHighValueEdge(pick, locked, flagged)}
-                            />
+                            {hasBookPrice(pick) ? (
+                              <EdgeValueBadge
+                                edgePct={pick.edgePct}
+                                locked={locked}
+                                flagged={flagged}
+                                highValue={isHighValueEdge(pick, locked, flagged)}
+                              />
+                            ) : (
+                              <span className="text-[11px] text-theme-secondary opacity-70">No price</span>
+                            )}
                           </td>
                           <td className="py-3.5 px-3 text-right tabular text-theme-primary whitespace-nowrap">
                             {locked ? '—' : `${pick.kellyPct.toFixed(1)}%`}
@@ -737,7 +772,7 @@ export const ValueBoardSection: React.FC<ValueBoardSectionProps> = ({
                                         onToggleSelection(
                                           fixture,
                                           `ext:${market.id}:${outcome.label}`,
-                                          `${market.title} · ${outcome.label}`,
+                                          `${formatEventMarketTitle(market)} · ${outcome.label}`,
                                           outcome.odds,
                                         );
                                       }

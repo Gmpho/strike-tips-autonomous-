@@ -41,6 +41,8 @@ class FootballMarket(str, Enum):
     BTTS_NO = "BTTS_NO"
     HOME_CS = "HOME_CS"
     AWAY_CS = "AWAY_CS"
+    HOME_WTN = "HOME_WTN"
+    AWAY_WTN = "AWAY_WTN"
     HOME_BTTS_Y = "HOME_BTTS_Y"
     HOME_BTTS_N = "HOME_BTTS_N"
     DRAW_BTTS_Y = "DRAW_BTTS_Y"

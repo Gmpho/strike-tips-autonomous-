@@ -36,6 +36,7 @@ import {
   DEFAULT_ALERT_RULES,
   LEAGUE_ORDER,
   LEAGUES,
+  formatEventMarketTitle,
   formatOdds,
   type AlertRuleConfig,
   type CoreLeague,
@@ -167,6 +168,10 @@ function normalizeFixture(raw: any): SampleFixture | null {
         marketKey: mKey,
         category: inferEdgeCategory(mKey, e.category),
         bookOdds: Number(e.book_odds || 0),
+        bookMarginPct:
+          typeof e.book_margin_pct === 'number' && Number.isFinite(e.book_margin_pct)
+            ? Number(e.book_margin_pct)
+            : null,
         fairOdds: Number(e.fair_odds || 0),
         fairProb: Number(e.fair_prob || 0),
         edgePct: Number(e.edge_pct || 0),
@@ -263,6 +268,7 @@ function slimFixtureForCache(raw: any): any {
           market_key: e.market_key,
           category: e.category,
           book_odds: e.book_odds,
+          book_margin_pct: e.book_margin_pct,
           fair_odds: e.fair_odds,
           fair_prob: e.fair_prob,
           edge_pct: e.edge_pct,
@@ -299,6 +305,7 @@ function slimFixtureForCache(raw: any): any {
           market_key: best.market_key,
           category: best.category,
           book_odds: best.book_odds,
+          book_margin_pct: best.book_margin_pct,
           fair_odds: best.fair_odds,
           fair_prob: best.fair_prob,
           edge_pct: best.edge_pct,
@@ -955,7 +962,7 @@ export const FootballView: React.FC<FootballViewProps> = ({ onOpenStats }) => {
                                 toggleSlipSelection(
                                   fixture,
                                   `ext:${market.id}:${outcome.label}`,
-                                  `${market.title} · ${outcome.label}`,
+                                  `${formatEventMarketTitle(market)} · ${outcome.label}`,
                                   outcome.odds,
                                 )
                               }
@@ -1055,7 +1062,7 @@ export const FootballView: React.FC<FootballViewProps> = ({ onOpenStats }) => {
                                       toggleSlipSelection(
                                         fixture,
                                         `ext:${market.id}:${outcome.label}`,
-                                        `${market.title} · ${outcome.label}`,
+                                        `${formatEventMarketTitle(market)} · ${outcome.label}`,
                                         outcome.odds,
                                       )
                                     }

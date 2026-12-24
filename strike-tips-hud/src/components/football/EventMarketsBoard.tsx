@@ -3,6 +3,7 @@ import { RefreshCw, Search, X } from 'lucide-react';
 import { apiFetch } from '../../lib/api-fetch';
 import {
   MARKET_CATEGORIES,
+  formatEventMarketTitle,
   formatOdds,
   type CoreLeague,
   type EventMarketItem,
@@ -123,15 +124,26 @@ export const EventMarketsBoard: React.FC<EventMarketsBoardProps> = ({
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
-    return markets.filter((m) => {
-      if (category !== 'all') {
-        const tags = m.tags?.length ? m.tags : [m.category];
-        if (!tags.includes(category)) return false;
-      }
-      if (!q) return true;
-      if (m.title.toLowerCase().includes(q)) return true;
-      return m.outcomes.some((o) => o.label.toLowerCase().includes(q));
+    const titleOrder = new Map<string, number>();
+    markets.forEach((m, idx) => {
+      if (!titleOrder.has(m.title)) titleOrder.set(m.title, idx);
     });
+    return markets
+      .filter((m) => {
+        if (category !== 'all') {
+          const tags = m.tags?.length ? m.tags : [m.category];
+          if (!tags.includes(category)) return false;
+        }
+        if (!q) return true;
+        if (m.title.toLowerCase().includes(q)) return true;
+        if (m.lineLabel && m.lineLabel.toLowerCase().includes(q)) return true;
+        return m.outcomes.some((o) => o.label.toLowerCase().includes(q));
+      })
+      .sort((a, b) => {
+        const orderDiff = (titleOrder.get(a.title) ?? 0) - (titleOrder.get(b.title) ?? 0);
+        if (orderDiff !== 0) return orderDiff;
+        return (a.handicap ?? 0) - (b.handicap ?? 0);
+      });
   }, [markets, category, query]);
 
   const activeCategoryLabel =
@@ -149,8 +161,8 @@ export const EventMarketsBoard: React.FC<EventMarketsBoardProps> = ({
           </h4>
           <p className="text-[11px] text-theme-secondary opacity-75 mt-0.5">
             {onSelectOutcome
-              ? 'Live bookmaker odds by category · click any price to add to Slip (Bookings, Corners & Player Specials show market odds only)'
-              : 'Live bookmaker prices grouped by category (Bookings, Corners & Player Specials show market odds + implied % only)'}
+              ? 'Live Betway prices by category · bookmaker margin shown where the quoted book is complete · click any price to add to Slip'
+              : 'Live Betway prices grouped by category · bookmaker margin shown where the quoted book is complete'}
           </p>
         </div>
         <div className="flex items-center gap-1.5">
@@ -257,20 +269,25 @@ export const EventMarketsBoard: React.FC<EventMarketsBoardProps> = ({
             >
               <div className="flex items-start justify-between gap-2">
                 <p className="text-xs font-semibold text-theme-primary leading-snug">
-                  {market.title}
+                  {formatEventMarketTitle(market)}
                 </p>
                 <span
-                  className={`text-[10px] font-semibold whitespace-nowrap shrink-0 ${
+                  className={`text-[10px] font-semibold whitespace-nowrap shrink-0 flex flex-col items-end gap-0.5 ${
                     market.modelSupport === 'dixon_coles'
                       ? 'text-emerald-400'
                       : 'text-theme-secondary opacity-70'
                   }`}
                 >
-                  {market.modelSupport === 'dixon_coles' ? 'Model + Mkt' : 'Mkt Only'}
+                  <span>{market.modelSupport === 'dixon_coles' ? 'Model + Mkt' : 'Mkt Only'}</span>
+                  {typeof market.marginPct === 'number' && Number.isFinite(market.marginPct) ? (
+                    <span className="text-[9px] font-medium text-theme-secondary opacity-70 tabular">
+                      Mkt margin {market.marginPct.toFixed(1)}%
+                    </span>
+                  ) : null}
                 </span>
               </div>
               <div className="grid grid-cols-2 gap-1.5">
-                {market.outcomes.slice(0, 24).map((o, idx) => {
+                {market.outcomes.map((o, idx) => {
                   const selected = isOutcomeSelected?.(market.id, o.label) ?? false;
                   const canSelect = Boolean(onSelectOutcome) && Number.isFinite(o.odds) && o.odds > 1;
                   const cls = `rounded-lg border px-2.5 py-2 flex items-center justify-between gap-1.5 text-[11px] tabular text-left transition-colors ${
@@ -306,7 +323,7 @@ export const EventMarketsBoard: React.FC<EventMarketsBoardProps> = ({
                         type="button"
                         onClick={() => onSelectOutcome?.(market, o)}
                         aria-pressed={selected}
-                        title={`${selected ? 'Remove from' : 'Add to'} slip: ${market.title} · ${o.label}`}
+                        title={`${selected ? 'Remove from' : 'Add to'} slip: ${formatEventMarketTitle(market)} · ${o.label}`}
                         className={cls}
                       >
                         {inner}
