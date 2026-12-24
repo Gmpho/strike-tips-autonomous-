@@ -133,23 +133,16 @@ DEFAULT_LEAGUES: List[FootballLeague] = [
     FootballLeague.BUNDESLIGA,
 ]
 
-# Betway market names for EMOP (verified).
-# Exact bracketed names are required for some feeds, while combo/total names
-# are accepted unbracketed. Dynamic team markets use [Home Team]/[Away Team].
+# Betway market names for EMOP price fetch (verified minimal set).
+# Keep this small/stable: oversized or template marketNames can cause Betway
+# to reject the request (seen as empty odds on Modal egress). The full market
+# catalog is fetched separately via fetch_event_full_markets() without this
+# filter.
 EMOP_MARKET_NAMES = [
     "[Win/Draw/Win]",
     "[Both Teams To Score]",
     "[Double Chance]",
-    "[Draw No Bet]",
-    "Total Goals",
-    "[Home Team] [To Keep A Clean Sheet]",
-    "[Away Team] [To Keep A Clean Sheet]",
-    "[Home Team] [Win To Nil]",
-    "[Away Team] [Win To Nil]",
-    "1X2 & Both Teams To Score",
-    "1X2 & Total",
-    "Correct Score",
-    "Exact Goals",
+    "Total Goals",  # returns Over/Under lines including 2.5
 ]
 
 _CACHE: Dict[str, Tuple[float, Any]] = {}
@@ -1566,16 +1559,30 @@ async def fetch_za_emop_prices(
     batch_size = 20
     for i in range(0, len(event_ids), batch_size):
         batch = event_ids[i : i + batch_size]
-        params: List[Tuple[str, str]] = [("eventIds", str(eid)) for eid in batch]
+        base_params: List[Tuple[str, str]] = [("eventIds", str(eid)) for eid in batch]
+        named_params = list(base_params)
         for name in EMOP_MARKET_NAMES:
-            params.append(("marketNames", name))
-        params.extend([("countryCode", "ZA"), ("cultureCode", "en-ZA")])
+            named_params.append(("marketNames", name))
+        named_params.extend([("countryCode", "ZA"), ("cultureCode", "en-ZA")])
+        plain_params = list(base_params) + [("countryCode", "ZA"), ("cultureCode", "en-ZA")]
         url = f"{ZA_BASE}/v3/Feeds/EMOP"
+        data: Any = None
         try:
-            data = await _get_json(client, url, params=params)
+            data = await _get_json(client, url, params=named_params)
         except Exception as exc:
-            logger.warning("EMOP batch failed (%s ids): %r", len(batch), exc)
-            continue
+            logger.warning("EMOP batch failed with marketNames (%s ids): %r", len(batch), exc)
+            try:
+                data = await _get_json(client, url, params=plain_params)
+            except Exception as exc2:
+                logger.warning("EMOP batch failed without marketNames (%s ids): %r", len(batch), exc2)
+                continue
+        items = data if isinstance(data, list) else []
+        if not items:
+            try:
+                data = await _get_json(client, url, params=plain_params)
+                items = data if isinstance(data, list) else []
+            except Exception:
+                items = []
         items = data if isinstance(data, list) else []
         for item in items:
             if not isinstance(item, dict):
