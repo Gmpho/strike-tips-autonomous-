@@ -1687,6 +1687,20 @@ _CLUB_ALIASES: Dict[str, str] = {
     "chiefs": "kaizer chiefs",
     "supersport": "supersport united",
     "stellenbosch": "stellenbosch fc",
+    # Betway ZA short names -> ESPN standings names
+    "lamontville": "golden arrows",
+    "lamontville golden arrows": "golden arrows",
+    "golden arrows": "golden arrows",
+    "richards bay": "richards bay fc",
+    "sekhukhune": "sekhukhune united fc",
+    "sekhukhune united": "sekhukhune united fc",
+    "polokwane": "polokwane city fc",
+    "polokwane city": "polokwane city fc",
+    "chippa": "chippa united",
+    "ts galaxy": "ts galaxy fc",
+    "maritzburg": "durban city",
+    "maritzburg united": "durban city",
+    "cape town city": "cape town city",
 }
 
 _SHRINKAGE_PRIOR_DOMESTIC = 8.0
@@ -2260,14 +2274,59 @@ def _event_to_fixture_payload(
         return {"current": p, "previous": p, "direction": "flat", "changedAt": 0}
 
     # Team identity: reuse resolved standings rows so logos match aliased clubs too.
-    home_row = strength_meta.get("homeRow") or standings.get(_norm_name(home_name), {})
-    away_row = strength_meta.get("awayRow") or standings.get(_norm_name(away_name), {})
+    home_row = strength_meta.get("homeRow") or _resolve_standings_row(standings, home_name) or {}
+    away_row = strength_meta.get("awayRow") or _resolve_standings_row(standings, away_name) or {}
+
+    def _logo_from_standings(name: str) -> Optional[str]:
+        """Best-effort logo fallback when the primary row match has no logo."""
+        row = _resolve_standings_row(standings, name) or {}
+        logo = row.get("logo")
+        if isinstance(logo, str) and logo.strip():
+            return logo.strip()
+        norm = _norm_name(name)
+        alias = _CLUB_ALIASES.get(norm)
+        candidates = {norm}
+        if alias:
+            candidates.add(_norm_name(alias))
+        for cand in list(candidates):
+            for token in cand.split():
+                if len(token) >= 4:
+                    candidates.add(token)
+        best_logo: Optional[str] = None
+        best_score = 0.0
+        for row in standings.values():
+            row_logo = row.get("logo")
+            if not isinstance(row_logo, str) or not row_logo.strip():
+                continue
+            row_names = [
+                str(row.get("team") or ""),
+                str(row.get("team_short") or ""),
+                str(row.get("displayName") or ""),
+                str(row.get("name") or ""),
+                str(row.get("abbreviation") or ""),
+            ]
+            for rn in row_names:
+                rn_norm = _norm_name(rn)
+                if not rn_norm:
+                    continue
+                score = 0.0
+                if rn_norm in candidates or any(c and (c == rn_norm or c in rn_norm or rn_norm in c) for c in candidates):
+                    score = 0.9
+                else:
+                    score = SequenceMatcher(None, norm, rn_norm).ratio()
+                if score > best_score:
+                    best_score = score
+                    best_logo = row_logo.strip()
+        return best_logo if best_score >= 0.72 else None
 
     def team_payload(name: str, row: Dict[str, Any]) -> Dict[str, Any]:
         logo = row.get("logo")
+        if not isinstance(logo, str) or not logo.strip():
+            logo = _logo_from_standings(name)
+        code = str(row.get("abbreviation") or _team_code(name))
         return {
             "name": name,
-            "code": str(row.get("abbreviation") or _team_code(name)),
+            "code": code,
             "primaryColor": "#334155",
             "accentColor": "#94a3b8",
             "logoUrl": logo,

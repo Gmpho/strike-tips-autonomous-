@@ -1,6 +1,6 @@
-// v2.21.0 — Football audio & OS/PWA notification click routing
+// v2.22.0 — Fresh football assets + badge/logo cache bust after logo fixes.
 // (keeps offline football API cache + badge cache from v2.20.0).
-const CACHE_VERSION = 'v2.21.0';
+const CACHE_VERSION = 'v2.22.0';
 const STATIC_CACHE = `strike-static-${CACHE_VERSION}`;
 const DYNAMIC_CACHE = `strike-dynamic-${CACHE_VERSION}`;
 const IMAGE_CACHE = `strike-images-${CACHE_VERSION}`;
