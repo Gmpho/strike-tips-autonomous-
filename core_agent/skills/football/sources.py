@@ -386,10 +386,22 @@ def _minute_from_state(event: Dict[str, Any]) -> int:
     # Prefer an explicit minute value when the feed provides one.
     t = gs.get("time")
     period = str(gs.get("timePeriod") or "").lower()
-    if isinstance(t, (int, float)) and period in {"minutes", "minute", "min", "mins"}:
-        m = int(t)
-        if 0 <= m <= 130:
-            return m
+    if isinstance(t, (int, float)) and not isinstance(t, bool):
+        tf = float(t)
+        if period in {"minutes", "minute", "min", "mins"}:
+            if 0 <= tf <= 130:
+                return int(tf)
+        elif period in {"seconds", "second", "secs", "sec"}:
+            # Betway ZA labels its match clock "seconds" even though the
+            # value counts match minutes (e.g. time=51 at ESPN 51'). Accept
+            # it for the second half/extra time where elapsed wall-clock
+            # since kickoff is inflated by the 15-minute halftime break.
+            m = int(tf)
+            if m == tf:
+                if "2nd half" in state and 45 <= m <= 130:
+                    return m
+                if "extra" in state and 90 <= m <= 130:
+                    return m
     # Fallback: estimate from kickoff (avoids hardcoded fake 35/75).
     now = int(time.time())
     kickoff_ms = event.get("StartTimeMilliseconds") or event.get("expectedStartEpoch")
@@ -405,7 +417,8 @@ def _minute_from_state(event: Dict[str, Any]) -> int:
         if "extra" in state:
             return min(max(elapsed, 91), 130)
         if "2nd half" in state:
-            return min(max(elapsed, 46), 120)
+            # Standard 15-minute interval removes wall-clock halftime drift.
+            return min(max(elapsed - 15, 46), 120)
         if "half" in state and "1st" not in state:
             return 45
         if "1st half" in state:
@@ -1986,6 +1999,24 @@ def _espn_event_to_synth(event: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     score_pair: Optional[List[str]] = None
     if bucket in {"live", "finished"} and home.get("score") is not None and away.get("score") is not None:
         score_pair = [str(_safe_int(home.get("score"), 0)), str(_safe_int(away.get("score"), 0))]
+    # ESPN status carries the live match clock (displayClock e.g. "51'");
+    # preserve it so minute isn't estimated from wall-clock kickoff after
+    # the halftime break.
+    clock_minute: Optional[int] = None
+    if bucket == "live":
+        clock_match = re.match(r"(\d+)", str(status_obj.get("displayClock") or ""))
+        if clock_match:
+            clock_minute = int(clock_match.group(1))
+    state_payload: Dict[str, Any] = {
+        "score": score_pair,
+        "state": live_state,
+        "comments": "Ended" if bucket == "finished" else (
+            "Postponed" if bucket == "postponed" else "NotStarted"
+        ),
+    }
+    if clock_minute is not None and 0 <= clock_minute <= 130:
+        state_payload["time"] = clock_minute
+        state_payload["timePeriod"] = "minutes"
     return {
         "eventId": str(event.get("id") or ""),
         "homeTeam": home_name,
@@ -1993,13 +2024,7 @@ def _espn_event_to_synth(event: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         "expectedStartEpoch": epoch,
         "isFinished": bucket == "finished",
         "isLive": bucket == "live",
-        "gameStateTimeScore": {
-            "score": score_pair,
-            "state": live_state,
-            "comments": "Ended" if bucket == "finished" else (
-                "Postponed" if bucket == "postponed" else "NotStarted"
-            ),
-        },
+        "gameStateTimeScore": state_payload,
     }
 
 

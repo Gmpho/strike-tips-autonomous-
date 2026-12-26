@@ -7,6 +7,7 @@ by both Betway ZA and Betway Global, leaving the HUD with zero fixtures.
 from __future__ import annotations
 
 import base64
+import time
 import unittest
 from unittest.mock import patch
 
@@ -500,6 +501,50 @@ class TestFootballSourceFallbacks(unittest.IsolatedAsyncioTestCase):
         ht["competitions"][0]["status"]["period"] = 1
         mapped_ht = sources._espn_event_to_synth(ht)
         self.assertEqual(mapped_ht["gameStateTimeScore"]["state"], "halftime")
+
+    def test_live_minute_uses_feed_match_clock_not_wall_clock(self) -> None:
+        """Betway ZA's 'seconds' clock carries the match minute (e.g. 52')."""
+        event = {
+            "eventId": "72221532",
+            "expectedStartEpoch": int(time.time()) - 68 * 60,
+            "isLive": True,
+            "gameStateTimeScore": {
+                "state": "2nd half",
+                "time": 52,
+                "timePeriod": "seconds",
+            },
+        }
+        self.assertEqual(sources._minute_from_state(event), 52)
+
+    def test_second_half_fallback_discounts_halftime_break(self) -> None:
+        event = {
+            "eventId": "72221532",
+            "expectedStartEpoch": int(time.time()) - 68 * 60,
+            "isLive": True,
+            "gameStateTimeScore": {"state": "2nd half"},
+        }
+        minute = sources._minute_from_state(event)
+        self.assertGreaterEqual(minute, 52)
+        self.assertLessEqual(minute, 54)
+
+    def test_espn_live_clock_is_preserved_in_synth_state(self) -> None:
+        ev = _espn_event(
+            "401878732",
+            "Newcastle United",
+            "Manchester City",
+            status_name="STATUS_IN_PROGRESS",
+            status_state="in",
+        )
+        status = ev["competitions"][0]["status"]
+        status["period"] = 2
+        status["displayClock"] = "51'"
+        synth = sources._espn_event_to_synth(ev)
+        self.assertIsNotNone(synth)
+        gs = synth["gameStateTimeScore"]
+        self.assertEqual(gs["state"], "2nd half")
+        self.assertEqual(gs["time"], 51)
+        self.assertEqual(gs["timePeriod"], "minutes")
+        self.assertEqual(sources._minute_from_state(synth), 51)
 
     def test_espn_result_returns_none_for_missing_stats(self) -> None:
         ev = _espn_event(
