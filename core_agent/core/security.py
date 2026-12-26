@@ -28,6 +28,7 @@ SAFE_PATHS = {
     "/api/monitoring/stream",
     "/api/monitoring/snapshot-hash",
     "/api/monitoring/snapshot",
+    "/api/monitoring/side-feeds",
     "/v1/health",
     # OpenAI-compatible clients probe GET /v1/models before their first chat
     # call. It returns a static 6-line catalogue (no inference, no cost), and

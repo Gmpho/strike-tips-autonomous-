@@ -312,6 +312,43 @@ async def get_snapshot_hash(request: Request):
     return result
 
 
+def _side_feeds_payload() -> dict:
+    """Bundle the slow-moving ATR side feeds shared by the snapshot and the
+    standalone hydration endpoint (movers, predictor, results).
+
+    Kept separate so a HUD that renders its racecard from the Worker KV card
+    can still hydrate these three feeds without downloading the ~1.2 MB
+    racecard copy from Modal.
+    """
+    try:
+        from core_agent.core import market_events
+
+        # Our own snapshot diffs are primary; ATR's page is a tagged
+        # fallback carrying its age, not the primary feed it used to be.
+        movers = market_events.movers_for_hud(
+            60, atr_blob=_read_json_file(ATR_MOVERS_PATH)
+        )
+    except Exception:
+        movers = _read_json_file(ATR_MOVERS_PATH)
+    return {
+        "movers": movers,
+        "predictor": _read_json_file(ATR_PREDICTOR_PATH),
+        "results": _merge_results_with_confirmed(
+            _read_json_file(ATR_RESULTS_PATH)
+        ),
+    }
+
+
+@router.get("/monitoring/side-feeds")
+async def get_side_feeds():
+    """Movers, predictor and results without the racecard payload.
+
+    Keyless read (see SAFE_PATHS) because the HUD loads it direct from the
+    Modal origin alongside the Worker racecard snapshot.
+    """
+    return _side_feeds_payload()
+
+
 @router.get("/monitoring/snapshot")
 async def get_monitoring_snapshot(request: Request):
     """Get latest zero-hallucination snapshot from in-memory cache with hash for differential sync"""
@@ -365,20 +402,7 @@ async def get_monitoring_snapshot(request: Request):
 
     # Bundle the slow-moving side feeds so one poll replaces the SSE fan-out
     # (retiring SSE eliminates 24/7 billed executions per open tab).
-    try:
-        from core_agent.core import market_events
-
-        # Our own snapshot diffs are primary; ATR's page is a tagged
-        # fallback carrying its age, not the primary feed it used to be.
-        result["movers"] = market_events.movers_for_hud(
-            60, atr_blob=_read_json_file(ATR_MOVERS_PATH)
-        )
-    except Exception:
-        result["movers"] = _read_json_file(ATR_MOVERS_PATH)
-    result["predictor"] = _read_json_file(ATR_PREDICTOR_PATH)
-    result["results"] = _merge_results_with_confirmed(
-        _read_json_file(ATR_RESULTS_PATH)
-    )
+    result.update(_side_feeds_payload())
     # News: serve from in-memory cache (refreshed every 15s by
     # news_mtime_refresh_loop) — avoids a disk read per snapshot poll.
     try:

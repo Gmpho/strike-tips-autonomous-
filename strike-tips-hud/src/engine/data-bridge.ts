@@ -186,21 +186,24 @@ export class DataBridge {
         feedError: typeof data.fetch_error === 'string' && data.fetch_error ? data.fetch_error : null,
         feedStaleSince: feedDown ? this.staleSinceMs : null,
       };
-      const unwrap = (v: unknown): unknown => {
+      const unwrap = (v: unknown): unknown[] | null => {
         // Bundle files wrap arrays ({movers: [...], timestamp}); SSE used to
         // send bare arrays. Accept both shapes.
         if (Array.isArray(v)) return v;
         if (v && typeof v === 'object') {
           const o = v as Record<string, unknown>;
           for (const k of ['movers', 'predictions', 'results', 'items', 'events']) {
-            if (Array.isArray(o[k])) return o[k];
+            if (Array.isArray(o[k])) return o[k] as unknown[];
           }
         }
-        return v;
+        return null;
       };
-      if (data.movers !== undefined && data.movers !== null) patch.marketMovers = unwrap(data.movers);
-      if (data.predictor !== undefined && data.predictor !== null) patch.predictions = unwrap(data.predictor);
-      if (data.results !== undefined && data.results !== null) patch.results = unwrap(data.results);
+      const movers = unwrap(data.movers);
+      if (movers) patch.marketMovers = movers;
+      const predictions = unwrap(data.predictor);
+      if (predictions) patch.predictions = predictions;
+      const results = unwrap(data.results);
+      if (results) patch.results = results;
       const newsItems = Array.isArray(data.news) ? data.news : data.news?.items;
       if (Array.isArray(newsItems) && newsItems.length > 0) patch.news = newsItems;
       if (Array.isArray(data.telemetry)) this.mergeTelemetry(data.telemetry);
@@ -219,11 +222,50 @@ export class DataBridge {
     hudStore.updateState({ telemetry: merged });
   }
 
-  /** One-shot REST hydration for news + telemetry on startup. */
+  /** One-shot REST hydration for news, telemetry and side feeds on startup. */
   private async hydrateFeeds() {
-    // Run news + telemetry hydration in parallel — the sequential await here
-    // delayed telemetry by however long the (slow) news fetch took.
-    await Promise.all([this.hydrateNews(), this.hydrateTelemetry()]);
+    // Run feed hydration in parallel — the sequential await here delayed
+    // telemetry by however long the (slow) news fetch took.
+    await Promise.all([
+      this.hydrateNews(),
+      this.hydrateTelemetry(),
+      this.hydrateSideFeeds(),
+    ]);
+  }
+
+  /** Hydrate movers/predictor/results independently of the racecard snapshot.
+   *
+   * The Worker KV card only carries races, and the hash-first sync prefers it
+   * for freshness. That left marketMovers/predictions/results permanently
+   * empty in the HUD (the views read the store and never fetch themselves).
+   * This tiny Modal endpoint bundles just those three feeds.
+   */
+  private async hydrateSideFeeds() {
+    try {
+      const res = await apiFetch('/api/monitoring/side-feeds');
+      if (!res.ok) return;
+      const data = await res.json();
+      const extract = (v: unknown): unknown[] | null => {
+        if (Array.isArray(v)) return v;
+        if (v && typeof v === 'object') {
+          const o = v as Record<string, unknown>;
+          for (const k of ['movers', 'predictions', 'results', 'items', 'events']) {
+            if (Array.isArray(o[k])) return o[k] as unknown[];
+          }
+        }
+        return null;
+      };
+      const patch: Record<string, unknown> = {};
+      const movers = extract(data?.movers);
+      if (movers) patch.marketMovers = movers;
+      const predictions = extract(data?.predictor);
+      if (predictions) patch.predictions = predictions;
+      const results = extract(data?.results);
+      if (results) patch.results = results;
+      if (Object.keys(patch).length > 0) hudStore.updateState(patch);
+    } catch {
+      // Side feeds are non-blocking; the next slow tick retries.
+    }
   }
 
   private async hydrateTelemetry() {
@@ -468,10 +510,14 @@ export class DataBridge {
       return;
     }
     try {
-      // Decoupled feeds (Sep-2026): telemetry + news do NOT change the race
+      // Decoupled feeds (Sep-2026): telemetry + news + Side feeds do NOT change the race
       // snapshot hash, so gating them on syncSnapshot left LiveOps/news
       // frozen for hours. Refresh ungated every slow tick (tiny payloads).
-      await Promise.allSettled([this.hydrateTelemetry(), this.refreshNews()]);
+      await Promise.allSettled([
+        this.hydrateTelemetry(),
+        this.refreshNews(),
+        this.hydrateSideFeeds(),
+      ]);
       const activeView = typeof localStorage !== 'undefined' ? localStorage.getItem('strike_active_view') : 'dashboard';
 
       const needStats = ['analytics', 'bankroll'].includes(activeView || '');
