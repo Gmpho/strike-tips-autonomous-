@@ -72,6 +72,11 @@ secrets = [modal.Secret.from_name("strike-tips-secrets"), modal.Secret.from_name
     image=image,
     secrets=secrets,
     volumes=VOLUMES,
+    # Football's Betway ZA feeds (feeds-za2.betwayafrica.com) WAF-block Modal's
+    # default cloud egress with HTTP 403. The broad Africa region reaches the
+    # ZA feed (directly and through the CF Worker), keeping live market boards
+    # working even on a cold cache.
+    region="af",
     memory=256,
     timeout=3600,
     env={"OLLAMA_HOST": os.getenv("OLLAMA_HOST", "https://gmpho--strike-tips-ollama-cloud-ollama.modal.run"),
