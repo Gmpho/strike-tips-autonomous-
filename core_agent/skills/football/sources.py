@@ -42,6 +42,7 @@ from core_agent.skills.football.poisson import (
     derived_markets,
     evaluate_fixture,
     expected_goals,
+    remaining_time_score_matrix,
     score_matrix,
 )
 
@@ -2280,7 +2281,15 @@ def _event_to_fixture_payload(
         league_avg_goals=fixture_model.league_avg_goals,
         home_advantage=fixture_model.home_advantage,
     )
-    grid = score_matrix(lam_h, lam_a, rho=fixture_model.dixon_coles_rho)
+    grid = remaining_time_score_matrix(
+        lam_h,
+        lam_a,
+        minute=fixture_model.minute,
+        home_score=fixture_model.home_score,
+        away_score=fixture_model.away_score,
+        is_live=fixture_model.is_live,
+        rho=fixture_model.dixon_coles_rho,
+    )
     model_markets = _attach_book_quotes_to_model_markets(
         derived_markets(grid, lam_h, lam_a), prices
     )
@@ -2429,6 +2438,7 @@ def _event_to_fixture_payload(
             "awayPlayed": strength_meta["awayPlayed"],
             "outlierFlag": outlier_flag,
             "qualityNote": quality_note,
+            "isLiveConditioned": status == "live",
         },
         "modelMarkets": model_markets,
         "source": source,
@@ -2937,30 +2947,64 @@ def _normalize_match_center(summary: Dict[str, Any], league: FootballLeague, hom
             events.append(mapped)
     events.sort(key=lambda e: (int(e.get("minute") or 0), str(e.get("id") or "")))
 
-    # H2H / recent meetings (best-effort; ESPN varies)
+    # H2H / recent meetings (best-effort; ESPN varies between seasonseries and headToHead)
     recent: List[Dict[str, Any]] = []
-    seasonseries = summary.get("seasonseries") or []
-    for s in seasonseries:
+    seen_h2h: set[tuple[str, str, str]] = set()
+
+    def _append_h2h_event(ev_obj: Dict[str, Any], default_comp: str) -> None:
+        if not isinstance(ev_obj, dict):
+            return
+        comps2 = (ev_obj.get("competitions") or [{}])[0]
+        competitors = comps2.get("competitors") or []
+        h = a = ""
+        hs_val: Optional[int] = None
+        as_val: Optional[int] = None
+        for c in competitors:
+            nm = str((c.get("team") or {}).get("displayName") or (c.get("team") or {}).get("name") or "")
+            sc_int = _extract_espn_score(c.get("score"))
+            if c.get("homeAway") == "home":
+                h, hs_val = nm, sc_int
+            else:
+                a, as_val = nm, sc_int
+        if not (h and a):
+            return
+        dt = str(ev_obj.get("date") or "")[:10]
+        key = (dt, _norm_name(h), _norm_name(a))
+        if key in seen_h2h:
+            return
+        seen_h2h.add(key)
+        league_obj = ev_obj.get("league") or {}
+        comp_name = str(league_obj.get("abbreviation") or league_obj.get("name") or default_comp)
+        recent.append({
+            "date": dt,
+            "competition": comp_name,
+            "home": h,
+            "away": a,
+            "score": f"{hs_val}-{as_val}" if hs_val is not None and as_val is not None else "-",
+        })
+
+    for s in (summary.get("seasonseries") or []):
+        if not isinstance(s, dict):
+            continue
+        comp_label = str(s.get("summary") or s.get("name") or league.value)
         for e in (s.get("events") or []):
-            comps2 = (e.get("competitions") or [{}])[0]
-            competitors = comps2.get("competitors") or []
-            h = a = hs = as_ = ""
-            for c in competitors:
-                nm = str((c.get("team") or {}).get("displayName") or "")
-                sc = str(c.get("score") or "")
-                if c.get("homeAway") == "home":
-                    h, hs = nm, sc
-                else:
-                    a, as_ = nm, sc
-            if h and a:
-                recent.append({
-                    "date": str(e.get("date") or "")[:10],
-                    "competition": str((s.get("summary") or s.get("name") or league.value)),
-                    "home": h,
-                    "away": a,
-                    "score": f"{hs}-{as_}" if hs != "" and as_ != "" else "-",
-                })
-    # fallback: lastFiveGames structure not normalized into pair meetings; keep empty/honest
+            _append_h2h_event(e, comp_label)
+
+    raw_h2h = summary.get("headToHead")
+    if isinstance(raw_h2h, dict):
+        h2h_items = raw_h2h.get("events") or raw_h2h.get("games") or []
+        for e in h2h_items:
+            _append_h2h_event(e, league.value)
+    elif isinstance(raw_h2h, list):
+        for item in raw_h2h:
+            if isinstance(item, dict) and ("events" in item or "games" in item):
+                comp_label = str(item.get("summary") or item.get("name") or league.value)
+                for e in (item.get("events") or item.get("games") or []):
+                    _append_h2h_event(e, comp_label)
+            else:
+                _append_h2h_event(item, league.value)
+
+    recent.sort(key=lambda r: r.get("date") or "", reverse=True)
 
     game_info = summary.get("gameInfo") or {}
     venue = (game_info.get("venue") or {}).get("fullName") or ""
@@ -3035,7 +3079,44 @@ async def fetch_match_center(
         if not espn_event_id:
             return {"ok": False, "source": "espn_summary", "error": "Match not found in ESPN feed for this fixture."}
         summary = await fetch_espn_summary(client, league, espn_event_id)
-        return _normalize_match_center(summary, league, home, away)
+        mc = _normalize_match_center(summary, league, home, away)
+
+        if not (mc.get("h2h") or {}).get("recent"):
+            header_comp = (((summary.get("header") or {}).get("competitions") or [{}])[0])
+            home_id = away_id = ""
+            for c in (header_comp.get("competitors") or []):
+                tid = str((c.get("team") or {}).get("id") or c.get("id") or "").strip()
+                if c.get("homeAway") == "home":
+                    home_id = tid
+                elif c.get("homeAway") == "away":
+                    away_id = tid
+            if home_id and away_id:
+                h_res, a_res = await asyncio.gather(
+                    fetch_espn_team_schedule(client, league, home_id, home),
+                    fetch_espn_team_schedule(client, league, away_id, away),
+                    return_exceptions=True,
+                )
+                h_matches = h_res if isinstance(h_res, list) else []
+                a_matches = a_res if isinstance(a_res, list) else []
+                h2h = _extract_h2h_from_schedules(h_matches, a_matches, home, away)
+                if not h2h.get("recent"):
+                    year_match = re.match(r"^(\d{4})", str(kickoff_iso or ""))
+                    base_year = int(year_match.group(1)) if year_match else datetime.now(timezone.utc).year
+                    prior_season = base_year - 1
+                    hp_res, ap_res = await asyncio.gather(
+                        fetch_espn_team_schedule(client, league, home_id, home, season=prior_season),
+                        fetch_espn_team_schedule(client, league, away_id, away, season=prior_season),
+                        return_exceptions=True,
+                    )
+                    h_prev = hp_res if isinstance(hp_res, list) else []
+                    a_prev = ap_res if isinstance(ap_res, list) else []
+                    h2h = _extract_h2h_from_schedules(
+                        [*h_matches, *h_prev], [*a_matches, *a_prev], home, away
+                    )
+                if h2h.get("recent"):
+                    mc["h2h"] = h2h
+
+        return mc
 
 
 async def fetch_recent_results(
@@ -3337,6 +3418,7 @@ async def fetch_espn_team_schedule(
     league: FootballLeague,
     team_id: str,
     team_name: str,
+    season: Optional[int] = None,
 ) -> List[Dict[str, Any]]:
     """Fetch and cache completed chronological results for a single ESPN club."""
     cfg = LEAGUE_CONFIG[league]
@@ -3344,13 +3426,21 @@ async def fetch_espn_team_schedule(
     clean_id = str(team_id or "").strip()
     if not clean_id:
         return []
-    cache_key = f"team_schedule:{slug}:{clean_id}"
+    cache_key = (
+        f"team_schedule:{slug}:{clean_id}:{season}"
+        if season is not None
+        else f"team_schedule:{slug}:{clean_id}"
+    )
     cached = _cache_get(cache_key, ttl=_TEAM_SCHEDULE_TTL_SECONDS)
     if cached is not None:
         return cached
     url = f"{ESPN_BASE}/site/v2/sports/soccer/{slug}/teams/{clean_id}/schedule"
     try:
-        data = await _get_json(client, url)
+        data = (
+            await _get_json(client, url, params={"season": season})
+            if season is not None
+            else await _get_json(client, url)
+        )
     except Exception as exc:
         logger.warning("ESPN team schedule failed for %s/%s: %r", slug, clean_id, exc)
         _cache_set(cache_key, [])

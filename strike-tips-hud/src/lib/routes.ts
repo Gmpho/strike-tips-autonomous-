@@ -27,6 +27,7 @@ export const VALID_VIEWS = [
   'analytics', 'logs', 'settings', 'healing', 'vitals', 'dreaming', 'news',
   'telemetry', 'market-movers', 'predictor', 'results', 'simulator',
   'leaderboard', 'picks', 'profile', 'pdf-picks', 'football', 'football-stats',
+  'autonomous-bots',
   ...LEGAL_VIEWS,
 ];
 
@@ -41,6 +42,8 @@ export const PATH_ALIASES: Record<string, string> = {
   // The surface shipped as "Closer Box" for a few days during beta. Anyone who
   // bookmarked it keeps working; the label users see is "PDF Picks".
   'closer-box': 'pdf-picks',
+  // The copy bots moved out of AI Agents into Paid Features.
+  'autonomous': 'autonomous-bots',
 };
 
 /**

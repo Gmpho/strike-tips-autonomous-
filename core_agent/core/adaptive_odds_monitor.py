@@ -656,6 +656,17 @@ def _norm_course(c: str) -> str:
     return _normalise(n)
 
 
+def _sast_today_str() -> str:
+    """Return today's date in SAST (Africa/Johannesburg), not container UTC."""
+    try:
+        from zoneinfo import ZoneInfo
+
+        return datetime.now(ZoneInfo("Africa/Johannesburg")).strftime("%Y-%m-%d")
+    except Exception:
+        # Fallback: preserve previous behavior if tzdata/ZoneInfo unavailable.
+        return datetime.now().strftime("%Y-%m-%d")
+
+
 def _merge_ro_into(betway_state: dict, ro_snapshot: dict):
     """Inject racing-odds.com data into matching Betway events/runners.
 
@@ -679,7 +690,7 @@ def _merge_ro_into(betway_state: dict, ro_snapshot: dict):
             "original_horses": {_normalise(r["name"]): r["name"] for r in e.get("runners", [])},
         }
 
-    today_str = datetime.now().strftime("%Y-%m-%d")
+    today_str = _sast_today_str()
     # Also try yesterday / tomorrow for date-offset matching
     date_candidates = [today_str]
     try:
@@ -1558,7 +1569,7 @@ def _stamp_race_days(state: dict, days: dict) -> dict:
 
 def _merge_daily_scan_into(state: dict):
     """Merge today's daily scan value bets, favorites, and outsiders into active events."""
-    today_str = datetime.now().strftime("%Y-%m-%d")
+    today_str = _sast_today_str()
     daily_scan_file = os.path.join(str(DATA_DIR), f"daily_scan_{today_str}.json")
 
     scan_data = {}
@@ -2863,7 +2874,7 @@ class AdaptiveOddsMonitor:
     async def run_single_cycle(self):
         """Execute ONE odds sync cycle — for Modal scheduled cron (no infinite loop)."""
         try:
-            today_str = datetime.now().strftime("%Y-%m-%d")
+            today_str = _sast_today_str()
             # Stall detection: if the previous snapshot is older than
             # MONITOR_STALL_SECS the cron has been missing cycles — record it
             # in the healing log (internal only, no Telegram).
@@ -3055,7 +3066,7 @@ class AdaptiveOddsMonitor:
         while self.monitoring_active:
             self._atr_cycle += 1
             try:
-                today_str = datetime.now().strftime("%Y-%m-%d")
+                today_str = _sast_today_str()
                 # 1. Fetch Betway + Racing-Odds in parallel
                 bw_task = asyncio.create_task(self.betway.get_snapshot_format())
                 ro_task = asyncio.create_task(self.racing_odds.get_snapshot_format(target_date=today_str))

@@ -3,7 +3,7 @@ import {
   LayoutDashboard, BrainCircuit, Wallet, Settings, Terminal, 
   BarChart2, BarChart3, ShieldCheck, Activity, Sparkles, ChevronLeft, ChevronRight,
   TrendingUp, Flag, Ticket, Newspaper, Radar, Radio, Zap, Trophy, Target,
-  User, FileText, CircleDot
+  User, FileText, CircleDot, Bot
 } from 'lucide-react';
 import { AgentStatus } from './AgentStatus';
 import { useSupabaseSession } from '../../hooks/useSupabaseSession';
@@ -111,6 +111,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
     ? [
         { icon: CircleDot, label: 'Football', id: 'football' },
         { icon: BarChart2, label: 'Football Stats', id: 'football-stats' },
+        { icon: Bot, label: 'Autonomous Bots', id: 'autonomous-bots' },
       ]
     : [];
 

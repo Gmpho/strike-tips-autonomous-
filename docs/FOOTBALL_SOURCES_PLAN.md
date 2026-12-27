@@ -1,6 +1,16 @@
 # Plan: Football Data Sources & Ingestion Architecture (SA Racing Style)
 
-Status: **Planning / Local Probe Verification** (implementation deferred until user completes local source tests and confirms endpoints).
+Status: **Live (implemented Dec 2026)**. This document keeps the original probe notes as historical evidence and records the live source architecture now serving `/api/football/*`.
+
+## Live implementation status (Dec 2026)
+
+- **Backend routes mounted:** `core_agent/routes/football.py` is mounted in `core_agent/api_pkg/__init__.py`; `/api/football/*` is allowlisted in `core_agent/core/security.py` because routes enforce their own auth.
+- **Live endpoints:** `GET /api/football/fixtures|results|standings|match-center|event-markets|team-form|free-pick|entitlement`, `POST /api/football/evaluate|alerts/check|webhooks/paystack`, plus `GET/POST /api/football/agents/*` (`feed`, `copy`, `run`).
+- **Primary source chain:** Betway ZA feeds (`feeds-za2.betwayafrica.com`) proxied via Worker `GET /api/fetch-football-feed?u=<base64url>` and cached in D1 (`football_za_cache`, `football_za_emop`) by `cloudflare_mcp_edge/src/football-za.ts`; Betway Global (`/gb/api/sports/content/*`) fallback for real prices; ESPN public APIs for standings/results/match center/team form and fixture fallback. Overlapping rows keep bookmaker prices; unpriced rows keep honest `null`.
+- **HUD:** `/football` (Today/Value/Alerts), `/football-stats` (Enhanced Stats + live alert controls), `/autonomous-bots` (copy agents + multis) are live Paid Features surfaces (`isBetaEnabled('football')` UI gate only).
+- **Model:** Dixon-Coles Poisson + Half-Kelly, edge emitted only at `>=5%`, hard-capped at 5% bankroll (`core_agent/skills/football/poisson.py`).
+- **Alerts:** browser-side goal/odds-shift detection using the same StrikeTips chime; 90s stats watcher only when an alert toggle is enabled and tab is visible.
+- **Still deferred / not claimed:** SofaScore ingestion (cloud Varnish 403), SoccerShop catalog discovery, Paystack real-key webhook delivery verification, automatic Betway bet placement, verified half-time/referee data sources.
 
 ---
 

@@ -34,6 +34,7 @@ from core_agent.skills.football.poisson import (
     evaluate_market_edge,
     expected_goals,
     market_probabilities,
+    remaining_time_score_matrix,
     score_matrix,
 )
 
@@ -319,6 +320,193 @@ class TestEntitlementsAndPaystack(unittest.TestCase):
         sb_err = _FakeSupabase(boom=RuntimeError("db down"))
         self.assertFalse(has_active_entitlement("u1", "football", client=sb_err))
         self.assertFalse(has_active_entitlement("", "football", client=sb_ok))
+
+
+class TestLiveConditioningAndH2HFallback(unittest.IsolatedAsyncioTestCase):
+    def test_remaining_time_score_matrix_1_2_ht_locks_totals(self) -> None:
+        matrix = remaining_time_score_matrix(
+            1.6, 1.2, minute=45, home_score=1, away_score=2, is_live=True
+        )
+        self.assertAlmostEqual(sum(sum(row) for row in matrix), 1.0, places=6)
+
+        probs = market_probabilities(matrix)
+        self.assertAlmostEqual(probs[FootballMarket.OVER_15], 1.0, places=6)
+        self.assertAlmostEqual(probs[FootballMarket.OVER_25], 1.0, places=6)
+
+        # Home trails by 1 goal, so home remaining rate gets +10% boost.
+        tau_rem = (90 - 45) / 90.0
+        rem = score_matrix(1.6 * tau_rem * 1.10, 1.2 * tau_rem)
+        self.assertAlmostEqual(probs[FootballMarket.OVER_35], 1.0 - rem[0][0], places=6)
+
+        # Pre-match falls back to standard score_matrix.
+        pre_matrix = remaining_time_score_matrix(
+            1.6, 1.2, minute=0, home_score=0, away_score=0, is_live=False
+        )
+        self.assertEqual(pre_matrix, score_matrix(1.6, 1.2))
+
+    def test_remaining_time_score_matrix_live_missing_minute_conditions_nonzero_score(self) -> None:
+        matrix = remaining_time_score_matrix(
+            1.6, 1.2, minute=0, home_score=1, away_score=2, is_live=True
+        )
+        self.assertAlmostEqual(sum(sum(row) for row in matrix), 1.0, places=6)
+
+        probs = market_probabilities(matrix)
+        self.assertAlmostEqual(probs[FootballMarket.OVER_15], 1.0, places=6)
+        self.assertAlmostEqual(probs[FootballMarket.OVER_25], 1.0, places=6)
+
+        pre = market_probabilities(
+            remaining_time_score_matrix(1.6, 1.2, minute=0, home_score=0, away_score=0, is_live=False)
+        )
+        self.assertNotAlmostEqual(probs[FootballMarket.HOME_WIN], pre[FootballMarket.HOME_WIN], places=6)
+
+        # 0-0 live with unknown minute keeps pre-match full-time distribution.
+        kickoff_unknown = remaining_time_score_matrix(
+            1.6, 1.2, minute=0, home_score=0, away_score=0, is_live=True
+        )
+        self.assertEqual(kickoff_unknown, score_matrix(1.6, 1.2))
+
+    def test_evaluate_fixture_uses_live_conditioning(self) -> None:
+        live = _sample_fixture(is_live=True, minute=45, home_score=1, away_score=2)
+        odds = MarketOdds(
+            prices={
+                FootballMarket.OVER_25: 1.50,
+                FootballMarket.HOME_WIN: 4.50,
+            }
+        )
+        evals = {e.market: e for e in evaluate_fixture(live, odds)}
+        self.assertGreaterEqual(evals[FootballMarket.OVER_25].fair_prob, 0.9999)
+
+    def test_event_payload_sets_is_live_conditioned_flag(self) -> None:
+        from core_agent.skills.football.sources import _event_to_fixture_payload
+
+        live_ev = {
+            "eventId": "ev-live-1",
+            "homeTeam": "Arsenal",
+            "awayTeam": "Chelsea",
+            "expectedStartEpoch": 1798300800,
+            "gameStateTimeScore": {
+                "state": "2nd Half",
+                "score": [1, 2],
+                "time": 45,
+                "timePeriod": "minutes",
+            },
+        }
+        live_payload = _event_to_fixture_payload(live_ev, FootballLeague.EPL, {}, {})
+        self.assertTrue(live_payload["modelMeta"]["isLiveConditioned"])
+        self.assertEqual(live_payload["modelMarkets"]["goalLines"]["over15"]["prob"], 1.0)
+        self.assertEqual(live_payload["modelMarkets"]["goalRanges"]["0-1"]["prob"], 0.0)
+
+        pre_ev = {
+            "eventId": "ev-pre-1",
+            "homeTeam": "Arsenal",
+            "awayTeam": "Chelsea",
+            "expectedStartEpoch": 1798300800,
+        }
+        pre_payload = _event_to_fixture_payload(pre_ev, FootballLeague.EPL, {}, {})
+        self.assertFalse(pre_payload["modelMeta"]["isLiveConditioned"])
+
+    def test_normalize_match_center_reads_head_to_head(self) -> None:
+        from core_agent.skills.football import sources
+
+        summary = {
+            "header": {"id": "999", "competitions": [{"competitors": []}]},
+            "boxscore": {"teams": []},
+            "rosters": [],
+            "keyEvents": [],
+            "seasonseries": [],
+            "headToHead": [
+                {
+                    "summary": "Premier League",
+                    "events": [
+                        {
+                            "date": "2025-11-02T15:00:00Z",
+                            "competitions": [
+                                {
+                                    "competitors": [
+                                        {"homeAway": "home", "team": {"displayName": "Arsenal"}, "score": "2"},
+                                        {"homeAway": "away", "team": {"displayName": "Chelsea"}, "score": "0"},
+                                    ]
+                                }
+                            ],
+                        }
+                    ],
+                }
+            ],
+            "gameInfo": {},
+        }
+        mc = sources._normalize_match_center(summary, FootballLeague.EPL, "Arsenal", "Chelsea")
+        self.assertEqual(len(mc["h2h"]["recent"]), 1)
+        self.assertEqual(mc["h2h"]["homeWins"], 1)
+        self.assertEqual(mc["h2h"]["recent"][0]["score"], "2-0")
+
+    async def test_fetch_match_center_falls_back_to_prior_season_schedules(self) -> None:
+        from unittest.mock import patch
+        from core_agent.skills.football import sources
+
+        sources._CACHE.clear()
+        seen_seasons: list[int | None] = []
+
+        async def fake_resolve(_client, _league, _home, _away, _kickoff=""):
+            return "espn-555"
+
+        async def fake_summary(_client, _league, _eid):
+            return {
+                "header": {
+                    "id": "espn-555",
+                    "competitions": [
+                        {
+                            "competitors": [
+                                {"homeAway": "home", "team": {"id": "359", "displayName": "Arsenal"}},
+                                {"homeAway": "away", "team": {"id": "363", "displayName": "Chelsea"}},
+                            ]
+                        }
+                    ],
+                },
+                "boxscore": {"teams": []},
+                "rosters": [],
+                "keyEvents": [],
+                "seasonseries": [],
+                "gameInfo": {},
+            }
+
+        async def fake_get_json(_client, url, *, params=None):
+            season = (params or {}).get("season")
+            seen_seasons.append(season)
+            if season == 2025 and "/teams/359/" in url:
+                return {
+                    "events": [
+                        {
+                            "id": "old-h2h-1",
+                            "date": "2026-02-14T15:00:00Z",
+                            "league": {"abbreviation": "EPL"},
+                            "competitions": [
+                                {
+                                    "status": {"type": {"state": "post", "name": "STATUS_FULL_TIME"}},
+                                    "competitors": [
+                                        {"homeAway": "home", "team": {"id": "359", "displayName": "Arsenal"}, "score": "3"},
+                                        {"homeAway": "away", "team": {"id": "363", "displayName": "Chelsea"}, "score": "1"},
+                                    ],
+                                }
+                            ],
+                        }
+                    ]
+                }
+            return {"events": []}
+
+        with (
+            patch.object(sources, "resolve_espn_event_id", fake_resolve),
+            patch.object(sources, "fetch_espn_summary", fake_summary),
+            patch.object(sources, "_get_json", fake_get_json),
+        ):
+            mc = await sources.fetch_match_center(
+                FootballLeague.EPL, "Arsenal", "Chelsea", "2026-12-26T15:00:00Z"
+            )
+
+        sources._CACHE.clear()
+        self.assertIn(2025, seen_seasons)
+        self.assertEqual(len(mc["h2h"]["recent"]), 1)
+        self.assertEqual(mc["h2h"]["homeWins"], 1)
+        self.assertEqual(mc["h2h"]["recent"][0]["score"], "3-1")
 
 
 if __name__ == "__main__":

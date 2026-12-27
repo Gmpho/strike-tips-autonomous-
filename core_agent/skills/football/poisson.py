@@ -110,6 +110,65 @@ def score_matrix(
     return [[cell / total for cell in row] for row in raw]
 
 
+def remaining_time_score_matrix(
+    lam_home: float,
+    lam_away: float,
+    minute: int = 0,
+    home_score: int = 0,
+    away_score: int = 0,
+    is_live: bool = False,
+    rho: float = -0.05,
+    max_goals: int = DEFAULT_MAX_GOALS,
+) -> List[List[float]]:
+    """Condition the Dixon-Coles scoreline matrix on live match state.
+
+    When ``is_live`` is False, returns the standard pre-match ``score_matrix``.
+    When live, scales expected goals by the remaining match fraction and shifts
+    the remaining-goal distribution onto final scorelines ``(home_score + dh,
+    away_score + da)`` clamped into ``[0, max_goals]``.
+
+    If the live clock is missing (``minute <= 0``), a 0-0 live fixture falls back
+    to the pre-match full-time matrix, but a live fixture with a non-zero score
+    is still conditioned on that score using a conservative 50% remaining-time
+    fallback so already-decided totals (e.g. Over 1.5 at 1-2) cannot leak from a
+    0-0 pre-match grid.
+    """
+    if not is_live:
+        return score_matrix(lam_home, lam_away, max_goals=max_goals, rho=rho)
+
+    if minute <= 0:
+        # Unknown clock at 0-0: keep pre-match full-time distribution.
+        if max(0, int(home_score)) <= 0 and max(0, int(away_score)) <= 0:
+            return score_matrix(lam_home, lam_away, max_goals=max_goals, rho=rho)
+        # Unknown clock but score already moved: condition on score with a
+        # conservative half-remaining fallback to lock decided totals.
+        tau_rem = 0.50
+    else:
+        tau_rem = max(0.02, (90 - min(89, minute)) / 90.0)
+
+    lam_rem = lam_home * tau_rem
+    mu_rem = lam_away * tau_rem
+
+    if home_score - away_score == -1:
+        lam_rem *= 1.10
+    elif away_score - home_score == -1:
+        mu_rem *= 1.10
+
+    rem_matrix = score_matrix(lam_rem, mu_rem, max_goals=max_goals, rho=rho)
+    h_base = max(0, int(home_score))
+    a_base = max(0, int(away_score))
+
+    conditioned: List[List[float]] = [
+        [0.0 for _ in range(max_goals + 1)] for _ in range(max_goals + 1)
+    ]
+    for dh, row in enumerate(rem_matrix):
+        fh = min(max_goals, h_base + dh)
+        for da, prob in enumerate(row):
+            fa = min(max_goals, a_base + da)
+            conditioned[fh][fa] += prob
+    return conditioned
+
+
 def market_probabilities(matrix: List[List[float]]) -> Dict[FootballMarket, float]:
     """Derive fair probabilities for all modeled full-time markets from matrix.
 
@@ -541,7 +600,16 @@ def evaluate_fixture(
         league_avg_goals=fixture.league_avg_goals,
         home_advantage=fixture.home_advantage,
     )
-    matrix = score_matrix(lam_h, lam_a, max_goals=max_goals, rho=fixture.dixon_coles_rho)
+    matrix = remaining_time_score_matrix(
+        lam_h,
+        lam_a,
+        minute=fixture.minute,
+        home_score=fixture.home_score,
+        away_score=fixture.away_score,
+        is_live=fixture.is_live,
+        rho=fixture.dixon_coles_rho,
+        max_goals=max_goals,
+    )
     probs = market_probabilities(matrix)
 
     evaluations: List[MarketEvaluation] = []

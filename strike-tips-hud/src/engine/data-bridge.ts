@@ -15,6 +15,11 @@ const MAX_SLOW_BACKOFF = 120000;
 // pill must never wait on it — each leg races its own timeout and settles
 // independently, so the slowest leg degrades alone instead of gating the tick.
 const FAST_LEG_TIMEOUT_MS = 8000;
+// A single timed-out/cold leg must not flip the status pill: Modal containers
+// can take a few seconds to cold-start after a replacement (Dec-2026: one
+// 8s health timeout painted OFFLINE while the backend was healthy again).
+// Require consecutive failed ticks before showing OFFLINE.
+const OFFLINE_AFTER_FAILURES = 2;
 // NOTE: the SSE stream (/api/monitoring/stream) was retired 2026-09-15: one
 // long-lived connection per open tab billed a 24/7 Modal execution. Snapshot,
 // movers, predictor, results, news, and telemetry now arrive via hash-first
@@ -29,6 +34,7 @@ export class DataBridge {
   private playedValueBets = new Set<string>();
   private fastBackoffMs = FAST_INTERVAL;
   private slowBackoffMs = SLOW_INTERVAL;
+  private fastFailures = 0;
   private lastSnapshotHash: string | null = null;
   private refCount = 0;
   /** Epoch ms of the first snapshot this tab received with fetch_ok:false.
@@ -39,8 +45,8 @@ export class DataBridge {
     this.refCount++;
     if (this.refCount > 1) return;
     this.hydrateFeeds();
-    // Balance must paint on first paint (~1s), not after the first 10s tick.
-    void this.refreshBankrollFast();
+    // Balance and health paint on first paint (~1s), not after the first 10s
+    // tick. runFast fetches the light legs once and then schedules itself.
     void this.runFast();
     this.scheduleSlow();
     // Browsers throttle background timers to minutes, so a tab that was left
@@ -118,17 +124,21 @@ export class DataBridge {
       // cycle that produced no races). Modal's volume still holds the last
       // good card — fall back rather than blanking the whole dashboard.
       if (!fromModal && (!data?.events || Object.keys(data.events).length === 0)) {
+        // Worker has no usable card (first publish / monitor gap). Modal's
+        // volume holds the last good card — fall back, but if that request
+        // fails/returns nothing usable, keep the card we already rendered
+        // instead of blanking the dashboard on a transient outage.
         try {
           const fallback = await fetch(`${MODAL_ORIGIN}/api/monitoring/snapshot`);
-          if (fallback.ok) {
-            const backup = await fallback.json();
-            if (backup?.events && Object.keys(backup.events).length > 0) data = backup;
-          }
+          if (!fallback.ok) return;
+          const backup = await fallback.json();
+          if (!backup || typeof backup !== 'object') return;
+          data = backup;
         } catch {
-          // Keep the empty Worker card — there is genuinely nothing to show.
+          return;
         }
       }
-      this.lastSnapshotHash = effectiveHash;
+      if (!data || typeof data !== 'object') return;
       const current = hudStore.getState();
       // Drop finished AND expired races at ingestion: `expires_at` (epoch
       // secs = off-time + grace) is stamped server-side, so a snapshot that
@@ -137,16 +147,28 @@ export class DataBridge {
       // the monitor had pruned the card to 58). Belt-and-braces alongside the
       // server-side prune in snapshot_writer.
       const nowSecs = Date.now() / 1000;
-      const rawEvents = data.events || {};
-      const events = Object.fromEntries(
-        Object.entries(rawEvents).filter(([, e]) => {
-          const ev = e as any;
-          if (!ev || ev.isFinished) return false;
-          const expires = Number(ev.expires_at);
-          if (Number.isFinite(expires) && expires > 0 && expires < nowSecs) return false;
-          return true;
-        })
+      const rawEvents =
+        data.events && typeof data.events === 'object' ? data.events : {};
+      const isLiveEvent = (e: unknown): boolean => {
+        const ev = e as any;
+        if (!ev || ev.isFinished) return false;
+        const expires = Number(ev.expires_at);
+        if (Number.isFinite(expires) && expires > 0 && expires < nowSecs) return false;
+        return true;
+      };
+      let events: Record<string, unknown> = Object.fromEntries(
+        Object.entries(rawEvents).filter(([, e]) => isLiveEvent(e))
       );
+      const incomingEmpty = Object.keys(rawEvents).length === 0;
+      if (incomingEmpty) {
+        // Empty snapshot from an authoritative-but-transient source (monitor
+        // restart / refresh failure) must not wipe visible races. Keep the
+        // last-good card, pruning only races that genuinely expired.
+        const kept = Object.entries(current.events || {}).filter(([, e]) => isLiveEvent(e));
+        events = Object.fromEntries(kept);
+      }
+      const keepIncomingCard = incomingEmpty && Object.keys(events).length > 0;
+      if (!keepIncomingCard) this.lastSnapshotHash = effectiveHash;
       // Backend stamps naive UTC ISO strings ("2026-11-20T17:36:37.480507").
       // Date.parse treats a naive string as LOCAL time, which inflated the
       // outage age by the client's UTC offset (SAST +2h showed "2h 0m" for a
@@ -399,36 +421,6 @@ export class DataBridge {
     };
   }
 
-  /** Balance-only refresh: paints the header pill within ~1s of load and
-   * after every fast tick, independent of the heavy racecard sync. A slow
-   * snapshot sync must never hold the money hostage again. */
-  private async refreshBankrollFast() {
-    try {
-      const [healthRes, bankrollRes, betsRes] = await Promise.all([
-        this.leg('/api/system/health'),
-        this.leg(BETTING_ENDPOINTS.accountSummary),
-        this.leg(BETTING_ENDPOINTS.open),
-      ]);
-      if (!healthRes?.ok) return;
-      const health = await healthRes.json().catch(() => null);
-      const bankroll = bankrollRes?.ok ? await bankrollRes.json().catch(() => null) : null;
-      const openBets = betsRes?.ok ? await betsRes.json().catch(() => ({ bets: [] })) : { bets: [] };
-      const mapped = this.mapBankroll(bankroll, openBets);
-      if (!mapped) return;
-      hudStore.updateState({
-        systemHealth: {
-          cpu: health?.cpu_usage_percent || 0,
-          memory: health?.memory_usage_percent || 0,
-          latency: 0,
-          status: 'ONLINE',
-        },
-        bankroll: mapped,
-      });
-    } catch {
-      /* silent: the full tick below retries with backoff */
-    }
-  }
-
   /** One fetch leg with its own timeout — never rejects, resolves null on
    * timeout/failure so sibling legs proceed. */
   private async leg(input: string): Promise<Response | null> {
@@ -455,21 +447,21 @@ export class DataBridge {
     }
     const start = performance.now();
     try {
-      // Paint the balance FIRST from the light legs, then do the heavy
-      // racecard sync in the same tick without blocking the pill.
-      await this.refreshBankrollFast();
+      // One light-leg batch per tick (was fetched twice: once in a
+      // balance-only pass and again here — doubling health/account/open load).
       const [healthRes, bankrollRes, betsRes] = await Promise.all([
         this.leg('/api/system/health'),
         this.leg(BETTING_ENDPOINTS.accountSummary),
         this.leg(BETTING_ENDPOINTS.open),
       ]);
       // Snapshot sync rides along but can no longer stall the tick past its
-      // own internal budget — fire and forget, the pill is already painted.
+      // own internal budget — fire and forget, the pill is updated below.
       void this.syncSnapshot();
 
       if (!healthRes?.ok) throw new Error('Backend link severed');
 
       const health = await healthRes.json().catch(() => null);
+      if (!health) throw new Error('Backend health unreadable');
       const bankroll = bankrollRes?.ok ? await bankrollRes.json().catch(() => null) : null;
       const openBets = betsRes?.ok ? await betsRes.json().catch(() => ({ bets: [] })) : { bets: [] };
 
@@ -477,6 +469,7 @@ export class DataBridge {
       const current = hudStore.getState();
       const mapped = this.mapBankroll(bankroll, openBets);
 
+      this.fastFailures = 0;
       hudStore.updateState({
         systemHealth: {
           cpu: health?.cpu_usage_percent || 0,
@@ -489,13 +482,16 @@ export class DataBridge {
 
       this.fastBackoffMs = FAST_INTERVAL;
     } catch {
-      hudStore.updateState({
-        systemHealth: {
-          ...hudStore.getState().systemHealth,
-          status: 'OFFLINE',
-          latency: 0,
-        },
-      });
+      this.fastFailures += 1;
+      if (this.fastFailures >= OFFLINE_AFTER_FAILURES) {
+        hudStore.updateState({
+          systemHealth: {
+            ...hudStore.getState().systemHealth,
+            status: 'OFFLINE',
+            latency: 0,
+          },
+        });
+      }
       this.fastBackoffMs = Math.min(this.fastBackoffMs * 2, MAX_FAST_BACKOFF);
     } finally {
       this.scheduleFast();

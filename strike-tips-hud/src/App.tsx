@@ -27,6 +27,7 @@ import { X } from 'lucide-react';
 // Lazy-loaded view components — split into separate chunks
 const AmbientCanvas = React.lazy(() => import('./components/visualizer/AmbientCanvas').then(m => ({ default: m.AmbientCanvas })));
 const AgentDashboard = React.lazy(() => import('./components/AgentDashboard').then(m => ({ default: m.AgentDashboard })));
+const AutonomousBotsView = React.lazy(() => import('./components/agents/AutonomousBotsView').then(m => ({ default: m.AutonomousBotsView })));
 const BankrollView = React.lazy(() => import('./components/sidebar/BankrollView').then(m => ({ default: m.BankrollView })));
 const LogsView = React.lazy(() => import('./components/sidebar/LogsView').then(m => ({ default: m.LogsView })));
 const SettingsView = React.lazy(() => import('./components/sidebar/SettingsView').then(m => ({ default: m.SettingsView })));
@@ -291,6 +292,12 @@ export const App: React.FC = () => {
         return (
           <Suspense key="football-stats-view" fallback={<ViewFallback />}>
             <FootballStatsView onOpenLiveMatches={() => navigate('football')} />
+          </Suspense>
+        );
+      case 'autonomous-bots':
+        return (
+          <Suspense key="autonomous-bots-view" fallback={<ViewFallback />}>
+            <AutonomousBotsView onNavigateFootball={() => navigate('football')} />
           </Suspense>
         );
       case 'bankroll':

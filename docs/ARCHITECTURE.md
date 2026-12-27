@@ -451,6 +451,39 @@ Human board vs System board (never mixed) · 5-tip qualification
 - **Leaderboard:** public; `MIN_TIPS_TO_QUALIFY = 5`, `DECAY_DAYS = 7`,
   top-4 scoring (1st = field size + SP bonus, then ½/¼/⅛), points only.
 
+### Football Live Stack (Live)
+
+```
+Betway ZA feeds (feeds-za2.betwayafrica.com)
+  -> Cloudflare Worker /api/fetch-football-feed?u=<base64url>
+     (host allowlist, azure:southafricanorth/JNB, D1 football_za_cache + football_za_emop,
+      hourly cron via SELF binding + stale on-demand refresh, STALE-D1 fallback)
+  -> core_agent/skills/football/sources.py (fetch_all_fixtures / standings / results / team-form)
+       + Betway Global /gb/api/sports/content/* fallback (real odds)
+       + ESPN public APIs (standings/results/match center/form/fixture fallback)
+       = merged fixtures (keep bookmaker prices, honest null odds)
+
+core_agent/routes/football.py (/api/football/*, mounted; routes enforce own auth)
+  -> public reads: fixtures, results, standings, match-center, event-markets, team-form, free-pick, entitlement
+  -> paid JWT+entitlement: evaluate (Dixon-Coles + Half-Kelly), alerts/check
+  -> Paystack webhook: HMAC-SHA512, fail-closed, upserts premium_entitlements
+  -> agents feed/copy/run (copy_agents.py: 5 personas, 3-12% gate, 0.20-0.25 Kelly x cap, 8% slate cap,
+     auto-lock/auto-settle, JSON store + Supabase mirror; store read errors -> HTTP 503)
+
+strike-tips-hud (Pages, direct /api/* to Modal except explicit CF/MCP paths)
+  /football        FootballView      Today/Value/Alerts + ticker + MatchCenter + BetSlip
+  /football-stats  FootballStatsView Enhanced Stats + Live Football Alerts controls
+  /autonomous-bots AutonomousBotsView CopyTradingFeed + AutonomousMultis (Betway-ready text / HUD slip)
+
+Live alerts (browser): baseline seed -> goal score increase / odds move >=0.05 (1|X|2|O2.5|U2.5|BTTS Y/N)
+  -> playFootballGoalTone() reuses StrikeTips value-bet chime
+  -> playFootballOddsShiftTone() reuses StrikeTips alert chime
+  -> 90s FootballStats watcher only when toggle enabled + tab visible; prefs st_football_alerts_prefs_v1
+```
+
+- **No automatic Betway bet placement.** Copy actions produce Betway-formatted ticket text or HUD Bet Slip legs only.
+- **Honest empty states:** half-time splits / referee discipline wait for a verified real source; unpriced odds stay `null`.
+
 ---
 
 ## Configuration System

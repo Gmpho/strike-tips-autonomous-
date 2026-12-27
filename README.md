@@ -74,6 +74,8 @@ Strike Tips is a "God Mode" betting intelligence system built on a modular archi
 - **📊 Betfair Enriched Form (All Regions)** - 12 fields per runner (`gear`, `daysSinceRun`, `official_rating`, `pedigree` via `SIRE x DAM`, `owner`, `trainer`, `age`, `weight`, `form`, `jockey_claim`, `runner_comments`, `verdict`) across RSA/AUS/USA/GB/IRE/FRA/NZL (`_COUNTRY_FILTER=None`, case-insensitive `WEARING`/`DAYS_SINCE_LAST_RUN`, `marketId`/`id` fix; 169 events for TOMORROW vs 0 before)
 - **💬 Markdown AI Chat** - Assistant messages render full markdown (headings, tables via GFM, code) theme-mapped for dark/light; user bubbles stay plain
 - **🔭 Observability** - Correlation IDs per scan/settle/chat flow (trailing token on Telegram messages), JSON logs on Modal, honest log levels ([docs](docs/OBSERVABILITY.md))
+- **⚽ Football Intelligence** - Football Live fixtures & market odds · standings/results · Dixon-Coles edge model · Enhanced Stats · live alert chimes · Autonomous Copy-Trading Bots and Betway-ready Autonomous Multis ([docs](docs/FOOTBALL.md))
+- **🔔 Live Football Alerts** - The same StrikeTips notification chime for live goals and odds shifts, with per-type toggles, browser/app notifications, a test alert, and audio unlock on first interaction
 ---
 
 ## 🏛️ Architecture
@@ -103,8 +105,10 @@ Strike Tips is a "God Mode" betting intelligence system built on a modular archi
                │  ● 13 REST endpoints│    │  ● Telegram bot            │
                │  ● OKF knowledge    │    │  ● AI analysis (multi)     │
                │  ● D1 database      │    │  ● Dream engine (Bayesian) │
-               │  ● KV odds cache    │    │  ● DSI Kelly scaling       │
-               │  ● Web search tool  │    │  ● ChromaDB memory         │
+               │  ● D1 ZA football   │    │  ● DSI Kelly scaling       │
+               │  ● KV odds cache    │    │  ● Football Dixon-Coles    │
+               │  ● Web search tool  │    │    + Copy Agents + Alerts  │
+               │                     │    │  ● ChromaDB memory         │
                │                     │    │  ● League + Podcast        │
                │                     │    │  ● Odds processing         │
                │                     │    │  ● Context API/WebGPU      │
@@ -144,9 +148,10 @@ Search ranks by keyword match (10x title/tags, 5x body, + per-occurrence).
 `/api/health`, `/api/edge`, `/api/kelly`, `/api/circuit`, `/api/bayesian`, `/api/keywords`, `/api/evaluate`, `/api/verify-card`, `/api/patch-html`, `/api/racing/form`, `/api/racing/odds`, `/api/knowledge`, `/api/knowledge/search`, `/api/knowledge/tracks`
 
 ### Data Layer
-- **D1 Database**: 244 form insights, parameterized queries
+- **D1 Database**: 244 form insights, parameterized queries, plus `football_za_cache` / `football_za_emop` for the live Betway ZA football mirror (placed `azure:southafricanorth` refresh)
 - **KV Cache**: Live odds pushed by Docker odds-monitor (TTL 300s)
 - **Ingestion**: `POST /api/ingest-snapshot` for odds, `POST /api/ingest-insight` for form
+- **Football proxy**: `GET /api/fetch-football-feed?u=<base64url>` (host-allowlisted Betway Africa ZA feeds → D1 cache → stale fallback)
 
 See [`docs/CLOUDFLARE_MCP_EDGE.md`](docs/CLOUDFLARE_MCP_EDGE.md) for full details.
 
@@ -337,6 +342,60 @@ Pending pick → backfill official cards → confirmed_results.jsonl → settle 
 - **OTB caveat (Dec-2026):** the Offtrackbetting parser fixes are deployed and OTB cards fetched from the host work, but **Modal egress receives HTTP 403** from `json.offtrackbetting.com` and the results index (and the live API returns `{}` for past dates). Recovery was completed via host fetch + operator ingest (current production: 0 pending). Future automatic OTB fetching from Modal needs an alternate results source or an accepted-egress proxy (e.g. Cloudflare Worker).
 - **Operator tools:** `POST /api/league/ingest-results` (machine `X-API-KEY`), `python -m core_agent.skills.league.ingest_card`, and `python -m core_agent.skills.league.results_feed --backfill --days 14`.
 - **Full reference:** [`docs/LEAGUE_SETTLEMENT.md`](docs/LEAGUE_SETTLEMENT.md).
+
+---
+
+## ⚽ Football Intelligence (Live)
+
+> **Football Live fixtures & market odds · standings/results · Dixon-Coles edge model · Autonomous Copy-Trading Bot etc.**
+
+Live under **Paid Features** (`isBetaEnabled('football')`, default on; UI gate only — paid API routes enforce server-side Supabase JWT + `premium_entitlements`). Full reference: [`docs/FOOTBALL.md`](docs/FOOTBALL.md).
+
+### Surfaces
+
+| Route | View | Contents |
+|---|---|---|
+| `/football` | `FootballView.tsx` | **Today**, **Value**, **Alerts** tabs: live fixtures + market odds, best-edge spotlight, league/club search, system filter presets + KPI rollups, live score ticker, Match Center drawer, full Event Markets board, floating Bet Slip & calculators, **Enhanced Stats** button |
+| `/football-stats` | `FootballStatsView.tsx` | **Enhanced Stats**: League Pulse, Live Matches, real ESPN standings, Half-Time Split, Discipline & Referees, and the **Live Football Alerts** panel |
+| `/autonomous-bots` (alias `/autonomous`) | `AutonomousBotsView.tsx` | **Autonomous Copy-Trading Bots** (5 personas) + **Autonomous Multis — Betway Ready** |
+
+### Live data (real, no mock)
+
+- **Betway ZA public feeds (primary fixtures + odds)** via the Cloudflare Worker `/api/fetch-football-feed?u=<base64url>` proxy, placed in `azure:southafricanorth` (JNB). D1 caches six ZA league feeds (`football_za_cache`) and EMOP price rows (`football_za_emop`); an hourly cron + stale on-demand refresh runs through the `SELF` service binding.
+- **Betway Global** `/gb/api/sports/content/*` fallback (real prices) and **ESPN public APIs** for standings, results, Match Center stats/timeline/lineups, team form/streaks/H2H, and fixture fallback. ESPN never supplies odds — unpriced rows keep honest `null` and render `—`.
+- **Leagues:** PSL (Premiership), EPL, UCL, La Liga, Serie A, Bundesliga. Fixtures merge by normalized team aliases + kickoff within 6h; overlapping rows keep bookmaker prices. No `sampleData` fixtures are used for live data and no mock fixtures are fabricated.
+- **Resilience:** last-saved fixtures/results/standings render from `localStorage` with an explicit offline banner; WAF-blocked upstream calls fall back across sources and serve stale D1 rather than blanking.
+
+### Dixon-Coles model + Kelly on soccer
+
+- Pure-Python Dixon-Coles Poisson score matrix (`DEFAULT_MAX_GOALS = 8`, `league_avg = 2.65`, `home_adv = 1.18`, low-score `rho` adjustment) normalized to `1.0`; live remaining-time matrices support in-play edges.
+- Edge tiers: `>=10%` `STRONG_VALUE`, `>=5%` `VALUE`, `>=2%` `MARGINAL`, else `NO_EDGE`.
+- **Half-Kelly** (`0.5`) is recommended **only** when edge `>= 5%`, and the stake is hard-capped at **5% of bankroll** (`MAX_STAKE_PCT = 0.05`). Below 5% edge → `0.0`. Football enforces this independently of the horse-racing governor.
+
+### Enhanced Stats (`/football-stats`)
+
+- **League Pulse** KPI summary, **Live Matches**, and real **ESPN standings** with sortable numeric columns (`#`, `P`, `W`, `D`, `L`, `GF`, `GA`, `GD`, `Pts`).
+- **Half-Time Split** and **Discipline & Referees** remain honest empty states until a verified real data source is connected.
+- **Match Center** (`MatchCenterDrawer.tsx` + `TacticalLineupPitch.tsx`): Tracker (possession, goal-scorer timeline with `open_play`/`penalty`/`own_goal` + assists, momentum), Stats (live metrics, average goals per period `15'–90'`, corners/SOT), Lineups (tactical SVG pitch with ratings, cards, sub-off badges, substitutions log, starting XI ratings), and Head-to-Head.
+
+### Live Football Alerts — same StrikeTips chime
+
+- Browser-side watchers (`useFootballLiveAlertWatcher`, `useFootballStatsAlertWatcher`) seed a baseline on first snapshot to avoid false alerts, then detect **live goals** (score increase) and **odds shifts** (`>= 0.05` across `1`, `X`, `2`, `O2.5`, `U2.5`, `BTTS Y/N`). Each snapshot emits at most one alert: first goal, else first odds shift. The stats watcher polls every 90s only while an alert toggle is on and the tab is visible.
+- **Audio** (`strike-tips-hud/src/engine/audio.ts`): `playFootballGoalTone` reuses the StrikeTips value-bet chime; `playFootballOddsShiftTone` reuses the StrikeTips alert chime. AudioContext auto-resumes on first click/touch when sound or football alerts are enabled (audio unlock).
+- **Controls** (`FootballStatsView`): **Audio On/Off** shortcut, **Goal Audio**, **Odds Shift Audio**, **Browser & App Pop-ups** (permission-gated), and a **Test alert** button. Preferences persist in `st_football_alerts_prefs_v1`. No extra football polling happens when all toggles are off.
+
+### Autonomous Copy-Trading Bots + Multis
+
+- **5 personas** (`core_agent/skills/football/copy_agents.py`): `value_sniper`, `goals_btts_quant`, `psl_local_edge`, `correlated_sgp`, `ht_sniper`. Global gatekeeper edge 3–12% with per-persona edges, odds bands, league/market filters, and minimum sample sizes. Each slip uses fractional Kelly (`0.20–0.25` × Kelly, capped at persona max stake 1–2.5%); per-persona open exposure is scaled to an **8% slate cap**. Default agent bankroll 10,000 ZAR. Slips auto-lock at kickoff and auto-settle from results, updating ROI/CLV/win streak.
+- **Endpoints:** `GET /api/football/agents/feed` (runs a sweep when stale `>=300s`, auto-locks reached slips), `POST /api/football/agents/copy` (bankroll-scaled stake; stores `user_copied_slips` for signed-in users), `POST /api/football/agents/run` (`x-api-key` gated when `STRIKE_TIPS_API_KEY` is set). Store read failures return HTTP `503` with an honest retry message rather than blanking the HUD.
+- **Persistence:** local JSON (`data/football_agent_slips.json`, override `FOOTBALL_AGENT_STORE_PATH`) + Supabase mirror (`supabase/schemas/football_agents.sql`).
+- **Autonomous Multis** (`src/lib/autonomous-multis.ts`): soccer 4–11 legs (one best leg per OPEN gatekeeper fixture), racing 4–8 legs (model edge `>= 3%`), balanced splits (e.g. 10 → 5+5), quarter-Kelly combined capped at 2.5%. Copies **Betway-format ticket text** or writes legs into the HUD Bet Slip; racing legs are copy-text only. **Manual Betway placement — no automatic bet placement.**
+
+### Football backend API
+
+- Public reads: `GET /api/football/fixtures` (`source=live|db`, `include_prices`), `/results`, `/standings`, `/match-center`, `/event-markets`, `/team-form`, `/free-pick`, `/entitlement`.
+- Paid (Supabase Bearer JWT + active `football`/`pro_bundle` entitlement): `POST /api/football/evaluate`, `POST /api/football/alerts/check`. Paystack: `POST /api/football/webhooks/paystack` (HMAC-SHA512, `503` if `PAYSTACK_SECRET_KEY` unset, `401` on bad signature). Fail-closed entitlements (`402` on missing/expired/DB error).
+- `core_agent/routes/football.py` is mounted in `core_agent/api_pkg/__init__.py`; `/api/football/*` is allowlisted in `core_agent/core/security.py` because routes enforce their own auth.
 
 ---
 
@@ -677,6 +736,12 @@ core_agent/                                # Modal backend (Python FastAPI)
 │   ├── race_analysis/                    # Value bet engine
 │   ├── bankroll_manager/                 # Bankroll governor (DSI scaling)
 │   ├── dreamer.py                        # Dream engine (Bayesian sims)
+│   ├── football/                         # Live football: Dixon-Coles, sources, alerts, copy agents
+│   │   ├── poisson.py                    # Dixon-Coles fair odds + Half-Kelly (5% cap)
+│   │   ├── sources.py                    # Betway ZA/Global + ESPN merge + Worker proxy
+│   │   ├── alerts.py                     # Alert rule evaluation
+│   │   ├── copy_agents.py                # 5 personas, gatekeeper, Kelly portfolio, settlement
+│   │   └── entitlements.py               # Paystack HMAC + fail-closed entitlement checks
 │   ├── parsers/                          # Tab4, Betway, PDF, Offtrackbetting, ATR, Winning Form
 │   ├── memory/                           # ChromaDB + Honcho + curated memory
 │   ├── learning/                         # Learning engine (Beta-Binomial)
@@ -691,9 +756,11 @@ core_agent/                                # Modal backend (Python FastAPI)
 │   ├── agent.py, betting.py, racing.py
 │   ├── podcast.py                        # /api/podcast/* (episodes, context, generate, autonomous)
 │   ├── league.py                         # /api/league/* (board, picks, races, tipster, formula, ingest-results)
+│   ├── football.py                       # /api/football/* (fixtures/results/standings/match-center/evaluate/alerts/webhook)
+│   ├── football_agents.py                # /api/football/agents/* (feed/copy/run)
 │   └── monitoring.py, dreaming.py, healing.py, tasks.py, telegram_link.py, tts.py
 ├── ollama_configs/                       # 5 racing Modelfiles
-└── tests/                                # 1,300+ pytest tests (121 files)
+└── tests/                                # pytest suite (football: test_football_value.py, test_football_copy_agents.py)
     ├── test_governor.py                  # bankroll tests
     ├── test_league_settlement.py         # league settlement + expiry
     ├── test_league_race_identity.py      # off-time collision resolution
@@ -701,7 +768,8 @@ core_agent/                                # Modal backend (Python FastAPI)
 
 cloudflare_mcp_edge/                      # Cloudflare Worker (always-free edge)
 ├── src/
-│   ├── index.ts                          # Worker entry (REST + MCP)
+│   ├── index.ts                          # Worker entry (REST + MCP + football proxy)
+│   ├── football-za.ts                    # ZA football feed D1 cache/refresh (placed JNB)
 │   └── generated/
 │       └── racing-knowledge.ts           # Auto-generated OKF bundle (25 entries)
 ├── knowledge/racing/                     # OKF markdown source
@@ -712,16 +780,21 @@ cloudflare_mcp_edge/                      # Cloudflare Worker (always-free edge)
 │   ├── tracks-uk/, tracks-ie/, tracks-intl/  # International track indexes
 ├── scripts/build-knowledge.js            # Markdown → TypeScript compiler
 ├── package.json                          # @modelcontextprotocol/sdk v1.29.0
-└── wrangler.jsonc                        # D1 + KV bindings
+└── wrangler.jsonc                        # D1 + KV + SELF binding + placement/cron
 
 strike-tips-hud/                          # Vite + React + Three.js frontend (Cloudflare Pages)
 ├── src/
 │   ├── components/
 │   │   ├── league/                       # PicksView, LeaderboardView, PicksHistoryTable, Avatar
+│   │   ├── football/                     # FootballView, FootballStatsView, MatchCenter, ticker, alerts UI
+│   │   ├── agents/                       # AutonomousBotsView, CopyTradingFeed, AutonomousMultis
 │   │   ├── pdf-picks/                    # PdfPicksView
 │   │   └── SwarmPodcastView.tsx          # Swarm Podcast player
+│   ├── hooks/                            # useFootballAlerts (goal/odds-shift watcher)
+│   ├── lib/                              # football-alerts, autonomous-multis, routes, beta flags
+│   ├── engine/                           # audio.ts (StrikeTips chimes + football tones)
 │   └── utils/                            # racecardData, racecardPdf, racecardFilename
-├── functions/api/                        # Pages Functions (podcast, league proxy)
+├── functions/api/                        # Pages Functions (podcast, league, football agent-run proxy)
 ├── middleware.ts                         # Routes API calls: Cloudflare vs Modal
 ├── public/_redirects, public/_headers    # SPA fallback + COOP/COEP
 └── package.json
@@ -849,6 +922,8 @@ Betting tips and data stay free forever; the project is community-funded
 
 | Document | Contents |
 |----------|----------|
+| [`docs/FOOTBALL.md`](docs/FOOTBALL.md) | Live football stack: fixtures/odds, standings/results, Dixon-Coles + Kelly, alerts/chime, copy-trading bots, autonomous multis |
+| [`docs/FOOTBALL_SOURCES_PLAN.md`](docs/FOOTBALL_SOURCES_PLAN.md) | Football source probes and live ingestion/cache architecture (Betway ZA/Global, ESPN, Worker D1) |
 | [`docs/PWA_TWA_GUIDE.md`](docs/PWA_TWA_GUIDE.md) | PWA structure, Service Worker caching, and TWA Play Store packaging |
 | [`docs/OLLAMA_BACKGROUND.md`](docs/OLLAMA_BACKGROUND.md) | Ollama background architecture, specialist models, and background workflows |
 | [`docs/CLOUDFLARE_MCP_EDGE.md`](docs/CLOUDFLARE_MCP_EDGE.md) | 3-layer architecture, OKF bundle, MCP tools, REST endpoints |
@@ -856,7 +931,7 @@ Betting tips and data stay free forever; the project is community-funded
 | [`docs/MCP_INTEGRATION_GUIDE.md`](docs/MCP_INTEGRATION_GUIDE.md) | MCP protocol, n8n integration, Claude Desktop setup |
 | [`docs/MODAL_README.md`](docs/MODAL_README.md) | Modal serverless deployment |
 | [`docs/cloud-deploy.md`](docs/cloud-deploy.md) | Cloud deployment architecture, schedules, volumes, OTB caveat |
-| [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | System architecture, data flows, league/podcast/PDF surfaces |
+| [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | System architecture, data flows, league/podcast/PDF/football surfaces |
 | [`docs/LEAGUE_SETTLEMENT.md`](docs/LEAGUE_SETTLEMENT.md) | Predictor League results feed, OTB fallback, settlement & expiry rules |
 | [`docs/PRIVACY.md`](docs/PRIVACY.md) | Privacy policy |
 | [`docs/TERMS.md`](docs/TERMS.md) | Terms of service |

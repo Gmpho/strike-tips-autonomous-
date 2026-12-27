@@ -35,6 +35,14 @@ import {
   type SlipMarketKey,
 } from './sampleData';
 
+export function isH2hEmpty(
+  h2h: { homeWins?: number; draws?: number; awayWins?: number; recent?: unknown[] } | null | undefined,
+): boolean {
+  const totalResults = (h2h?.homeWins ?? 0) + (h2h?.draws ?? 0) + (h2h?.awayWins ?? 0);
+  const recentCount = Array.isArray(h2h?.recent) ? h2h.recent.length : 0;
+  return totalResults === 0 && recentCount === 0;
+}
+
 type DrawerTab = 'tracker' | 'stats' | 'lineups' | 'h2h';
 
 const goalTypeTone = (goalType?: GoalType): string => {
@@ -899,6 +907,16 @@ export const MatchCenterDrawer: React.FC<MatchCenterDrawerProps> = ({
               )}
 
               {tab === 'h2h' && (
+                isH2hEmpty(displayH2h) ? (
+                  <div className="rounded-xl border border-theme bg-theme-secondary/60 p-6 text-center">
+                    <p className="text-sm font-semibold text-theme-primary">
+                      No recent head-to-head meetings returned by feed
+                    </p>
+                    <p className="text-xs text-theme-secondary opacity-70 mt-1">
+                      Win/draw counters are hidden when the upstream feed has no recorded H2H meetings.
+                    </p>
+                  </div>
+                ) : (
                 <div className="flex flex-col gap-5">
                   <div className="grid grid-cols-3 gap-2.5 text-center">
                     <div className="rounded-xl border border-theme bg-theme-secondary p-3">
@@ -964,6 +982,7 @@ export const MatchCenterDrawer: React.FC<MatchCenterDrawerProps> = ({
                     ))}
                   </div>
                 </div>
+                )
               )}
             </div>
           </motion.aside>

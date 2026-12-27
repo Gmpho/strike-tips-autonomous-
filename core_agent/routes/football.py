@@ -22,6 +22,7 @@ from typing import Dict, List, Optional
 from fastapi import APIRouter, Header, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 
+from core_agent.routes.football_agents import router as agents_router
 from core_agent.skills.football.alerts import evaluate_alert_rules
 from core_agent.skills.football.entitlements import (
     has_active_entitlement,
@@ -50,6 +51,7 @@ from core_agent.skills.football.sources import (
 logger = logging.getLogger("football-routes")
 
 router = APIRouter(prefix="/api/football", tags=["football"])
+router.include_router(agents_router)
 
 
 class StrengthIn(BaseModel):

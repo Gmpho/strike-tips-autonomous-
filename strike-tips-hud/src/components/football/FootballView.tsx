@@ -422,6 +422,61 @@ export const FootballView: React.FC<FootballViewProps> = ({ onOpenStats }) => {
   useEffect(() => { saveLocalJson<StoredSlipState>(STORAGE_KEYS.BET_SLIP, { legs: slipLegs, stake: slipStake }); }, [slipLegs, slipStake]);
   useEffect(() => { saveLocalJson(STORAGE_KEYS.FOOTBALL_PRESETS, customPresets); }, [customPresets]);
 
+  useEffect(() => {
+    const syncSlipFromStorage = (openIfPending: boolean) => {
+      const saved = loadLocalJson<StoredSlipState | null>(STORAGE_KEYS.BET_SLIP, null);
+      if (Array.isArray(saved?.legs) && saved.legs.length > 0) {
+        setSlipLegs(saved.legs);
+      }
+      if (typeof saved?.stake === 'number' && saved.stake > 0) {
+        setSlipStake(saved.stake);
+      }
+      if (openIfPending) {
+        try {
+          if (window.sessionStorage.getItem('st_copy_slip_pending') === '1') {
+            window.sessionStorage.removeItem('st_copy_slip_pending');
+            setIsSlipOpen(true);
+          }
+        } catch {
+          // Ignore sessionStorage errors
+        }
+      }
+    };
+
+    syncSlipFromStorage(true);
+
+    const handleCopySlipEvent = (event: Event) => {
+      const custom = event as CustomEvent<{ legs?: BetSlipLeg[]; stake?: number; slipId?: string }>;
+      const detail = custom?.detail;
+      if (Array.isArray(detail?.legs) && detail.legs.length > 0) {
+        setSlipLegs(detail.legs);
+      }
+      if (typeof detail?.stake === 'number' && detail.stake > 0) {
+        setSlipStake(detail.stake);
+      }
+      if (!detail?.legs) {
+        syncSlipFromStorage(false);
+      }
+      try {
+        window.sessionStorage.removeItem('st_copy_slip_pending');
+      } catch {
+        // Ignore sessionStorage errors
+      }
+      setIsSlipOpen(true);
+    };
+
+    const handleWindowFocus = () => {
+      syncSlipFromStorage(true);
+    };
+
+    window.addEventListener('strike:copy-slip', handleCopySlipEvent);
+    window.addEventListener('focus', handleWindowFocus);
+    return () => {
+      window.removeEventListener('strike:copy-slip', handleCopySlipEvent);
+      window.removeEventListener('focus', handleWindowFocus);
+    };
+  }, []);
+
   const loadFixtures = async (signal?: AbortSignal) => {
     try {
       setError(null);
