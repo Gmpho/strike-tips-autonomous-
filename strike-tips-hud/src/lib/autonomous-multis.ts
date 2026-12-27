@@ -15,6 +15,7 @@
 
 import type { RaceEvent, Runner } from '../types';
 import type { CopyAgentPersona } from './agent-feed';
+import { formatKickoffCompact, formatLeagueLabel, formatSelectionLabel } from './football-display.ts';
 
 export type MultiSport = 'soccer' | 'racing';
 
@@ -29,6 +30,10 @@ export interface MultiLeg {
   sport: MultiSport;
   fixtureId?: string;
   marketKey?: string;
+  marketCode?: string;
+  homeTeam?: string;
+  awayTeam?: string;
+  league?: string;
   title: string;
   subtitle: string;
   selection: string;
@@ -168,14 +173,27 @@ export function soccerCandidatesFromAgents(
         if (!(leg.book_odds > 1) || !(leg.fair_odds > 1)) continue;
         const kickoffMs = leg.kickoff_iso ? Date.parse(leg.kickoff_iso) : Number.NaN;
         if (Number.isFinite(kickoffMs) && kickoffMs <= nowMs) continue;
+        const prettyLeague = formatLeagueLabel(leg.league);
+        const kickoffText = formatKickoffCompact(leg.kickoff_iso);
+        const readableSelection = formatSelectionLabel(
+          leg.market_key,
+          leg.home_team,
+          leg.away_team,
+          leg.selection_label,
+          leg.market_code,
+        );
         const candidate: MultiLeg = {
           key: `${fixtureId}:${leg.market_code || leg.market_key}`,
           sport: 'soccer',
           fixtureId,
           marketKey: leg.market_key || leg.market_code || '',
+          marketCode: leg.market_code || '',
+          homeTeam: leg.home_team,
+          awayTeam: leg.away_team,
+          league: prettyLeague || leg.league || '',
           title: `${leg.home_team} vs ${leg.away_team}`,
-          subtitle: [leg.league, leg.kickoff_iso ? new Date(kickoffMs).toLocaleString() : ''].filter(Boolean).join(' · '),
-          selection: leg.selection_label || leg.market_key || leg.market_code || 'Selection',
+          subtitle: [prettyLeague, kickoffText].filter(Boolean).join(' · '),
+          selection: readableSelection,
           bookOdds: leg.book_odds,
           fairOdds: leg.fair_odds,
           edgePct: Number.isFinite(leg.edge_pct) ? leg.edge_pct : 0,
@@ -288,8 +306,10 @@ export function formatBetwayTicketText(ticket: MultiTicket, suggestedStakeZar?: 
   }
   lines.push('');
   ticket.legs.forEach((leg, idx) => {
-    lines.push(`${idx + 1}. ${leg.selection} @ ${leg.bookOdds.toFixed(2)}`);
-    lines.push(`   ${leg.title}${leg.subtitle ? ` (${leg.subtitle})` : ''}`);
+    lines.push(`${idx + 1}. ${leg.title} — ${leg.selection} @ ${leg.bookOdds.toFixed(2)}`);
+    if (leg.subtitle) {
+      lines.push(`   ${leg.subtitle}`);
+    }
   });
   lines.push('');
   lines.push(`Total Odds: ${ticket.combinedBookOdds.toFixed(2)}`);

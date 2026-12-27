@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { motion } from 'framer-motion';
 import {
   Activity,
   ArrowUpRight,
@@ -17,6 +18,14 @@ import { apiFetch } from '../../lib/api-fetch';
 import { STORAGE_KEYS, loadLocalJson, saveLocalJson } from '../../lib/local-prefs';
 import { useHUD } from '../../hooks/useHUD';
 import type { BetSlipLeg } from '../football/BetSlipWidget';
+import { ClubBadge } from '../football/ClubBadge';
+import {
+  buildFixtureBadgeLookup,
+  formatLeagueLabel,
+  formatSelectionLabel,
+  resolveFixtureBadges,
+  type FixtureBadgeLookup,
+} from '../../lib/football-display';
 import {
   countFeedSlips,
   hydrateAgentFeed,
@@ -58,7 +67,13 @@ export function buildBetSlipLegsFromAgentSlip(legs: AgentSlipLeg[]): BetSlipLeg[
     .map((leg) => ({
       fixtureId: leg.fixture_id,
       marketKey: leg.market_key || leg.market_code || 'home',
-      marketLabel: leg.selection_label || leg.market_key || 'Selection',
+      marketLabel: formatSelectionLabel(
+        leg.market_key,
+        leg.home_team,
+        leg.away_team,
+        leg.selection_label,
+        leg.market_code,
+      ),
       oddsAtAdd: typeof leg.book_odds === 'number' && leg.book_odds > 1 ? leg.book_odds : 1.01,
     }));
 }
@@ -120,6 +135,7 @@ function statusBadgeStyle(status: AgentSlipStatus): string {
 export const CopyTradingFeed: React.FC<CopyTradingFeedProps> = ({ onCopied }) => {
   const { bankroll: hudBankroll } = useHUD();
   const [agents, setAgents] = useState<CopyAgentPersona[]>([]);
+  const [badgeLookup, setBadgeLookup] = useState<FixtureBadgeLookup>(() => new Map());
   const [loading, setLoading] = useState<boolean>(true);
   const [sweeping, setSweeping] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
@@ -261,6 +277,22 @@ export const CopyTradingFeed: React.FC<CopyTradingFeedProps> = ({ onCopied }) =>
     }
   };
 
+  useEffect(() => {
+    let active = true;
+    void apiFetch('/api/football/fixtures?source=live&include_prices=false&limit=300')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: { fixtures?: unknown[] } | null) => {
+        if (!active || !data || !Array.isArray(data.fixtures)) return;
+        setBadgeLookup(buildFixtureBadgeLookup(data.fixtures));
+      })
+      .catch(() => {
+        // Non-fatal: ClubBadge falls back to monogram crest.
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
   const summary = useMemo(() => {
     let openCount = 0;
     let lockedCount = 0;
@@ -278,20 +310,26 @@ export const CopyTradingFeed: React.FC<CopyTradingFeedProps> = ({ onCopied }) =>
   return (
     <div className="flex flex-col gap-5 pb-16">
       {/* Header & Controls */}
-      <div className="rounded-2xl border border-theme bg-theme-secondary/80 p-4 sm:p-5 flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
-        <div className="min-w-0">
-          <div className="flex items-center gap-2">
-            <Bot className="w-5 h-5 text-emerald-400 shrink-0" />
-            <h2 className="text-lg sm:text-xl font-bold tracking-tight text-theme-primary">
+      <div className="relative overflow-hidden rounded-3xl bg-theme-panel backdrop-blur-xl ring-1 ring-emerald-500/15 shadow-[0_16px_45px_-24px_rgba(15,23,42,0.28)] p-5 flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute -top-20 right-16 w-64 h-64 rounded-full bg-emerald-500/10 blur-3xl"
+        />
+        <div className="relative min-w-0">
+          <div className="flex items-center gap-2.5 flex-wrap">
+            <div className="w-8 h-8 rounded-xl bg-emerald-500/15 ring-1 ring-emerald-400/30 flex items-center justify-center shrink-0">
+              <Bot className="w-4 h-4 text-emerald-400" />
+            </div>
+            <h2 className="text-lg sm:text-xl font-extrabold tracking-tight text-theme-primary">
               Copy-Agent Personas
             </h2>
-            <span className="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-400 border border-emerald-500/30 tabular">
+            <span className="text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-emerald-500/15 text-emerald-500 ring-1 ring-emerald-500/30 tabular">
               {agents.length || 5} Personas
             </span>
           </div>
-          <p className="text-xs text-theme-secondary opacity-75 mt-1">
+          <p className="text-xs text-theme-secondary opacity-75 mt-1.5">
             Strict Dixon-Coles gatekeeper · Simultaneous Kelly scaling ·{' '}
-            <span className="tabular text-theme-primary font-semibold">{summary.openCount} open</span> ·{' '}
+            <span className="tabular text-emerald-500 font-bold">{summary.openCount} open</span> ·{' '}
             <span className="tabular">{summary.lockedCount} locked</span> ·{' '}
             <span className="tabular">{summary.settledCount} settled</span>
             {lastUpdated ? (
@@ -300,8 +338,8 @@ export const CopyTradingFeed: React.FC<CopyTradingFeedProps> = ({ onCopied }) =>
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2.5 shrink-0">
-          <label className="inline-flex items-center gap-2 rounded-xl border border-theme bg-theme-primary/40 px-3 py-1.5 text-xs">
+        <div className="relative flex flex-wrap items-center gap-2.5 shrink-0">
+          <label className="inline-flex items-center gap-2 rounded-2xl bg-theme-secondary ring-1 ring-slate-500/20 px-3.5 py-2 text-xs">
             <Wallet className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
             <span className="text-theme-secondary font-medium whitespace-nowrap">My Bankroll (R)</span>
             <input
@@ -314,19 +352,20 @@ export const CopyTradingFeed: React.FC<CopyTradingFeedProps> = ({ onCopied }) =>
                 if (Number.isFinite(val) && val >= 0) setUserBankroll(val);
               }}
               aria-label="User bankroll in ZAR"
-              className="w-24 bg-transparent text-right font-bold tabular text-theme-primary focus:outline-none"
+              className="w-24 bg-transparent text-right font-extrabold tabular text-theme-primary focus:outline-none"
             />
           </label>
 
-          <button
+          <motion.button
             type="button"
+            whileTap={{ scale: 0.96 }}
             onClick={() => void handleRunSweep()}
             disabled={sweeping}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-semibold border border-emerald-500/40 bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25 disabled:opacity-50 transition-colors cursor-pointer whitespace-nowrap"
+            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-2xl text-xs font-bold bg-emerald-500/15 ring-1 ring-emerald-500/35 text-emerald-500 hover:bg-emerald-500/25 disabled:opacity-50 shadow-[0_0_20px_-8px_rgba(16,185,129,0.45)] transition-colors cursor-pointer whitespace-nowrap"
           >
             <RefreshCw className={`w-3.5 h-3.5 ${sweeping ? 'animate-spin' : ''}`} />
             <span>{sweeping ? 'Sweeping...' : 'Run Agent Sweep'}</span>
-          </button>
+          </motion.button>
         </div>
       </div>
 
@@ -350,19 +389,39 @@ export const CopyTradingFeed: React.FC<CopyTradingFeedProps> = ({ onCopied }) =>
           ))}
         </div>
       ) : (
-        <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
+        <div className="grid grid-cols-1 xl:grid-cols-2 gap-5">
           {agents.map((agent) => {
             const slips = Array.isArray(agent.slips) ? agent.slips : [];
             const roiPositive = (agent.total_roi_pct ?? 0) >= 0;
             const clvPositive = (agent.avg_clv_pct ?? 0) >= 0;
+            const hasOpen = slips.some((s) => s.status === 'OPEN');
+            const isHt = agent.slug === 'ht_sniper';
+            const cardGlow = hasOpen
+              ? 'ring-emerald-500/30 shadow-[0_0_32px_-16px_rgba(16,185,129,0.45)]'
+              : isHt && slips.length > 0
+                ? 'ring-amber-500/30 shadow-[0_0_30px_-16px_rgba(245,158,11,0.4)]'
+                : 'ring-slate-500/15 shadow-[0_14px_34px_-22px_rgba(15,23,42,0.25)]';
 
             return (
               <section
                 key={agent.slug || agent.name}
-                className="rounded-2xl border border-theme bg-theme-secondary/75 p-4 sm:p-5 flex flex-col gap-4"
+                className={`relative overflow-hidden rounded-3xl bg-theme-panel backdrop-blur-xl ring-1 ${cardGlow} p-5 flex flex-col gap-4 transition-shadow`}
               >
+                {hasOpen && (
+                  <div
+                    aria-hidden="true"
+                    className="pointer-events-none absolute -top-20 -right-12 w-56 h-56 rounded-full bg-emerald-500/10 blur-3xl"
+                  />
+                )}
+                {!hasOpen && isHt && slips.length > 0 && (
+                  <div
+                    aria-hidden="true"
+                    className="pointer-events-none absolute -top-20 -right-12 w-56 h-56 rounded-full bg-amber-500/10 blur-3xl"
+                  />
+                )}
+
                 {/* Persona Header */}
-                <div className="flex items-start justify-between gap-3">
+                <div className="relative flex items-start justify-between gap-3">
                   <div className="min-w-0">
                     <div className="flex items-center gap-2 flex-wrap">
                       <h3 className="text-base font-bold text-theme-primary truncate">
@@ -393,15 +452,15 @@ export const CopyTradingFeed: React.FC<CopyTradingFeedProps> = ({ onCopied }) =>
                 </div>
 
                 {/* Telemetry Strip */}
-                <div className="grid grid-cols-3 gap-2">
-                  <div className="rounded-xl border border-theme bg-theme-primary/35 px-3 py-2">
-                    <div className="flex items-center gap-1 text-[10px] uppercase tracking-wider text-theme-secondary opacity-75">
+                <div className="relative grid grid-cols-3 gap-2.5">
+                  <div className="rounded-2xl bg-theme-secondary ring-1 ring-slate-500/15 px-3.5 py-2.5">
+                    <div className="flex items-center gap-1 text-[10px] font-semibold uppercase tracking-wider text-theme-secondary opacity-70">
                       <TrendingUp className="w-3 h-3" />
                       <span>ROI</span>
                     </div>
                     <p
-                      className={`text-sm font-bold tabular mt-0.5 ${
-                        roiPositive ? 'text-emerald-400' : 'text-rose-400'
+                      className={`text-sm font-extrabold tabular mt-0.5 ${
+                        roiPositive ? 'text-emerald-500' : 'text-rose-500'
                       }`}
                     >
                       {roiPositive ? '+' : ''}
@@ -409,14 +468,14 @@ export const CopyTradingFeed: React.FC<CopyTradingFeedProps> = ({ onCopied }) =>
                     </p>
                   </div>
 
-                  <div className="rounded-xl border border-theme bg-theme-primary/35 px-3 py-2">
-                    <div className="flex items-center gap-1 text-[10px] uppercase tracking-wider text-theme-secondary opacity-75">
+                  <div className="rounded-2xl bg-theme-secondary ring-1 ring-slate-500/15 px-3.5 py-2.5">
+                    <div className="flex items-center gap-1 text-[10px] font-semibold uppercase tracking-wider text-theme-secondary opacity-70">
                       <Activity className="w-3 h-3" />
                       <span>Avg CLV</span>
                     </div>
                     <p
-                      className={`text-sm font-bold tabular mt-0.5 ${
-                        clvPositive ? 'text-cyan-400' : 'text-amber-400'
+                      className={`text-sm font-extrabold tabular mt-0.5 ${
+                        clvPositive ? 'text-cyan-500' : 'text-amber-500'
                       }`}
                     >
                       {clvPositive ? '+' : ''}
@@ -424,12 +483,12 @@ export const CopyTradingFeed: React.FC<CopyTradingFeedProps> = ({ onCopied }) =>
                     </p>
                   </div>
 
-                  <div className="rounded-xl border border-theme bg-theme-primary/35 px-3 py-2">
-                    <div className="flex items-center gap-1 text-[10px] uppercase tracking-wider text-theme-secondary opacity-75">
+                  <div className="rounded-2xl bg-theme-secondary ring-1 ring-slate-500/15 px-3.5 py-2.5">
+                    <div className="flex items-center gap-1 text-[10px] font-semibold uppercase tracking-wider text-theme-secondary opacity-70">
                       <Flame className="w-3 h-3" />
                       <span>Win Streak</span>
                     </div>
-                    <p className="text-sm font-bold tabular text-theme-primary mt-0.5">
+                    <p className="text-sm font-extrabold tabular text-theme-primary mt-0.5">
                       {agent.win_streak ?? 0}W
                     </p>
                   </div>
@@ -437,13 +496,13 @@ export const CopyTradingFeed: React.FC<CopyTradingFeedProps> = ({ onCopied }) =>
 
                 {/* Slips */}
                 {slips.length === 0 ? (
-                  <div className="rounded-xl border border-dashed border-theme bg-theme-primary/20 p-4 text-center">
-                    <p className="text-xs text-theme-secondary opacity-75">
+                  <div className="relative rounded-2xl bg-theme-secondary ring-1 ring-dashed ring-slate-500/20 p-5 text-center">
+                    <p className="text-xs text-theme-secondary opacity-70">
                       No active or recent slips pass gatekeeper thresholds right now.
                     </p>
                   </div>
                 ) : (
-                  <div className="flex flex-col gap-3">
+                  <div className="relative flex flex-col gap-3">
                     {slips.map((slip) => {
                       const countdown = formatCountdownToLock(slip.locks_at, nowMs);
                       const isOpen = slip.status === 'OPEN' && !countdown.isExpired;
@@ -453,7 +512,7 @@ export const CopyTradingFeed: React.FC<CopyTradingFeedProps> = ({ onCopied }) =>
                       return (
                         <div
                           key={slip.id}
-                          className="rounded-xl border border-theme bg-theme-primary/40 p-3.5 flex flex-col gap-2.5"
+                          className="rounded-2xl bg-theme-secondary ring-1 ring-slate-500/15 hover:ring-emerald-500/35 p-3.5 sm:p-4 flex flex-col gap-2.5 transition-all"
                         >
                           {/* Slip top row */}
                           <div className="flex items-center justify-between gap-2 flex-wrap">
@@ -493,39 +552,84 @@ export const CopyTradingFeed: React.FC<CopyTradingFeedProps> = ({ onCopied }) =>
                           </div>
 
                           {/* Legs */}
-                          <div className="flex flex-col gap-1.5">
-                            {(slip.legs ?? []).map((leg, idx) => (
-                              <div
-                                key={`${slip.id}-${leg.fixture_id}-${idx}`}
-                                className="text-xs text-theme-primary flex items-center justify-between gap-2 py-1 border-b border-theme/50 last:border-b-0"
-                              >
-                                <span className="min-w-0 truncate">
-                                  <strong className="font-semibold">
-                                    {leg.home_team} vs {leg.away_team}
-                                  </strong>{' '}
-                                  · {leg.selection_label} @{' '}
-                                  <span className="tabular font-bold text-emerald-400">
-                                    {Number(leg.book_odds).toFixed(2)}
-                                  </span>{' '}
-                                  <span className="text-theme-secondary opacity-75 tabular">
-                                    (fair {Number(leg.fair_odds).toFixed(2)} · +{Number(leg.edge_pct).toFixed(1)}%)
-                                  </span>
-                                </span>
-                                {leg.result && leg.result !== 'PENDING' ? (
-                                  <span
-                                    className={`text-[10px] font-bold px-1.5 py-0.5 rounded shrink-0 ${
-                                      leg.result === 'WON'
-                                        ? 'bg-emerald-500/15 text-emerald-400'
-                                        : leg.result === 'LOST'
-                                          ? 'bg-rose-500/15 text-rose-400'
-                                          : 'bg-slate-500/15 text-slate-400'
-                                    }`}
-                                  >
-                                    {leg.result}
-                                  </span>
-                                ) : null}
-                              </div>
-                            ))}
+                          <div className="flex flex-col gap-2">
+                            {(slip.legs ?? []).map((leg, idx) => {
+                              const badges = resolveFixtureBadges(
+                                badgeLookup,
+                                leg.fixture_id,
+                                leg.home_team,
+                                leg.away_team,
+                              );
+                              const readablePick = formatSelectionLabel(
+                                leg.market_key,
+                                leg.home_team,
+                                leg.away_team,
+                                leg.selection_label,
+                                leg.market_code,
+                              );
+                              const prettyLeague = formatLeagueLabel(leg.league);
+
+                              return (
+                                <div
+                                  key={`${slip.id}-${leg.fixture_id}-${idx}`}
+                                  className="rounded-xl bg-theme-panel ring-1 ring-slate-500/15 px-2.5 py-2 flex items-center justify-between gap-2.5"
+                                >
+                                  <div className="flex items-center gap-2.5 min-w-0">
+                                    <div className="flex items-center -space-x-1.5 shrink-0">
+                                      <ClubBadge
+                                        name={badges.home.name}
+                                        code={badges.home.code}
+                                        primaryColor={badges.home.primaryColor}
+                                        accentColor={badges.home.accentColor}
+                                        logoUrl={badges.home.logoUrl}
+                                        size="sm"
+                                      />
+                                      <ClubBadge
+                                        name={badges.away.name}
+                                        code={badges.away.code}
+                                        primaryColor={badges.away.primaryColor}
+                                        accentColor={badges.away.accentColor}
+                                        logoUrl={badges.away.logoUrl}
+                                        size="sm"
+                                      />
+                                    </div>
+                                    <div className="min-w-0">
+                                      <div className="flex items-center gap-1.5 flex-wrap">
+                                        <span className="text-xs font-bold text-theme-primary truncate">
+                                          {leg.home_team} vs {leg.away_team}
+                                        </span>
+                                        <span className="inline-flex items-center rounded-md bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-bold text-emerald-500 ring-1 ring-emerald-500/25 whitespace-nowrap">
+                                          {readablePick}
+                                        </span>
+                                      </div>
+                                      <p className="text-[10px] text-theme-secondary opacity-75 tabular mt-0.5">
+                                        {prettyLeague ? `${prettyLeague} · ` : ''}
+                                        Fair {Number(leg.fair_odds).toFixed(2)} · +{Number(leg.edge_pct).toFixed(1)}%
+                                      </p>
+                                    </div>
+                                  </div>
+
+                                  <div className="flex items-center gap-2 shrink-0">
+                                    <span className="inline-flex items-center rounded-lg bg-emerald-500/15 px-2 py-0.5 text-xs font-extrabold tabular text-emerald-500">
+                                      @{Number(leg.book_odds).toFixed(2)}
+                                    </span>
+                                    {leg.result && leg.result !== 'PENDING' ? (
+                                      <span
+                                        className={`text-[10px] font-bold px-1.5 py-0.5 rounded-md shrink-0 ${
+                                          leg.result === 'WON'
+                                            ? 'bg-emerald-500/15 text-emerald-500'
+                                            : leg.result === 'LOST'
+                                              ? 'bg-rose-500/15 text-rose-500'
+                                              : 'bg-slate-500/15 text-slate-400'
+                                        }`}
+                                      >
+                                        {leg.result}
+                                      </span>
+                                    ) : null}
+                                  </div>
+                                </div>
+                              );
+                            })}
                           </div>
 
                           {/* Reasoning tags */}
