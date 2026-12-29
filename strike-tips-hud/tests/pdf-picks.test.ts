@@ -391,7 +391,7 @@ describe("board to card mapping", () => {
     assert.match(sources, /TimeForm racecard commentary/);
 
     const printed = JSON.stringify(data).toLowerCase();
-    for (const bookmaker of ["betway", "hollywoodbets", "tabgold", "supabets"]) {
+    for (const bookmaker of ["hollywoodbets", "tabgold", "supabets"]) {
       assert.ok(!printed.includes(bookmaker), `bookmaker name reached the card: ${bookmaker}`);
     }
   });

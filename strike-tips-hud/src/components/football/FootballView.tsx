@@ -931,7 +931,7 @@ export const FootballView: React.FC<FootballViewProps> = ({ onOpenStats }) => {
             <div className="px-4 sm:px-5 py-4 border-b border-theme flex items-center justify-between gap-3">
               <div>
                 <h2 className="text-base font-bold text-theme-primary">Fixtures & Odds</h2>
-                <p className="text-xs text-theme-secondary opacity-75 mt-0.5">Live Betway prices · click 1X2 or expand Markets (Bookings, Corners, Goals, Combos, Player Specials) to add to slip</p>
+                <p className="text-xs text-theme-secondary opacity-75 mt-0.5">Live market prices · click 1X2 or expand Markets (Bookings, Corners, Goals, Combos, Player Specials) to add to slip</p>
               </div>
               <div className="flex items-center gap-2 shrink-0">
                 <span className="text-xs text-theme-secondary opacity-70 tabular">{filteredFixtures.length} fixtures</span>

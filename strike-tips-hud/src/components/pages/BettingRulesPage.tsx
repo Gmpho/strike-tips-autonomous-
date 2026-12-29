@@ -20,7 +20,7 @@ const SELECTION_CRITERIA = [
   { label: 'Edge ≥ 5%', desc: 'Model probability exceeds implied market probability by ≥ 5%' },
   { label: 'Data Quality ≥ Medium', desc: 'Sufficient form/odds data available' },
   { label: 'Race Verified', desc: 'Race exists on official card (TAB4Racing)' },
-  { label: 'Odds Available', desc: 'Live odds from Betway/TAB' },
+  { label: 'Odds Available', desc: 'Live market odds available' },
   { label: 'Bankroll Healthy', desc: 'Not in daily loss limit cooldown' },
 ];
 

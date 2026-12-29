@@ -200,7 +200,7 @@ export class DataBridge {
         // the "live" races are instead of implying liveness.
         lastSyncTs: Date.now(),
         // Feed health (Nov-2026). `fetch_ok:false` = the monitor could not
-        // refresh prices this cycle (Betway 403 waves) and is serving the last
+        // refresh prices this cycle (upstream 403 waves) and is serving the last
         // card it had. Tracked here so the banner can say *how long* we have
         // been non-live instead of only that we are.
         feedOk: typeof data.fetch_ok === 'boolean' ? data.fetch_ok : null,

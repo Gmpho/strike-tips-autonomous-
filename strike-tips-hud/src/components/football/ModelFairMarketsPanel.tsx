@@ -73,7 +73,7 @@ const FairRow: React.FC<{
           </span>
         ) : (
           <span className="w-[98px] text-right text-[10px] text-theme-secondary opacity-55">
-            No Betway price
+            No market price
           </span>
         )}
       </span>
@@ -90,7 +90,7 @@ const MiniBook: React.FC<{ quote?: QuoteBookFields; format: OddsFormat }> = ({
   if (!book) {
     return (
       <p className="text-[9px] text-theme-secondary opacity-50 whitespace-nowrap">
-        No Betway price
+        No market price
       </p>
     );
   }
@@ -104,7 +104,7 @@ const MiniBook: React.FC<{ quote?: QuoteBookFields; format: OddsFormat }> = ({
 export const UnavailablePropsNote: React.FC<{ compact?: boolean }> = ({ compact = false }) => (
   <div className={`rounded-xl border border-theme bg-theme-secondary/60 ${compact ? 'px-3 py-2.5' : 'px-4 py-3'} text-xs text-theme-secondary leading-relaxed`}>
     <span className="font-semibold text-theme-primary">Model vs market scope:</span>{' '}
-    Live Betway prices for <span className="text-theme-primary">Bookings</span> (cards),{' '}
+    Live market prices for <span className="text-theme-primary">Bookings</span> (cards),{' '}
     <span className="text-theme-primary">Corners</span>, <span className="text-theme-primary">Halves</span>,{' '}
     <span className="text-theme-primary">Handicaps</span>, <span className="text-theme-primary">Scores</span>,{' '}
     <span className="text-theme-primary">Combos</span>, and <span className="text-theme-primary">Player Specials</span> load on demand in <span className="text-theme-primary">Live Market Categories</span>, show per-market bookmaker margin where the quoted book is complete, and can be added to your Slip. Calculated Dixon-Coles fair odds evaluate full-time goals/result markets from league standings; independent model edge % is not fabricated for cards, corners, or player props without referee/corner/player-xG feeds.
@@ -183,7 +183,7 @@ export const ModelFairMarketsPanel: React.FC<ModelFairMarketsPanelProps> = ({
       )}
 
       <p className="text-[11px] text-theme-secondary opacity-75">
-        Statistical fair odds derived from the Dixon-Coles score grid and league standings (not bookmaker quotes). Each market shows the matched live Betway price and book margin beside Model Fair; unmatched markets read “No Betway price” and carry no edge. Open Live Market Categories below for full prices clickable into Slip &amp; Calc.
+        Statistical fair odds derived from the Dixon-Coles score grid and league standings (not bookmaker quotes). Each market shows the matched live market price and book margin beside Model Fair; unmatched markets read “No market price” and carry no edge. Open Live Market Categories below for full prices clickable into Slip &amp; Calc.
       </p>
 
       {/* Market Groups */}

@@ -76,7 +76,7 @@ export function directBackendUrl(input: RequestInfo | URL): string | null {
     : ''
   // Snapshot reads come from the Worker, which serves the newest of the two
   // published cards (Modal's blocked one and the home-network monitor's good
-  // one). Modal's own copy can be hours stale when Betway blocks its IP.
+  // one). Modal's own copy can be hours stale when upstream blocks its IP.
   if (path === '/api/monitoring/snapshot') return `${CF_MCP_ORIGIN}/api/racing/odds${suffix}`
   if (path === '/api/monitoring/snapshot-hash') return `${CF_MCP_ORIGIN}/api/racing/odds-hash${suffix}`
   if (CF_PREFIXES.some(p => matchesPrefix(path, p))) return `${CF_MCP_ORIGIN}${path}${suffix}`

@@ -267,7 +267,7 @@ export const ValueBoardSection: React.FC<ValueBoardSectionProps> = ({
             <div className="min-w-0">
               <h2 className="text-base font-bold text-theme-primary">Value Board</h2>
               <p className="text-xs text-theme-secondary opacity-75 mt-0.5">
-                Live Betway odds vs calculated Dixon-Coles fair odds across 1X2, Double Chance, Goals, BTTS, DNB, Clean Sheets &amp; Combos · click Book odds to add to slip
+                Live market odds vs calculated Dixon-Coles fair odds across 1X2, Double Chance, Goals, BTTS, DNB, Clean Sheets &amp; Combos · click Book odds to add to slip
               </p>
             </div>
             {!previewPro && (
@@ -330,7 +330,7 @@ export const ValueBoardSection: React.FC<ValueBoardSectionProps> = ({
           </div>
 
           <p className="text-[11px] text-theme-secondary opacity-75">
-            Bookings (cards), Corners, and Player Specials are live Betway prices inside <span className="font-semibold text-theme-primary">Fair &amp; Markets</span> with per-market margins where the quoted book is complete (clickable to Slip) without fake Fair odds.
+            Bookings (cards), Corners, and Player Specials are live market prices inside <span className="font-semibold text-theme-primary">Fair &amp; Markets</span> with per-market margins where the quoted book is complete (clickable to Slip) without fake Fair odds.
           </p>
 
           {flaggedCount > 0 && qualityFilter === 'calibrated' && (
@@ -433,7 +433,7 @@ export const ValueBoardSection: React.FC<ValueBoardSectionProps> = ({
                         <p className="text-[10px] text-theme-secondary opacity-65">Book</p>
                         {!hasBookPrice(pick) ? (
                           <p className="text-[10px] font-semibold text-theme-secondary opacity-70 mt-0.5">
-                            No Betway price
+                            No market price
                           </p>
                         ) : !locked && onToggleSelection ? (
                           <button
@@ -647,7 +647,7 @@ export const ValueBoardSection: React.FC<ValueBoardSectionProps> = ({
                           <td className="py-3.5 px-3 text-right tabular whitespace-nowrap">
                             {!hasBookPrice(pick) ? (
                               <span className="text-xs font-semibold text-theme-secondary opacity-70">
-                                No Betway price
+                                No market price
                               </span>
                             ) : locked ? (
                               <span className="text-theme-secondary opacity-50">—</span>

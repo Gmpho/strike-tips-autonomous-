@@ -10,7 +10,7 @@ const NOT_SERVICE = [
   'A financial advisory service',
   'A guaranteed profit system',
   'Licensed by any gambling regulator for real-money betting',
-  'Affiliated with Betway, TAB, or any betting operator',
+  'Affiliated with TAB or any betting operator',
 ];
 
 const RESPONSIBILITIES = [
@@ -215,7 +215,7 @@ export const TermsPage: React.FC = () => {
             <span className="text-blue-400/60 text-sm">§7</span> Intellectual Property
           </h2>
           <div className="text-sm text-theme-primary leading-relaxed space-y-2">
-            <p>The Service is open-source software licensed under the GNU Affero General Public License v3.0 (see LICENSE). You may use, study, modify, and share it under those terms; anyone running a modified public version must share their changes alike. Race data sourced from TAB4Racing, Betway, Racing Post belongs to their respective owners. Your paper-trading history and virtual bankroll data are yours to export.</p>
+            <p>The Service is open-source software licensed under the GNU Affero General Public License v3.0 (see LICENSE). You may use, study, modify, and share it under those terms; anyone running a modified public version must share their changes alike. Race data sourced from TAB4Racing, Racing Post and public bookmaker feeds belongs to their respective owners. Your paper-trading history and virtual bankroll data are yours to export.</p>
           </div>
         </motion.section>
 

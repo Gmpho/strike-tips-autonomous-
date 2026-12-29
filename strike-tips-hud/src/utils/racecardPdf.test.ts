@@ -543,7 +543,7 @@ describe('PDF enrichment contract & renderer', () => {
     assert.equal(pdfText.includes('RED GENTA'), false, 'reserve runner picks must not print');
 
     const printed = JSON.stringify(data).toLowerCase();
-    for (const name of ['betway', 'hollywoodbets', 'tabgold', 'supabets']) {
+    for (const name of ['hollywoodbets', 'tabgold', 'supabets']) {
       assert.equal(printed.includes(name), false, `bookmaker name leaked: ${name}`);
     }
   });

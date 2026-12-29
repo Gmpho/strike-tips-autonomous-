@@ -1,5 +1,5 @@
 // Human-readable football display helpers for Autonomous Copy-Trading Bots
-// and Betway-ready multibet tickets.
+// and multibet tickets.
 
 export interface TeamBadgeInfo {
   name: string;

@@ -8,7 +8,7 @@ export interface AutonomousBotsViewProps {
   onNavigateFootball?: () => void;
 }
 
-/** Autonomous copy-trading personas + Betway-ready multis. */
+/** Autonomous copy-trading personas + multibet ticket builder. */
 export const AutonomousBotsView: React.FC<AutonomousBotsViewProps> = ({ onNavigateFootball }) => (
   <motion.div
     initial={{ opacity: 0, y: 10 }}
@@ -25,7 +25,7 @@ export const AutonomousBotsView: React.FC<AutonomousBotsViewProps> = ({ onNaviga
           Autonomous Copy-Trading Bots
         </h2>
         <p className="text-xs sm:text-[13px] text-theme-secondary opacity-80 mt-0.5">
-          Gatekeeper personas and balanced soccer &amp; horse-racing Betway tickets.
+          Gatekeeper personas and balanced soccer &amp; horse-racing multibet tickets.
         </p>
       </div>
     </div>

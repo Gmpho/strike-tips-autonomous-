@@ -33,7 +33,7 @@ const WARNINGS = [
     points: [
       'We are not a bookmaker, not a betting platform, not a tipster service',
       'No license from any gambling regulator for real-money operations',
-      'No affiliation with Betway, TAB, Hollywoodbets, or any operator',
+      'No affiliation with TAB, Hollywoodbets, or any operator',
     ],
   },
   {
@@ -50,7 +50,7 @@ const WARNINGS = [
     title: 'Data Sources Are Third-Party',
     color: 'blue',
     points: [
-      'Odds and race data come from Betway, TAB4Racing, Racing Post',
+      'Odds and race data come from TAB4Racing, Racing Post and public bookmaker feeds',
       'We do not control their accuracy, availability, or terms of use',
       'Scraping is for informational paper-trading purposes only',
     ],
@@ -58,7 +58,7 @@ const WARNINGS = [
 ];
 
 const WHAT_WE_DO = [
-  'Scrapes public race data from TAB4Racing, Betway, and Racing Post',
+  'Scrapes public race data from TAB4Racing, Racing Post and public bookmaker feeds',
   'Analyzes form, odds, and conditions using a multi-agent AI swarm',
   'Simulates paper-trading selections against a virtual R1,000 bankroll',
   'Tracks simulated performance (ROI, P&L, strike rate) over time',

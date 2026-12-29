@@ -2,7 +2,7 @@
 //
 // A race with runners and form but no bookmaker price is a real state — the
 // Gulf meetings arrive from Betfair's form feed (ratings, pedigree, days
-// since run) while prices only come from Betway, so a Gulf card can be fully
+// since run) while live bookmaker prices may be unavailable, so a Gulf card can be fully
 // populated and completely unpriced. Labelling that "EVALUATING" claims work
 // is in progress that isn't happening, and labelling it "LIVE MARKET" is
 // worse. It gets its own state instead.

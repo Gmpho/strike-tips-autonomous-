@@ -6,7 +6,7 @@
 // be shorter than the source, but it can never say something the source didn't
 // say, which is why this is rule-based rather than an LLM rewrite.
 //
-// Typical input (Betway TimeForm):
+// Typical input (bookmaker TimeForm note):
 //   "85,000 gns War Front colt. Half-brother to smart Canadian 6.5f/1m winner
 //    El Tormenta and useful US 5f/6.5f winner Zero Tolerance. Dam Canadian
 //    6.5f/1m winner. Confirmed the promise of his Kempton debut when a ready

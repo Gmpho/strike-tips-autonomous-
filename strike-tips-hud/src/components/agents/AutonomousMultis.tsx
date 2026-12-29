@@ -19,7 +19,7 @@ import {
   SOCCER_MULTI_MAX_LEGS,
   SOCCER_MULTI_MIN_LEGS,
   buildMultiTickets,
-  formatBetwayTicketText,
+  formatMultibetTicketText,
   racingCandidatesFromEvents,
   soccerCandidatesFromAgents,
   type MultiSport,
@@ -124,10 +124,10 @@ export const AutonomousMultis: React.FC<AutonomousMultisProps> = ({ onCopied }) 
   const ticketKey = (ticket: MultiTicket, idx: number) =>
     `${ticket.sport}-${idx}-${ticket.legs.map((l) => l.key).join('|')}`;
 
-  const handleCopyBetwayText = async (ticket: MultiTicket, idx: number) => {
+  const handleCopyTicketText = async (ticket: MultiTicket, idx: number) => {
     const stake = computeScaledStake(userBankroll, ticket.kellyPct);
     try {
-      await navigator.clipboard.writeText(formatBetwayTicketText(ticket, stake));
+      await navigator.clipboard.writeText(formatMultibetTicketText(ticket, stake));
       setCopiedKey(ticketKey(ticket, idx));
       window.setTimeout(() => setCopiedKey((prev) => (prev === ticketKey(ticket, idx) ? null : prev)), 2200);
     } catch {
@@ -184,13 +184,13 @@ export const AutonomousMultis: React.FC<AutonomousMultisProps> = ({ onCopied }) 
               <Ticket className="w-4 h-4 text-sky-400" />
             </div>
             <h3 className="text-base sm:text-lg font-extrabold tracking-tight text-theme-primary">
-              Autonomous Multis — Betway Ready
+              Autonomous Multis
             </h3>
           </div>
           <p className="text-xs text-theme-secondary opacity-75 mt-1.5 max-w-2xl leading-relaxed">
             Gatekeeper legs packed into balanced multibet tickets. Soccer {SOCCER_MULTI_MIN_LEGS}–
             {SOCCER_MULTI_MAX_LEGS} legs · Racing {RACING_MULTI_MIN_LEGS}–{RACING_MULTI_MAX_LEGS} legs
-            (10 splits 5+5, 12 splits 6+6). Manual Betway placement — confirm odds before staking.
+            (10 splits 5+5, 12 splits 6+6). Manual placement — confirm odds before staking.
           </p>
         </div>
 
@@ -453,11 +453,11 @@ export const AutonomousMultis: React.FC<AutonomousMultisProps> = ({ onCopied }) 
                         <motion.button
                           type="button"
                           whileTap={{ scale: 0.96 }}
-                          onClick={() => void handleCopyBetwayText(ticket, idx)}
+                          onClick={() => void handleCopyTicketText(ticket, idx)}
                           className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-bold bg-gradient-to-r from-sky-500 to-cyan-400 hover:from-sky-400 hover:to-cyan-300 text-slate-950 shadow-[0_6px_20px_-6px_rgba(56,189,248,0.65)] transition-all cursor-pointer whitespace-nowrap"
                         >
                           {isCopied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                          <span>{isCopied ? 'Copied!' : 'Copy Betway Ticket'}</span>
+                          <span>{isCopied ? 'Copied!' : 'Copy Multibet Ticket'}</span>
                         </motion.button>
                         {sport === 'soccer' && (
                           <motion.button

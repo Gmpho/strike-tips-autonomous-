@@ -1,5 +1,5 @@
 // A race with runners but no price is a real, common state — the Gulf cards
-// arrive from Betfair's form feed while prices only come from Betway. It must
+// arrive from Betfair's form feed while live bookmaker prices may be unavailable. It must
 // never be labelled "LIVE MARKET" (nothing to be live on) or "EVALUATING"
 // (no work is happening).
 // Run: node --test tests/market-status.test.ts

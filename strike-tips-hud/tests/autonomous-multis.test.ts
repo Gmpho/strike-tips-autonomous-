@@ -1,11 +1,11 @@
-// Autonomous multis: balanced Betway ticket splits + candidate builders.
+// Autonomous multis: balanced multibet ticket splits + candidate builders.
 // Run: node --test tests/autonomous-multis.test.ts
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   buildMultiTickets,
   combinedKellyPct,
-  formatBetwayTicketText,
+  formatMultibetTicketText,
   parseDecimalOdds,
   racingCandidatesFromEvents,
   soccerCandidatesFromAgents,
@@ -155,9 +155,9 @@ test('parseDecimalOdds handles numbers, decimals and fractions', () => {
   assert.equal(parseDecimalOdds(0.5), 0);
 });
 
-test('formatBetwayTicketText renders a copy-ready multibet', () => {
+test('formatMultibetTicketText renders a copy-ready multibet', () => {
   const { tickets } = buildMultiTickets(pool(4), { targetLegs: 4, minLegs: 4, maxLegs: 11 });
-  const text = formatBetwayTicketText(tickets[0], 100);
+  const text = formatMultibetTicketText(tickets[0], 100);
   assert.match(text, /^Multibet \(4\)/);
   assert.match(text, /Wager Amount: R 100\.00/);
   assert.match(text, /Total Odds: 16\.00/);

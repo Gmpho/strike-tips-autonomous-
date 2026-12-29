@@ -6,8 +6,8 @@ import { useHUD } from '../../hooks/useHUD';
  * Quiet price-age chip (Nov-2026, simplified Nov-22).
  *
  * Originally this had two tiers: a chip under 20 minutes and a full amber
- * "Odds feed is not live" banner above it. The banner fired on every Betway
- * 403 wave and read like a site-wide outage, so it is gone — the user asked
+ * "Odds feed is not live" banner above it. The banner fired on repeated upstream
+ * 403 waves and read like a site-wide outage, so it is gone — the user asked
  * for the noise, not the information. What stays is the truth that is hard
  * to infer yourself: how old the prices on screen are.
  *

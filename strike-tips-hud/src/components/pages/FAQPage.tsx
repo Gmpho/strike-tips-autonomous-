@@ -55,7 +55,7 @@ const FAQ_SECTIONS = [
       },
       {
         q: 'Where does race data come from?',
-        a: 'Public sources: TAB4Racing, Betway, Racing Post. Scraped for informational paper-trading purposes only.',
+        a: 'Public sources: TAB4Racing, Racing Post and public bookmaker feeds. Scraped for informational paper-trading purposes only.',
       },
       {
         q: 'How is my data stored?',

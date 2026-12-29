@@ -1,4 +1,4 @@
-// Pure builders for the autonomous Betway-ready multis on the Paid Features
+// Pure builders for the autonomous multibet tickets on the Paid Features
 // "Autonomous Bots" page.
 //
 // Candidate legs come only from feeds the HUD already trusts:
@@ -11,7 +11,7 @@
 // target of 6 become 5 + 5, 12 become 6 + 6. A ticket is never built under
 // the minimum leg count — the weakest legs are dropped instead, and the
 // caller surfaces that count. Nothing here places a bet; the tickets render
-// as copy-ready Betway multibet text.
+// as copy-ready multibet text.
 
 import type { RaceEvent, Runner } from '../types';
 import type { CopyAgentPersona } from './agent-feed';
@@ -295,8 +295,8 @@ export function racingCandidatesFromEvents(
   return out.sort(compareLegs);
 }
 
-/** Betway-shaped copy text for one ticket (manual placement, no auto-bet). */
-export function formatBetwayTicketText(ticket: MultiTicket, suggestedStakeZar?: number): string {
+/** Copy-ready multibet text for one ticket (manual placement, no auto-bet). */
+export function formatMultibetTicketText(ticket: MultiTicket, suggestedStakeZar?: number): string {
   const lines: string[] = [
     `Multibet (${ticket.legs.length}) — Combined ${ticket.combinedBookOdds.toFixed(2)}`,
   ];

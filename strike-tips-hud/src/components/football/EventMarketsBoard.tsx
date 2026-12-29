@@ -161,8 +161,8 @@ export const EventMarketsBoard: React.FC<EventMarketsBoardProps> = ({
           </h4>
           <p className="text-[11px] text-theme-secondary opacity-75 mt-0.5">
             {onSelectOutcome
-              ? 'Live Betway prices by category · bookmaker margin shown where the quoted book is complete · click any price to add to Slip'
-              : 'Live Betway prices grouped by category · bookmaker margin shown where the quoted book is complete'}
+              ? 'Live market prices by category · bookmaker margin shown where the quoted book is complete · click any price to add to Slip'
+              : 'Live market prices grouped by category · bookmaker margin shown where the quoted book is complete'}
           </p>
         </div>
         <div className="flex items-center gap-1.5">

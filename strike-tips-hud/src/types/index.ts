@@ -352,7 +352,7 @@ export interface HUDState {
    *  relative to this so a stalled feed is visible, not assumed live. */
   lastSyncTs: number;
   /** Feed health as stamped by the odds monitor (Nov-2026). `fetch_ok` is
-   *  false whenever the Betway cycle failed and the snapshot is a reuse of an
+   *  false whenever the refresh cycle failed and the snapshot is a reuse of an
    *  older card; `stale` marks the empty-snapshot guard's recovered copy.
    *  Both must be surfaced — a card of hours-old prices must never look live. */
   feedOk: boolean | null;

@@ -16,7 +16,7 @@ const stagger = {
 };
 
 const PIPELINE_STEPS = [
-  { icon: Database, color: 'cyan', label: 'Data Scrapers', desc: 'Fetch race cards & odds from TAB4Racing, Betway, Racing Post' },
+  { icon: Database, color: 'cyan', label: 'Data Scrapers', desc: 'Fetch race cards & odds from TAB4Racing, Racing Post and public bookmaker feeds' },
   { icon: Brain, color: 'purple', label: 'Form Analyzer', desc: 'Evaluates horse/jockey/trainer stats, track conditions, distance suitability' },
   { icon: BarChart2, color: 'emerald', label: 'Edge Calculator', desc: 'Compares implied probability vs. model probability' },
   { icon: Shield, color: 'amber', label: 'Bankroll Governor', desc: 'Kelly criterion: 5% max bet, 20% daily loss limit enforced' },

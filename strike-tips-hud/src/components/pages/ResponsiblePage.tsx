@@ -34,9 +34,9 @@ const WARNING_SIGNS = {
 
 const SELF_PROTECTION = [
   { tool: 'National Self-Exclusion (NCEMS)', provider: 'All licensed bookmakers', access: 'Ask any bookmaker to register you' },
-  { tool: 'Deposit Limits', provider: 'Betway, Hollywoodbets, TAB, etc.', access: 'Account settings → Responsible Gambling' },
+  { tool: 'Deposit Limits', provider: 'Hollywoodbets, TAB, etc.', access: 'Account settings → Responsible Gambling' },
   { tool: 'Session Time Limits', provider: 'Most SA operators', access: 'Account settings' },
-  { tool: 'Reality Checks', provider: 'Betway, Hollywoodbets', access: 'Pop-up reminders during play' },
+  { tool: 'Reality Checks', provider: 'Major SA operators', access: 'Pop-up reminders during play' },
   { tool: 'Account Closure', provider: 'Any operator', access: 'Contact support' },
 ];
 
